@@ -4,6 +4,8 @@
 
 ## Быстрые проверки
 
+При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. CMake не скачивает зависимости. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
+
 ```sh
 python3 tests/architecture_test.py
 git diff --check
@@ -22,7 +24,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-На Windows укажи `-DKRUG_SERVER=OFF`. Для проверки без H.264 собери клиент в другом каталоге с `-DKRUG_FFMPEG=OFF`. При сборке обоих компонентов на macOS или Linux доступны сетевые проверки `transport` и, при наличии Qt Test, `watch`. Последняя проверяет переключение трансляций, смешанные возможности клиентов, восстановление после потери кадра и модерацию. Для автономной сборки сервера в архиве должны присутствовать `server/`, серверные тесты, `vendor/httplib.h` и `vendor/nlohmann/`.
+На Windows укажи `-DKRUG_SERVER=OFF`. Для проверки без H.264 собери клиент в другом каталоге с `-DKRUG_FFMPEG=OFF`. При сборке обоих компонентов на macOS или Linux доступны сетевые проверки `transport` и, при наличии Qt Test, `watch`. Последняя проверяет переключение трансляций, смешанные возможности клиентов, восстановление после потери кадра и модерацию. Для автономной сборки сервера в архиве должны присутствовать `server/`, серверные тесты (включая `hub_test.cpp`), `vendor/httplib.h` и `vendor/nlohmann/`.
 
 ## GPU и FPS
 
