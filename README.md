@@ -290,11 +290,11 @@ docker compose start krug
 
 ## Сборка из исходников
 
-Для сервера нужны CMake 3.19+, C++17, OpenSSL, SQLite и потоки. Заголовки cpp-httplib и nlohmann/json лежат в `vendor`. Для интеграционных тестов нужен Python 3.9+. Сам сервер работает без Python.
+Для сервера нужны CMake 3.19+, C++17, OpenSSL, SQLite и потоки. Заголовки cpp-httplib и nlohmann/json лежат в `vendor`. Для тестов нужны GoogleTest с конфигурацией CMake и Python 3.9+. Для сборки без тестов добавьте `-DBUILD_TESTING=OFF`. Сам сервер работает без Python и GoogleTest.
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential cmake ninja-build libssl-dev libsqlite3-dev python3
+sudo apt install build-essential cmake ninja-build libssl-dev libsqlite3-dev libgtest-dev python3
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-server --parallel 2
 ctest --test-dir build-server --output-on-failure

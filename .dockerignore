@@ -11,6 +11,7 @@ vendor/*
 tests/*
 !tests/store_test.cpp
 !tests/domain_test.cpp
+!tests/hub_test.cpp
 !tests/outbox_test.cpp
 !tests/start_test.py
 !tests/integration.py

@@ -892,7 +892,12 @@ if __name__ == "__main__":
         instance = Server(args.binary.resolve(strict=True), Path(tmp) / "test.sqlite")
         if args.transport:
             with instance.run(KRUG_NAME="Тестовый сервер"):
-                subprocess.run([args.transport.resolve(strict=True), instance.origin, INVITE],
-                               check=True, timeout=60)
+                try:
+                    result = subprocess.run([args.transport.resolve(strict=True), instance.origin, INVITE],
+                                            timeout=60)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit("Qt test timed out") from None
+                if result.returncode:
+                    raise SystemExit(f"Qt test failed with code {result.returncode}")
         else:
             run(instance)
