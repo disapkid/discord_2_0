@@ -6,6 +6,7 @@
 #include "updates/updater.hpp"
 namespace ui {
 class Window : public QWidget {
+    Q_OBJECT
     friend struct WatchTest;
     Transport net;
     Media media;
@@ -105,5 +106,8 @@ class Window : public QWidget {
   public:
     Window();
     ~Window() override;
+
+  signals:
+    void soundRequested(Media::Cue cue);
 };
 } // namespace ui
