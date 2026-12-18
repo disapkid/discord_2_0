@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ cmake ninja-build libsqlite3-dev libssl-dev libgtest-dev python3 && rm -rf /var/lib/apt/lists/*
+    g++ cmake ninja-build libsqlite3-dev libssl-dev libgtest-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt start.sh ./
 COPY server/ server/
@@ -8,7 +8,7 @@ COPY vendor/ vendor/
 COPY tests/ tests/
 RUN cmake -B build -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
  && cmake --build build --parallel 1 \
- && ctest --test-dir build --output-on-failure \
+ && ctest --test-dir build --no-tests=error --output-on-failure \
  && strip build/krug
 
 FROM debian:bookworm-slim
