@@ -37,6 +37,9 @@ void Media::Impl::tick() {
         return;
     if (!audioOk())
         return fail("Аудиоустройство отключено. Подключите его и войдите в канал снова.");
+    play();
+    if (!running)
+        return;
     if (!listenOnly)
         collect();
     if (!running)
@@ -54,7 +57,6 @@ void Media::Impl::tick() {
     }
     if (!running)
         return;
-    play();
     const auto now = clock.elapsed();
     // The socket, decoder and paint counters measure different stages.
     // Keep reporting even if the decoder has stopped producing frames.

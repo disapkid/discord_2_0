@@ -10,6 +10,90 @@
 #include "application/detail/media_state.hpp"
 
 struct MediaTest {
+    static void playbackBuffering() {
+        QAudioFormat stereo;
+        stereo.setSampleRate(48000);
+        stereo.setChannelCount(2);
+        stereo.setSampleFormat(QAudioFormat::Float);
+        const qsizetype frame = stereo.bytesPerFrame();
+        const qsizetype capacity = stereo.bytesForDuration(160000);
+        const qsizetype defaultTarget = playbackTarget(stereo, capacity, 0);
+        assert(defaultTarget % frame == 0);
+#ifdef Q_OS_LINUX
+        // Default Linux target must exceed two 1024-frame PipeWire quanta (~42.7 ms).
+        assert(defaultTarget >= 2 * 1024 * frame);
+#else
+        assert(defaultTarget >= stereo.bytesForDuration(20000));
+#endif
+        const qsizetype q1024 = playbackTarget(stereo, capacity, 1024);
+        assert(q1024 % frame == 0 && q1024 >= 2 * 1024 * frame + stereo.bytesForDuration(10000));
+        const qsizetype q2048 = playbackTarget(stereo, capacity, 2048);
+        assert(q2048 % frame == 0 && q2048 >= 2 * 2048 * frame + stereo.bytesForDuration(10000) &&
+               q2048 <= capacity - stereo.bytesForDuration(10000));
+        const qsizetype tiny = playbackTarget(stereo, stereo.bytesForDuration(15000), 1024);
+        assert(tiny % frame == 0 && tiny <= stereo.bytesForDuration(15000));
+
+        // On-time packet arrival right after draining the last block must not
+        // trigger a false 40 ms silence rebuffer.
+        QByteArray tone(packetSize, Qt::Uninitialized);
+        for (int i = 0; i < packetSize; i += 2)
+            qToLittleEndian<qint16>(8000, tone.data() + i);
+        Talker talker;
+        talker.accept(tone.constData(), 0);
+        std::array<int, block> sum{};
+        assert(!talker.mix(sum, 10)); // initial 40 ms prebuffer
+        assert(talker.mix(sum, 40));  // first 10 ms half
+        sum.fill(0);
+        assert(talker.mix(sum, 50)); // second 10 ms half empties queue, stays playing
+        assert(talker.queue.isEmpty() && talker.playing);
+        talker.accept(tone.constData(), 51); // arrives on time before next mix
+        sum.fill(0);
+        assert(talker.mix(sum, 60)); // must play immediately without 40 ms dropout
+        assert(sum[0] == 8000 && sum[block - 1] == 8000);
+
+        // Real underrun ramps down smoothly and rebuffers before resuming.
+        sum.fill(0);
+        assert(talker.mix(sum, 70)); // consumes second half
+        sum.fill(0);
+        assert(!talker.mix(sum, 80)); // real underrun: queue empty on mix
+        assert(!talker.playing && sum[0] > 0 && sum[47] == 0);
+        talker.accept(tone.constData(), 85);
+        sum.fill(0);
+        assert(!talker.mix(sum, 90)); // waits for 40 ms prebuffer after real stall
+        sum.fill(0);
+        assert(talker.mix(sum, 125)); // resumes with soft fade-in (no hard step)
+        assert(sum[0] == 0 && sum[block - 1] == 8000);
+
+        // StreamAudio also must not stall when a packet arrives right after emptying.
+        StreamAudio sa;
+        sa.source = 7;
+        QByteArray ksa = QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, 1);
+        sa.accept(ksa, 0);
+        assert(sa.take(10).isEmpty());
+        assert(sa.take(40).size() == StreamAudio::half);
+        assert(sa.take(50).size() == StreamAudio::half);
+        assert(sa.queue.isEmpty() && sa.started);
+        sa.accept(ksa, 51);
+        assert(sa.take(60).size() == StreamAudio::half);
+        assert(sa.take(70).size() == StreamAudio::half);
+        assert(sa.take(80).isEmpty() && !sa.started);
+
+        // Multichannel fallback output with stream audio must remain frame-aligned.
+        Media multi;
+        multi.d->running = true;
+        multi.d->outputFormat.setSampleRate(48000);
+        multi.d->outputFormat.setChannelCount(6);
+        multi.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+        multi.setStreamSource(7);
+        for (int i = 0; i < 3; ++i)
+            multi.receiveAudio(ksa);
+        multi.d->mix();
+        assert(multi.d->pending.size() == multi.d->outputFormat.bytesForDuration(10000));
+        assert(multi.d->pending.size() % multi.d->outputFormat.bytesPerFrame() == 0);
+
+        puts("Playback target, PipeWire quanta, continuous jitter playback and multichannel framing OK");
+    }
+
     static void screenSound() {
         // No physical audio device. Feed the exact format used by the native callbacks.
         DesktopAudio input;
@@ -524,6 +608,7 @@ struct MediaTest {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     MediaTest::run();
+    MediaTest::playbackBuffering();
     MediaTest::screenSound();
     MediaTest::screenShare();
     MediaTest::video();
