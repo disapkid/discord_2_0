@@ -23,8 +23,6 @@ void Window::receive(Object event) {
         me = event["me"].toInt();
         screenWatch = event["screenWatch"].toBool();
         screenAudio = event["screenAudio"].toBool();
-        serverName = event["name"].toString();
-        truncate(serverTitle, serverName, 124);
         QSettings().setValue("lastServer", net.origin());
         address->setText(net.origin());
         password->clear();
@@ -200,7 +198,7 @@ void Window::connectSignals() {
             pane = nullptr;
         }
         pages->setCurrentIndex(0);
-        setWindowTitle("Доскорд");
+        setWindowTitle(QApplication::applicationDisplayName());
         submit->setEnabled(true);
         warning->clear();
     });

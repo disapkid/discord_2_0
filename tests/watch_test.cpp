@@ -3,6 +3,7 @@
 #include "ui/detail/window.hpp"
 #include <QSignalSpy>
 #include <QTest>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -56,6 +57,12 @@ struct WatchTest {
             w.grab().save(QDir(qEnvironmentVariable("KRUG_UI_TEST_DIR")).filePath("welcome.png"));
         }
         login(w, "Иван");
+        const auto labels = w.sidebar->findChildren<QLabel*>();
+        require(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
+                    return label->isVisible() && label->text() == "Доскорд";
+                }),
+                "Sidebar must show the application name");
+        require(w.windowTitle() == w.chatTitle->text() + "  ·  Доскорд", "Unexpected chat window title");
         login(first, "Катя");
         login(second, "Миша");
         auto click = [&](Window& host) {
@@ -251,6 +258,7 @@ struct WatchTest {
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("KrugWatchTest");
+    app.setApplicationDisplayName("Доскорд");
     app.setOrganizationName("KrugTest");
     app.setStyle(QStyleFactory::create("Fusion"));
     auto font = app.font();

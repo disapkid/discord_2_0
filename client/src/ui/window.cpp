@@ -73,7 +73,7 @@ void Window::notice(QString text) {
 
 Window::Window() {
     setObjectName("app");
-    setWindowTitle("Доскорд");
+    setWindowTitle(QApplication::applicationDisplayName());
     setMinimumSize(820, 570);
     resize(1180, 754);
     auto palette = qApp->palette();

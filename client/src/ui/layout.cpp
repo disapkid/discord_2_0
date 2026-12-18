@@ -22,7 +22,7 @@ QWidget* Window::loginPage() {
     auto logo = label("");
     logo->setPixmap(QIcon(":/logo.svg").pixmap(46, 46));
     line->addWidget(logo);
-    line->addWidget(label("Доскорд", 29, "#ffffff", 750));
+    line->addWidget(label(QApplication::applicationDisplayName(), 29, "#ffffff", 750));
     line->addStretch();
     left->addWidget(brand);
     left->addStretch();
@@ -123,8 +123,7 @@ void Window::buildSidebar(QHBoxLayout* root) {
     auto mark = label("");
     mark->setPixmap(QIcon(":/logo.svg").pixmap(34, 34));
     h->addWidget(mark);
-    serverTitle = label("", 16, "#ffffff", 700);
-    h->addWidget(serverTitle, 1);
+    h->addWidget(label(QApplication::applicationDisplayName(), 16, "#ffffff", 700), 1);
     inviteButton = tool("user-plus", "Пригласить друзей", accent);
     h->addWidget(inviteButton);
     side->addWidget(head);

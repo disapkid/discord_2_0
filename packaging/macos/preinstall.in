@@ -40,9 +40,9 @@ for n in 0 1 2; do
     fi
 done
 
-# The previous «Круг» and «Доскорд» have the same executable and bundle ID.
+# Older versions share the same executable and bundle ID.
 if result=$(/usr/sbin/lsof -nP -a -d txt -Fp -- "$executable" 2>&1); then
-    fail 'Закройте приложение «Круг» или «Доскорд» перед обновлением.'
+    fail 'Закройте «Доскорд» перед обновлением.'
 else
     [[ $? == 1 && -z "$result" ]] || fail 'Не удалось проверить, запущено ли приложение.'
 fi

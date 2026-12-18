@@ -11,8 +11,8 @@ class Window : public QWidget {
     Media media;
     QStackedLayout* pages;
     QLineEdit *address, *nickname, *password, *code;
-    QLabel *warning, *serverTitle, *chatTitle, *chatIcon, *memberCount, *ownName, *ownPic, *status,
-        *voiceTitle, *voiceSubtitle, *screenStatus, *toast, *incomingText;
+    QLabel *warning, *chatTitle, *chatIcon, *memberCount, *ownName, *ownPic, *status, *voiceTitle,
+        *voiceSubtitle, *screenStatus, *toast, *incomingText;
     QToolButton *inviteButton, *addButton, *peopleButton, *callButton, *mic, *deafen, *camera, *share, *hang;
     QPushButton *submit, *mode;
     QWidget *mainPage, *sidebar, *members = nullptr, *voicePanel, *videoBox, *incoming;
@@ -42,7 +42,6 @@ class Window : public QWidget {
     bool registration = false, online = false, muted = false, deaf = false, mediaReady = false,
          notices = true;
     bool memberPanel = true, videoOn[3]{}, waiting[3]{};
-    QString serverName;
     Object find(const Array& array, int id) const;
     Object user(int id) const;
     Object channel(int id) const;

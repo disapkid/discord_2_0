@@ -263,7 +263,7 @@ void Window::select(int id) {
     chatIcon->setPixmap(icon(dm ? "at-sign" : "hash", weak, 22).pixmap(22, 22));
     chatTitle->setText(ch["name"].toString());
     callButton->setVisible(dm);
-    setWindowTitle(chatTitle->text() + "  ·  " + serverName + "  ·  Доскорд");
+    setWindowTitle(chatTitle->text() + "  ·  " + QApplication::applicationDisplayName());
     pane->openChannel(ch);
     drawChannels();
 }
