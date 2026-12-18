@@ -87,4 +87,116 @@ TEST_F(AttachmentTest, InvalidReplyDoesNotLeaveAnOrphan) {
     EXPECT_TRUE(storage.files.empty());
     EXPECT_TRUE(db.history(channel).empty());
 }
+
+class FakeUdpTransport final : public UdpTransport {
+  public:
+    bool videoActiveFlag = false;
+    std::vector<std::pair<std::uint64_t, std::string>> sentVideos;
+
+    std::vector<std::uint16_t> ports() const override { return {8788, 8789}; }
+    void registerPeer(std::uint64_t, const std::string&) override {}
+    void unregisterPeer(std::uint64_t) override {}
+    bool sendAudio(std::uint64_t, const std::string&, bool) override { return false; }
+    bool sendVideo(std::uint64_t udpId, int, int, const VideoQueue::Packet& packet,
+                   VideoQueue::Frame) override {
+        if (!videoActiveFlag || !packet)
+            return false;
+        sentVideos.emplace_back(udpId, *packet);
+        return true;
+    }
+    void discardVideo(std::uint64_t, int, int) override {}
+    void discardScreenAudio(std::uint64_t) override {}
+    bool videoActive(std::uint64_t) const override { return videoActiveFlag; }
+};
+
+class MemoryOutbox final : public Outbox {
+  public:
+    bool stopped = false;
+    std::vector<std::string> texts;
+    std::vector<std::string> videos;
+
+    void push(std::string data, ChatQueue::Kind kind) override {
+        if (kind == ChatQueue::Kind::Text)
+            texts.push_back(std::move(data));
+    }
+    void pushVideo(int, int, const VideoQueue::Packet& packet, VideoQueue::Frame) override {
+        if (packet)
+            videos.push_back(*packet);
+    }
+    void discardVideo(int, int) override {}
+    void discardScreenAudio() override {}
+    void stop() override { stopped = true; }
+    bool done() const override { return stopped; }
+};
+
+TEST(HubUdpVideo, ActiveUdpPreservesSubscriptionAcrossFallbackSocketDropAndReconnect) {
+    SqliteStore db(":memory:");
+    TestFiles storage;
+    FakeUdpTransport fakeUdp;
+    Hub hub(db, storage, "Тест", identity::token(), false, &fakeUdp);
+
+    const int hostId = db.addUser("Ведущий", "unused");
+    const int viewerId = db.addUser("Зритель", "unused");
+    const auto makeSession = [&](int user) {
+        auto id = identity::digest(identity::token());
+        db.saveSession(user, id, std::time(nullptr) + Session::lifetime);
+        return id;
+    };
+
+    MemoryOutbox hostOut, viewerOut;
+    Peer host(hostOut, makeSession(hostId));
+    Peer viewer(viewerOut, makeSession(viewerId));
+    ASSERT_TRUE(hub.join(host));
+    ASSERT_TRUE(hub.join(viewer));
+
+    MemoryOutbox hostVideoOut, viewerVideoOut1, viewerVideoOut2;
+    VideoConnection hostVideo{hostVideoOut, host.sessionId, host.videoKey};
+    VideoConnection viewerVideo1{viewerVideoOut1, viewer.sessionId, viewer.videoKey};
+    VideoConnection viewerVideo2{viewerVideoOut2, viewer.sessionId, viewer.videoKey};
+    ASSERT_TRUE(hub.attach(hostVideo));
+    ASSERT_TRUE(hub.attach(viewerVideo1));
+
+    fakeUdp.videoActiveFlag = true;
+    std::string hostJoin = Json{{"type", "voice"}, {"active", true}, {"room", -1}, {"screen", true}}.dump();
+    std::string viewerJoin = Json{{"type", "voice"}, {"active", true}, {"room", -1}}.dump();
+    std::string watchCmd = Json{{"type", "watch"}, {"id", host.id}}.dump();
+    ASSERT_TRUE(hub.receive(host, Hub::Input::Text, hostJoin));
+    ASSERT_TRUE(hub.receive(viewer, Hub::Input::Text, viewerJoin));
+    ASSERT_TRUE(hub.receive(viewer, Hub::Input::Text, watchCmd));
+    ASSERT_EQ(viewer.watching, &host);
+
+    // Detaching only the fallback /video WebSocket while UDP video is active must keep watching intact.
+    hub.detach(viewerVideo1);
+    EXPECT_TRUE(viewerVideoOut1.stopped);
+    EXPECT_EQ(viewer.watching, &host);
+    fakeUdp.sentVideos.clear();
+    ASSERT_TRUE(hub.receiveUdp(host.udpId, std::string("\2frame-after-ws-drop"), true));
+    ASSERT_EQ(fakeUdp.sentVideos.size(), 1u);
+    EXPECT_EQ(fakeUdp.sentVideos[0].first, viewer.udpId);
+    EXPECT_EQ(fakeUdp.sentVideos[0].second.substr(4), std::string("\2frame-after-ws-drop"));
+
+    // Reconnecting /video WebSocket while UDP is active must also preserve the subscription.
+    ASSERT_TRUE(hub.attach(viewerVideo2));
+    EXPECT_EQ(viewer.watching, &host);
+    fakeUdp.sentVideos.clear();
+    ASSERT_TRUE(hub.receiveUdp(host.udpId, std::string("\2frame-after-ws-reconnect"), true));
+    ASSERT_EQ(fakeUdp.sentVideos.size(), 1u);
+    EXPECT_EQ(fakeUdp.sentVideos[0].first, viewer.udpId);
+    EXPECT_EQ(fakeUdp.sentVideos[0].second.substr(4), std::string("\2frame-after-ws-reconnect"));
+
+    // Dropping the last video transport (/video detached + UDP video lost) must clear watching.
+    hub.detach(viewerVideo2);
+    EXPECT_EQ(viewer.watching, &host);
+    fakeUdp.videoActiveFlag = false;
+    hub.udpVideoLost(viewer.udpId);
+    EXPECT_EQ(viewer.watching, nullptr);
+    fakeUdp.sentVideos.clear();
+    viewerVideoOut2.videos.clear();
+    ASSERT_TRUE(hub.receiveUdp(host.udpId, std::string("\2frame-after-all-lost"), true));
+    EXPECT_TRUE(fakeUdp.sentVideos.empty());
+    EXPECT_TRUE(viewerVideoOut2.videos.empty());
+
+    hub.leave(viewer);
+    hub.leave(host);
+}
 } // namespace

@@ -51,7 +51,9 @@ class UdpMediaClient final : public QObject {
         int attemptsOnPort = 0;
         int totalProbes = 0;
         bool ready = false;
+        bool confirmRetry = false;
         std::uint32_t pendingToken = 0;
+        std::uint32_t serverToken = 0;
         std::int64_t lastProbeMs = -100000;
         std::int64_t lastRxMs = -100000;
         std::uint64_t txCounter = 1;

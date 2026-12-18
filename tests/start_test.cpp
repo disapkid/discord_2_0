@@ -39,13 +39,15 @@ done
 printf 'HTTP/2 200\r\nX-Krug: 1\r\n\r\n')sh");
         stub("sleep", "exit 0");
     }
-    int launch(Args args = {}, const std::string& mode = "") {
+    int launch(Args args = {}, const std::string& mode = "", const std::string& udpPorts = "") {
         for (auto file : {"urls.log", "start.log", "invite.log"})
             write(home / file, "");
         Args cmd{"/usr/bin/env",          "-i",      "PATH=" + bin.string(), "HOME=" + home.string(),
                  "TEST_INVITE=" + invite, "LC_ALL=C"};
         if (!mode.empty())
             cmd.push_back("KRUG_REGISTRATION=" + mode);
+        if (!udpPorts.empty())
+            cmd.push_back("KRUG_UDP_PORTS=" + udpPorts);
         cmd.insert(cmd.end(), {"/bin/sh", "./start.sh"});
         cmd.insert(cmd.end(), args.begin(), args.end());
         const int result = Process(home, cmd).wait();
@@ -124,6 +126,43 @@ TEST_F(Launcher, RejectsInvalidPortsBeforeStartingDocker) {
     for (auto port : {"443", "80", "0", "65536", "garbage", "9443abc"}) {
         SCOPED_TRACE(port);
         EXPECT_NE(launch({domain, port}), 0);
+        EXPECT_TRUE(read(home / "start.log").empty());
+        EXPECT_TRUE(read(home / "urls.log").empty());
+    }
+}
+
+TEST_F(Launcher, GeneratesUdpComposeOverrideForRangeListAndOff) {
+    const auto udpCompose = home / "compose.udp.yaml";
+    check(8443, {domain});
+    ASSERT_TRUE(fs::is_regular_file(udpCompose));
+    EXPECT_NE(read(udpCompose).find("\"8788-8795:8788-8795/udp\""), std::string::npos);
+    EXPECT_NE(read(config).find("KRUG_UDP_PORTS=8788-8795"), std::string::npos);
+    EXPECT_NE(read(config).find("COMPOSE_FILE=compose.yaml:compose.udp.yaml"), std::string::npos);
+
+    ASSERT_EQ(launch({}, "", "8788,8790-8791"), 0) << output;
+    ASSERT_TRUE(fs::is_regular_file(udpCompose));
+    const auto listYaml = read(udpCompose);
+    EXPECT_NE(listYaml.find("\"8788:8788/udp\""), std::string::npos);
+    EXPECT_NE(listYaml.find("\"8790-8791:8790-8791/udp\""), std::string::npos);
+    EXPECT_NE(read(config).find("KRUG_UDP_PORTS=8788,8790-8791"), std::string::npos);
+    EXPECT_NE(read(config).find("COMPOSE_FILE=compose.yaml:compose.udp.yaml"), std::string::npos);
+
+    ASSERT_EQ(launch({}, "", "off"), 0) << output;
+    EXPECT_FALSE(fs::exists(udpCompose));
+    EXPECT_NE(read(config).find("KRUG_UDP_PORTS=off"), std::string::npos);
+    EXPECT_NE(read(config).find("COMPOSE_FILE=compose.yaml\n"), std::string::npos);
+
+    // Persisted off mode must survive restarts without re-creating compose.udp.yaml.
+    check(8443);
+    EXPECT_FALSE(fs::exists(udpCompose));
+    EXPECT_NE(read(config).find("COMPOSE_FILE=compose.yaml\n"), std::string::npos);
+}
+
+TEST_F(Launcher, RejectsInvalidUdpPortsBeforeStartingDocker) {
+    for (auto udp : {"80", "443", "65536", "08788", "8790-8788", "8788-8820", "8788,", ",8788",
+                     "8788,,8790", "garbage"}) {
+        SCOPED_TRACE(udp);
+        EXPECT_NE(launch({domain}, "", udp), 0);
         EXPECT_TRUE(read(home / "start.log").empty());
         EXPECT_TRUE(read(home / "urls.log").empty());
     }

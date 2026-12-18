@@ -40,6 +40,7 @@ class Hub {
     bool receive(const VideoConnection& video, std::string data);
     void detach(const VideoConnection& video);
     bool receiveUdp(std::uint64_t udpId, std::string data, bool video);
+    void udpVideoLost(std::uint64_t udpId);
 
   private:
     std::mutex mutex;

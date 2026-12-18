@@ -41,14 +41,6 @@ bool openClient(const QByteArray& raw, const std::array<std::uint8_t, keySize>& 
                               key.data(), nonce, bytes, headerSize, bytes + overhead, plainSize) == 0;
 }
 
-std::string buildPong(std::uint32_t token) {
-    std::string out(5, '\0');
-    out[0] = static_cast<char>(PacketType::Pong);
-    for (int i = 0; i < 4; ++i)
-        out[1 + i] = static_cast<char>((token >> (8 * i)) & 0xffu);
-    return out;
-}
-
 template <class Pred> bool waitUntil(Pred pred, int timeoutMs = 4000) {
     QEventLoop loop;
     QTimer poll;
@@ -80,6 +72,9 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
     ASSERT_TRUE(decodeHex(udpKeyHex.toStdString(), key.data(), key.size()));
 
     std::uint64_t serverAudioCounter = 1, serverVideoCounter = 1;
+    constexpr std::uint32_t audioServerToken = 0x1a2b3c4du;
+    constexpr std::uint32_t videoServerToken = 0x5e6f7a8bu;
+    bool audioAcked = false, videoAcked = false;
     QHostAddress clientAudioAddr, clientVideoAddr;
     quint16 clientAudioPort = 0, clientVideoPort = 0;
     QByteArray rxAudioFromClient, rxVideoFromClient;
@@ -103,12 +98,20 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
             }
             const auto type = static_cast<PacketType>(plain[0]);
             if (type == PacketType::Ping) {
-                const auto tok = parseProbe(plain, PacketType::Ping);
-                if (!tok)
+                const auto probe = parseProbe(plain, PacketType::Ping);
+                if (!probe)
                     continue;
                 auto& ctr = hdr.channel == Channel::Audio ? serverAudioCounter : serverVideoCounter;
-                working.writeDatagram(sealServer(hdr.channel, udpId, ctr++, key, buildPong(*tok)),
-                                      dgram.senderAddress(), quint16(dgram.senderPort()));
+                const auto sTok = hdr.channel == Channel::Audio ? audioServerToken : videoServerToken;
+                working.writeDatagram(
+                    sealServer(hdr.channel, udpId, ctr++, key, buildPong(probe->clientToken, sTok)),
+                    dgram.senderAddress(), quint16(dgram.senderPort()));
+            } else if (type == PacketType::Ack) {
+                const auto sTok = parseAck(plain);
+                if (sTok && hdr.channel == Channel::Audio && *sTok == audioServerToken)
+                    audioAcked = true;
+                if (sTok && hdr.channel == Channel::Video && *sTok == videoServerToken)
+                    videoAcked = true;
             } else if (type == PacketType::Audio) {
                 rxAudioFromClient = QByteArray(plain.data() + 1, int(plain.size() - 1));
             } else if (type == PacketType::Fragment) {
@@ -146,7 +149,8 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
                      [&](QByteArray d) { clientGotVideo = std::move(d); });
 
     client.configure(QStringLiteral("127.0.0.1"), {blockedPort, workingPort}, udpIdHex, udpKeyHex);
-    ASSERT_TRUE(waitUntil([&] { return client.audioReady() && client.videoReady(); }, 5000));
+    ASSERT_TRUE(
+        waitUntil([&] { return client.audioReady() && client.videoReady() && audioAcked && videoAcked; }, 5000));
     EXPECT_EQ(client.audioPort(), workingPort);
     EXPECT_EQ(client.videoPort(), workingPort);
 

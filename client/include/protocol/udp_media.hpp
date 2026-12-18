@@ -32,7 +32,7 @@ inline constexpr std::size_t maxPorts = 16;
 
 enum class Channel : std::uint8_t { Audio = 1, Video = 2 };
 enum class Direction : std::uint8_t { ClientToServer = 1, ServerToClient = 2 };
-enum class PacketType : std::uint8_t { Ping = 1, Pong = 2, Audio = 3, Fragment = 4, Nack = 5 };
+enum class PacketType : std::uint8_t { Ping = 1, Pong = 2, Audio = 3, Fragment = 4, Nack = 5, Ack = 6 };
 
 inline constexpr std::uint8_t flagNackable = 1;
 inline constexpr std::uint8_t flagKey = 2;
@@ -47,6 +47,11 @@ struct EnvelopeHeader {
     Direction direction = Direction::ClientToServer;
     std::uint64_t id = 0;
     std::uint64_t counter = 0;
+};
+
+struct ProbePacket {
+    std::uint32_t clientToken = 0;
+    std::uint32_t serverToken = 0;
 };
 
 struct FragmentHeader {
@@ -81,8 +86,11 @@ void writeEnvelopeHeader(std::uint8_t out[headerSize], const EnvelopeHeader& hea
 std::optional<EnvelopeHeader> parseEnvelopeHeader(const std::uint8_t* data, std::size_t size);
 void buildNonce(std::uint8_t nonce[nonceSize], const std::uint8_t header[headerSize]);
 
-std::string buildPing(std::uint32_t token);
-std::optional<std::uint32_t> parseProbe(std::string_view plaintext, PacketType expected);
+std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken = 0);
+std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken);
+std::optional<ProbePacket> parseProbe(std::string_view plaintext, PacketType expected);
+std::string buildAck(std::uint32_t serverToken);
+std::optional<std::uint32_t> parseAck(std::string_view plaintext);
 
 std::string buildAudioPacket(std::string_view audio);
 std::uint16_t fragmentCountFor(std::size_t payloadSize);

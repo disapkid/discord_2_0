@@ -222,7 +222,7 @@ void UdpMediaClient::sendProbe(Channel channel, std::int64_t nowMs) {
     st.pendingToken = QRandomGenerator::global()->generate();
     st.lastProbeMs = nowMs;
     ++st.totalProbes;
-    sendDatagram(channel, buildPing(st.pendingToken));
+    sendDatagram(channel, buildPing(st.pendingToken, st.ready ? st.serverToken : 0));
 }
 
 void UdpMediaClient::probeTick() {
@@ -236,6 +236,8 @@ void UdpMediaClient::probeTick() {
         if (st.ready) {
             if (nowMs - st.lastRxMs > 12000) {
                 st.ready = false;
+                st.confirmRetry = false;
+                st.serverToken = 0;
                 st.attemptsOnPort = 0;
                 st.totalProbes = 0;
                 if (ports_.size() > 1)
@@ -249,6 +251,10 @@ void UdpMediaClient::probeTick() {
                 st.reassembler.clear();
                 changed = true;
                 sendProbe(channel, nowMs);
+            } else if (st.confirmRetry) {
+                st.confirmRetry = false;
+                if (st.serverToken)
+                    sendDatagram(channel, buildAck(st.serverToken));
             } else if (nowMs - st.lastProbeMs >= 4000) {
                 sendProbe(channel, nowMs);
             }
@@ -393,12 +399,15 @@ void UdpMediaClient::readPending(Channel channel) {
 
         const auto type = static_cast<PacketType>(plaintext[0]);
         if (type == PacketType::Pong) {
-            if (const auto token = parseProbe(plaintext, PacketType::Pong)) {
-                if (st.ready || *token == st.pendingToken) {
+            if (const auto probe = parseProbe(plaintext, PacketType::Pong)) {
+                if (probe->serverToken != 0 && (st.ready || probe->clientToken == st.pendingToken)) {
                     st.attemptsOnPort = 0;
                     st.totalProbes = 0;
+                    st.serverToken = probe->serverToken;
+                    sendDatagram(channel, buildAck(st.serverToken));
                     if (!st.ready) {
                         st.ready = true;
+                        st.confirmRetry = true;
                         emit stateChanged();
                     }
                 }

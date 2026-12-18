@@ -178,8 +178,14 @@ bool Hub::attach(const VideoConnection& video) {
     if (!p || p->out.done())
         return false;
     if (p->video) {
-        disconnectVideo(*p);
-        usersChanged();
+        if (udp && udp->videoActive(p->udpId)) {
+            if (p->video != &video.out)
+                p->video->stop();
+            p->video = nullptr;
+        } else {
+            disconnectVideo(*p);
+            usersChanged();
+        }
     }
     video.out.push("ready");
     p->video = &video.out;
@@ -199,8 +205,25 @@ void Hub::detach(const VideoConnection& video) {
     std::lock_guard lock(mutex);
     auto* p = lookup(video);
     if (p && p->video == &video.out) {
-        disconnectVideo(*p);
-        usersChanged();
+        p->video->stop();
+        p->video = nullptr;
+        if (!mediaReady(*p)) {
+            leaveVideoRoom(*p);
+            usersChanged();
+        }
+    }
+}
+
+void Hub::udpVideoLost(std::uint64_t udpId) {
+    std::lock_guard lock(mutex);
+    for (auto* p : peers) {
+        if (p->udpId != udpId || p->out.done())
+            continue;
+        if (!mediaReady(*p) && (p->watching || p->call.camera || p->call.screen)) {
+            leaveVideoRoom(*p);
+            usersChanged();
+        }
+        break;
     }
 }
 

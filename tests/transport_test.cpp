@@ -5,6 +5,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
+#include <QPointer>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -207,6 +208,36 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     a.client.sendVideo(desktop);
     ASSERT_TRUE(wait([&] { return b.video == sender + desktop; }))
         << "Subscribed screen delivery" << (a.error + b.error).toStdString();
+    // Dropping and reconnecting the fallback /video WebSocket must keep the subscription alive over UDP.
+    QPointer<QWebSocket> oldVideoSocket;
+    for (auto* socket : b.client.findChildren<QWebSocket*>()) {
+        if (socket->requestUrl().path() == "/video") {
+            oldVideoSocket = socket;
+            socket->abort();
+            break;
+        }
+    }
+    ASSERT_FALSE(oldVideoSocket.isNull()) << "Fallback /video socket not found";
+    ASSERT_TRUE(wait([&] { return oldVideoSocket.isNull(); })) << "Fallback /video socket did not close";
+    const auto desktopAfterDrop = QByteArray(1, screenKind) + "screen-after-ws-drop";
+    b.video.clear();
+    a.client.sendVideo(desktopAfterDrop);
+    ASSERT_TRUE(wait([&] { return b.video == sender + desktopAfterDrop; }))
+        << "UDP screen delivery after /video WS drop" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(b.ready) << "mediaReady dropped while UDP video remained active";
+    ASSERT_TRUE(wait([&] {
+        for (auto* socket : b.client.findChildren<QWebSocket*>()) {
+            if (socket->requestUrl().path() == "/video" &&
+                socket->state() == QAbstractSocket::ConnectedState)
+                return true;
+        }
+        return false;
+    })) << "Fallback /video socket did not reconnect";
+    const auto desktopAfterReconnect = QByteArray(1, screenKind) + "screen-after-ws-reconnect";
+    b.video.clear();
+    a.client.sendVideo(desktopAfterReconnect);
+    ASSERT_TRUE(wait([&] { return b.video == sender + desktopAfterReconnect; }))
+        << "UDP screen delivery after /video WS reconnect" << (a.error + b.error).toStdString();
     const QByteArray stereo = QByteArray("KSA1", 4) + QByteArray(3840, 's');
     b.audio.clear();
     a.client.sendAudio(stereo);

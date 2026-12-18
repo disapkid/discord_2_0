@@ -91,6 +91,28 @@ TEST(UdpMedia, ValidatesEnvelopeHeaderNonceAndReplayWindow) {
     w.accept(10000);
     EXPECT_FALSE(w.check(9744));
     EXPECT_TRUE(w.check(9745));
+
+    const auto ping = buildPing(0x11223344u, 0x55667788u);
+    const auto parsedPing = parseProbe(ping, PacketType::Ping);
+    ASSERT_TRUE(parsedPing.has_value());
+    EXPECT_EQ(parsedPing->clientToken, 0x11223344u);
+    EXPECT_EQ(parsedPing->serverToken, 0x55667788u);
+    EXPECT_FALSE(parseProbe(ping, PacketType::Pong).has_value());
+
+    const auto pong = buildPong(0x11223344u, 0x99aabbccu);
+    const auto parsedPong = parseProbe(pong, PacketType::Pong);
+    ASSERT_TRUE(parsedPong.has_value());
+    EXPECT_EQ(parsedPong->clientToken, 0x11223344u);
+    EXPECT_EQ(parsedPong->serverToken, 0x99aabbccu);
+
+    EXPECT_TRUE(buildAck(0).empty());
+    const auto ack = buildAck(0x99aabbccu);
+    const auto parsedAck = parseAck(ack);
+    ASSERT_TRUE(parsedAck.has_value());
+    EXPECT_EQ(*parsedAck, 0x99aabbccu);
+    std::string zeroAck(5, '\0');
+    zeroAck[0] = static_cast<char>(PacketType::Ack);
+    EXPECT_FALSE(parseAck(zeroAck).has_value());
 }
 
 TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {

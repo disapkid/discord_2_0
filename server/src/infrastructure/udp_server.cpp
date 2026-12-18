@@ -134,25 +134,101 @@ bool openDatagram(const std::uint8_t* raw, std::size_t size, const std::array<st
     return true;
 }
 
+bool sameEndpoint(int fd1, const sockaddr_storage& a, socklen_t alen, int fd2, const sockaddr_storage& b,
+                  socklen_t blen) {
+    if (fd1 < 0 || fd1 != fd2 || !alen || !blen || a.ss_family != b.ss_family)
+        return false;
+    if (a.ss_family == AF_INET) {
+        const auto* x = reinterpret_cast<const sockaddr_in*>(&a);
+        const auto* y = reinterpret_cast<const sockaddr_in*>(&b);
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a.ss_family == AF_INET6) {
+        const auto* x = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* y = reinterpret_cast<const sockaddr_in6*>(&b);
+        return x->sin6_port == y->sin6_port && x->sin6_scope_id == y->sin6_scope_id &&
+               std::memcmp(&x->sin6_addr, &y->sin6_addr, sizeof x->sin6_addr) == 0;
+    }
+    return false;
+}
+
 struct Endpoint {
     int fd = -1;
     sockaddr_storage addr{};
     socklen_t len = 0;
-    std::int64_t lastSeenMs = -100000;
+    bool confirmed = false;
+    std::int64_t confirmedAtMs = -100000;
     static constexpr std::int64_t ttlMs = 15000;
 
-    bool alive(std::int64_t nowMs) const { return fd >= 0 && len > 0 && nowMs - lastSeenMs <= ttlMs; }
+    int candFd = -1;
+    sockaddr_storage candAddr{};
+    socklen_t candLen = 0;
+    std::uint32_t candToken = 0;
+    std::uint32_t prevToken = 0;
+    std::uint64_t rngState = 0;
 
-    void update(int socketFd, const sockaddr_storage& peerAddr, socklen_t peerLen, std::int64_t nowMs) {
+    void seed(std::uint64_t s) { rngState = s ? s : 0x9e3779b97f4a7c15ULL; }
+
+    std::uint32_t nextToken() {
+        for (;;) {
+            rngState += 0x9e3779b97f4a7c15ULL;
+            std::uint64_t z = rngState;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            const auto t = static_cast<std::uint32_t>((z ^ (z >> 31)) & 0xffffffffULL);
+            if (t != 0 && t != candToken && t != prevToken)
+                return t;
+        }
+    }
+
+    bool alive(std::int64_t nowMs) const {
+        return confirmed && fd >= 0 && len > 0 && nowMs - confirmedAtMs <= ttlMs;
+    }
+
+    // Record an incoming Ping without promoting the endpoint to active media delivery.
+    // Returns true if a previously alive endpoint was explicitly reset by the client.
+    bool onPing(int socketFd, const sockaddr_storage& peerAddr, socklen_t peerLen, std::uint32_t echoedToken,
+                std::int64_t nowMs, std::uint32_t& outToken) {
+        bool lost = false;
+        if (echoedToken == 0 && confirmed && sameEndpoint(fd, addr, len, socketFd, peerAddr, peerLen)) {
+            lost = alive(nowMs);
+            confirmed = false;
+        }
+        if (!sameEndpoint(candFd, candAddr, candLen, socketFd, peerAddr, peerLen)) {
+            candFd = socketFd;
+            candAddr = peerAddr;
+            candLen = peerLen;
+            prevToken = 0;
+        } else {
+            prevToken = candToken;
+        }
+        candToken = nextToken();
+        outToken = candToken;
+        return lost;
+    }
+
+    bool onAck(int socketFd, const sockaddr_storage& peerAddr, socklen_t peerLen, std::uint32_t token,
+               std::int64_t nowMs) {
+        if (!token)
+            return false;
+        if (!sameEndpoint(candFd, candAddr, candLen, socketFd, peerAddr, peerLen))
+            return false;
+        if (token != candToken && token != prevToken)
+            return false;
         fd = socketFd;
         addr = peerAddr;
         len = peerLen;
-        lastSeenMs = nowMs;
+        confirmed = true;
+        confirmedAtMs = nowMs;
+        return true;
     }
 };
 
 struct ControlItem {
     Channel channel = Channel::Audio;
+    int fd = -1;
+    sockaddr_storage addr{};
+    socklen_t len = 0;
     std::string plaintext;
 };
 
@@ -160,6 +236,7 @@ struct UdpSession {
     std::uint64_t id = 0;
     std::array<std::uint8_t, keySize> key{};
     Endpoint audioEp, videoEp;
+    bool videoWasAlive = false;
     ReplayWindow audioReplay, videoReplay;
     Reassembler audioReassembler, videoReassembler;
     std::uint64_t audioTxCounter = 1, videoTxCounter = 1;
@@ -177,12 +254,12 @@ struct UdpSession {
 
     bool hasWork() const { return !controlOut.empty() || !audioOut.empty() || !videoOut.empty(); }
 
-    void pushControl(Channel ch, std::string plaintext) {
-        if (plaintext.empty())
+    void pushControl(Channel ch, int fd, const sockaddr_storage& addr, socklen_t len, std::string plaintext) {
+        if (fd < 0 || !len || plaintext.empty())
             return;
         if (controlOut.size() >= 96)
             controlOut.pop_front();
-        controlOut.push_back({ch, std::move(plaintext)});
+        controlOut.push_back({ch, fd, addr, len, std::move(plaintext)});
     }
 };
 
@@ -321,6 +398,7 @@ struct UdpServer::Impl {
         std::string delivered;
         bool deliverVideo = false;
         bool shouldDeliver = false;
+        bool videoLost = false;
         bool notifyTx = false;
         Hub* targetHub = nullptr;
 
@@ -338,13 +416,28 @@ struct UdpServer::Impl {
                 return;
             replay.accept(header->counter);
             auto& ep = header->channel == Channel::Audio ? s.audioEp : s.videoEp;
-            ep.update(fd, peerAddr, peerLen, nowMs);
 
             const auto type = static_cast<PacketType>(plaintext[0]);
             if (type == PacketType::Ping) {
-                if (const auto token = parseProbe(plaintext, PacketType::Ping)) {
-                    s.pushControl(header->channel, buildPong(*token));
+                if (const auto probe = parseProbe(plaintext, PacketType::Ping)) {
+                    std::uint32_t serverToken = 0;
+                    if (ep.onPing(fd, peerAddr, peerLen, probe->serverToken, nowMs, serverToken) &&
+                        header->channel == Channel::Video) {
+                        s.videoWasAlive = false;
+                        s.videoReassembler.clear();
+                        s.videoOut.discard(0, 0);
+                        s.videoCache.clear();
+                        videoLost = true;
+                        targetHub = hub;
+                    }
+                    s.pushControl(header->channel, fd, peerAddr, peerLen,
+                                  buildPong(probe->clientToken, serverToken));
                     notifyTx = true;
+                }
+            } else if (type == PacketType::Ack) {
+                if (const auto token = parseAck(plaintext)) {
+                    if (ep.onAck(fd, peerAddr, peerLen, *token, nowMs) && header->channel == Channel::Video)
+                        s.videoWasAlive = true;
                 }
             } else if (type == PacketType::Audio && header->channel == Channel::Audio) {
                 if (plaintext.size() > 1) {
@@ -365,13 +458,16 @@ struct UdpServer::Impl {
                     }
                 }
             } else if (type == PacketType::Nack && header->channel == Channel::Video) {
-                if (const auto nack = parseNack(plaintext)) {
-                    for (const auto idx : nack->missing) {
-                        if (!s.nackBudget.allow(180))
-                            break;
-                        if (auto chunk = s.videoCache.fragment(nack->msgId, idx, nowMs)) {
-                            s.pushControl(Channel::Video, std::move(*chunk));
-                            notifyTx = true;
+                if (s.videoEp.alive(nowMs)) {
+                    if (const auto nack = parseNack(plaintext)) {
+                        for (const auto idx : nack->missing) {
+                            if (!s.nackBudget.allow(180))
+                                break;
+                            if (auto chunk = s.videoCache.fragment(nack->msgId, idx, nowMs)) {
+                                s.pushControl(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len,
+                                              std::move(*chunk));
+                                notifyTx = true;
+                            }
                         }
                     }
                 }
@@ -380,31 +476,46 @@ struct UdpServer::Impl {
 
         if (notifyTx)
             txCv.notify_one();
+        if (videoLost && targetHub)
+            targetHub->udpVideoLost(header->id);
         if (shouldDeliver && targetHub)
             targetHub->receiveUdp(header->id, std::move(delivered), deliverVideo);
     }
 
     void collectUplinkNacks(std::int64_t nowMs) {
         bool notify = false;
+        std::vector<std::uint64_t> lostVideo;
+        Hub* targetHub = nullptr;
         {
             std::lock_guard lock(mutex);
             for (auto& [id, ptr] : sessions) {
-                (void)id;
                 auto& s = *ptr;
                 s.audioReassembler.collectNacks(nowMs);
                 s.videoCache.prune(nowMs);
                 if (!s.videoEp.alive(nowMs)) {
                     s.videoReassembler.clear();
+                    if (s.videoWasAlive) {
+                        s.videoWasAlive = false;
+                        s.videoOut.discard(0, 0);
+                        s.videoCache.clear();
+                        lostVideo.push_back(id);
+                        targetHub = hub;
+                    }
                     continue;
                 }
                 for (const auto& nack : s.videoReassembler.collectNacks(nowMs)) {
-                    s.pushControl(Channel::Video, buildNack(nack));
+                    s.pushControl(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len,
+                                  buildNack(nack));
                     notify = true;
                 }
             }
         }
         if (notify)
             txCv.notify_one();
+        if (targetHub) {
+            for (const auto id : lostVideo)
+                targetHub->udpVideoLost(id);
+        }
     }
 
     void rxLoop() {
@@ -482,14 +593,13 @@ struct UdpServer::Impl {
             if (!s.controlOut.empty()) {
                 auto item = std::move(s.controlOut.front());
                 s.controlOut.pop_front();
-                const auto& ep = item.channel == Channel::Audio ? s.audioEp : s.videoEp;
-                if (!ep.alive(nowMs))
+                if (item.fd < 0 || !item.len)
                     continue;
                 task.kind = TxTask::Kind::Control;
                 task.channel = item.channel;
-                task.fd = ep.fd;
-                task.addr = ep.addr;
-                task.addrLen = ep.len;
+                task.fd = item.fd;
+                task.addr = item.addr;
+                task.addrLen = item.len;
                 task.baseCounter = item.channel == Channel::Audio ? s.audioTxCounter++ : s.videoTxCounter++;
                 task.single = std::move(item.plaintext);
                 return task;
@@ -629,6 +739,11 @@ void UdpServer::registerPeer(std::uint64_t udpId, const std::string& udpKeyHex) 
     session->id = udpId;
     if (!decodeHex(udpKeyHex, session->key.data(), session->key.size()))
         return;
+    std::uint64_t keyMix = 0;
+    std::memcpy(&keyMix, session->key.data() + 24, sizeof keyMix);
+    const auto nowSeed = static_cast<std::uint64_t>(monotonicMs());
+    session->audioEp.seed(udpId ^ keyMix ^ nowSeed);
+    session->videoEp.seed((udpId * 0x9e3779b97f4a7c15ULL) ^ keyMix ^ (nowSeed << 17));
     std::lock_guard lock(d->mutex);
     const bool existed = d->sessions.count(udpId) != 0;
     d->sessions[udpId] = std::move(session);
