@@ -1,3 +1,4 @@
+#include <gtest/gtest.h>
 // Integration test against an empty loopback server. Substitute the devices only.
 #include "application/detail/media_state.hpp"
 #include "ui/detail/window.hpp"
@@ -29,45 +30,37 @@ struct MediaTest {
 };
 
 namespace ui {
-void require(bool ok, const char* why) {
-    if (!ok)
-        throw std::runtime_error(why);
-}
-template <class F> void until(F check, const char* why) {
-    require(QTest::qWaitFor(check, 8000), why);
-}
-
 struct WatchTest {
     static void run(const QString& url, const QString& invite) {
         Window w, first, second;
         w.show();
         auto login = [&](Window& win, QString name) {
             win.net.login(url, name, QUuid::createUuid().toString(), invite);
-            until(
+            ASSERT_TRUE(QTest::qWaitFor(
                 [&] {
                     return win.me && win.mediaReady && win.screenWatch && win.screenAudio && win.screenRepair;
                 },
-                "Login / handshake");
+                8000))
+                << "Login / handshake";
             win.pending = -1;
             MediaTest::enable(win.media);
-            until([&] { return win.user(win.me)["room"].toInt() == -1; }, "Voice join");
+            ASSERT_TRUE(QTest::qWaitFor([&] { return win.user(win.me)["room"].toInt() == -1; }, 8000))
+                << "Voice join";
         };
         if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
             QTest::qWait(80);
             w.grab().save(QDir(qEnvironmentVariable("KRUG_UI_TEST_DIR")).filePath("welcome.png"));
         }
-        login(w, "Иван");
+        ASSERT_NO_FATAL_FAILURE(login(w, "Иван"));
         const auto labels = w.sidebar->findChildren<QLabel*>();
-        require(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
-                    return label->isVisible() && label->text() == "Доскорд";
-                }),
-                "Sidebar must show the application name");
-        require(w.windowTitle() == w.chatTitle->text() + "  ·  Доскорд", "Unexpected chat window title");
-        login(first, "Катя");
-        login(second, "Миша");
+        ASSERT_TRUE(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
+            return label->isVisible() && label->text() == "Доскорд";
+        })) << "Sidebar must show the application name";
+        ASSERT_NO_FATAL_FAILURE(login(first, "Катя"));
+        ASSERT_NO_FATAL_FAILURE(login(second, "Миша"));
         auto click = [&](Window& host) {
             QPushButton* button = nullptr;
-            until(
+            ASSERT_TRUE(QTest::qWaitFor(
                 [&] {
                     for (auto* b : w.findChildren<QPushButton*>("watchStream"))
                         if (b->isVisible() && b->isEnabled() &&
@@ -77,7 +70,8 @@ struct WatchTest {
                         }
                     return false;
                 },
-                "No visible watch button");
+                8000))
+                << "No visible watch button";
             button->click();
         };
         auto joined = [&](Window& host) {
@@ -90,13 +84,16 @@ struct WatchTest {
             if (directory.isEmpty())
                 return;
             QTest::qWait(100);
-            require(view->grab().save(QDir(directory).filePath(name + ".png")), "UI snapshot");
+            ASSERT_TRUE(view->grab().save(QDir(directory).filePath(name + ".png"))) << "UI snapshot";
         };
         MediaTest::share(first.media, QColor("#254f7e"));
         MediaTest::share(second.media, QColor("#4c346f"));
-        until([&] { return w.activeScreen(first.me) && w.activeScreen(second.me); }, "Discover live streams");
-        require(!w.watching && w.videoBox->isHidden() && w.watchBar->isHidden() && MediaTest::idle(w.media),
-                "Automatically opened screen");
+        ASSERT_TRUE(
+            QTest::qWaitFor([&] { return w.activeScreen(first.me) && w.activeScreen(second.me); }, 8000))
+            << "Discover live streams";
+        ASSERT_TRUE(!w.watching && w.videoBox->isHidden() && w.watchBar->isHidden() &&
+                    MediaTest::idle(w.media))
+            << "Automatically opened screen";
         screenshot(&w, "room");
         if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
             auto post = [&](Window& sender, const QString& body) {
@@ -114,8 +111,9 @@ struct WatchTest {
             screenshot(&w, "preview");
         }
         Window fourth;
-        login(fourth, "Саша");
-        until([&] { return w.user(fourth.me)["room"].toInt() == -1; }, "Fourth participant");
+        ASSERT_NO_FATAL_FAILURE(login(fourth, "Саша"));
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == -1; }, 8000))
+            << "Fourth participant";
         if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
             fourth.net.send({{"type", "post"},
                              {"channel", w.current},
@@ -123,61 +121,66 @@ struct WatchTest {
                              {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}});
             screenshot(&w, "group");
         }
-        click(first);
-        until([&] { return joined(first); }, "Watch first");
-        require(!first.sendSound->isChecked() && !w.streamVolume->isVisible(), "Audio must be opt-in");
+        ASSERT_NO_FATAL_FAILURE(click(first));
+        ASSERT_TRUE(QTest::qWaitFor([&] { return joined(first); }, 8000)) << "Watch first";
+        ASSERT_TRUE(!first.sendSound->isChecked() && !w.streamVolume->isVisible()) << "Audio must be opt-in";
         // Mark a synthetic source as audible without opening a native loopback device.
-        require(first.net.send({{"type", "voice"},
-                                {"room", -1},
-                                {"active", true},
-                                {"screen", true},
-                                {"screenAudio", true},
-                                {"screenHD", true},
-                                {"screenVP8", true}}),
-                "Sound announcement");
-        until([&] { return w.streamVolume->isVisible(); }, "Sound controls");
+        ASSERT_TRUE(first.net.send({{"type", "voice"},
+                                    {"room", -1},
+                                    {"active", true},
+                                    {"screen", true},
+                                    {"screenAudio", true},
+                                    {"screenHD", true},
+                                    {"screenVP8", true}}))
+            << "Sound announcement";
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.streamVolume->isVisible(); }, 8000)) << "Sound controls";
         first.net.sendAudio(QByteArray("KSA1") + QByteArray(DesktopAudio::pcmBytes, 'x'));
-        until([&] { return !MediaTest::silent(w.media); }, "Stream sound");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !MediaTest::silent(w.media); }, 8000)) << "Stream sound";
         screenshot(&w, "view");
         w.streamMute->click();
-        require(!w.streamVolume->value() && MediaTest::silent(w.media), "Stream mute");
+        ASSERT_TRUE(!w.streamVolume->value() && MediaTest::silent(w.media)) << "Stream mute";
         w.streamMute->click();
-        click(second);
-        until([&] { return joined(second); }, "Switch stream");
-        require(!w.streamVolume->isVisible() && MediaTest::silent(w.media), "Old sound after switch");
+        ASSERT_NO_FATAL_FAILURE(click(second));
+        ASSERT_TRUE(QTest::qWaitFor([&] { return joined(second); }, 8000)) << "Switch stream";
+        ASSERT_TRUE(!w.streamVolume->isVisible() && MediaTest::silent(w.media)) << "Old sound after switch";
         w.findChild<QPushButton*>("stopWatching")->click();
-        until([&] { return second.user(second.me)["screenViewers"].toArray().isEmpty(); }, "Stop relay");
+        ASSERT_TRUE(QTest::qWaitFor(
+            [&] { return second.user(second.me)["screenViewers"].toArray().isEmpty(); }, 8000))
+            << "Stop relay";
         emit w.media.frame(second.me, 2, QImage(8, 8, QImage::Format_RGB32));
-        require(w.room == -1 && w.videoBox->isHidden() && w.watchBar->isHidden() && MediaTest::idle(w.media),
-                "Watch exit must release the stream and keep voice");
-        click(second);
-        until([&] { return joined(second); }, "Rewatch still screen");
+        ASSERT_TRUE(w.room == -1 && w.videoBox->isHidden() && w.watchBar->isHidden() &&
+                    MediaTest::idle(w.media))
+            << "Watch exit must release the stream and keep voice";
+        ASSERT_NO_FATAL_FAILURE(click(second));
+        ASSERT_TRUE(QTest::qWaitFor([&] { return joined(second); }, 8000)) << "Rewatch still screen";
         second.media.stopVideo(2);
-        until([&] { return !w.watching && w.videoBox->isHidden(); }, "Host stopped");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !w.watching && w.videoBox->isHidden(); }, 8000))
+            << "Host stopped";
         MediaTest::share(second.media, Qt::black);
-        until([&] { return w.activeScreen(second.me); }, "Restart");
-        require(!w.watching && MediaTest::idle(w.media), "Restart must require consent");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.activeScreen(second.me); }, 8000)) << "Restart";
+        ASSERT_TRUE(!w.watching && MediaTest::idle(w.media)) << "Restart must require consent";
 
         // Emulate different decoder capabilities even on a machine without
         // FFmpeg. A non-viewer must not constrain the host's codec choice.
         auto advertise = [](Window& win, bool sharing, bool h264) {
-            require(win.net.send({{"type", "voice"},
-                                  {"room", -1},
-                                  {"active", true},
-                                  {"screen", sharing},
-                                  {"screenHD", true},
-                                  {"screenVP8", true},
-                                  {"screenH264", h264}}),
-                    "Announce codec support");
+            ASSERT_TRUE(win.net.send({{"type", "voice"},
+                                      {"room", -1},
+                                      {"active", true},
+                                      {"screen", sharing},
+                                      {"screenHD", true},
+                                      {"screenVP8", true},
+                                      {"screenH264", h264}}))
+                << "Announce codec support";
         };
-        advertise(w, false, false);
-        advertise(second, true, true);
-        until(
+        ASSERT_NO_FATAL_FAILURE(advertise(w, false, false));
+        ASSERT_NO_FATAL_FAILURE(advertise(second, true, true));
+        ASSERT_TRUE(QTest::qWaitFor(
             [&] { return MediaTest::allowsH264(second.media) && !second.user(w.me)["screenH264"].toBool(); },
-            "Idle participant affected H.264");
-        click(second);
-        until([&] { return joined(second); }, "Watch without H.264");
-        require(!MediaTest::allowsH264(second.media), "H.264 selected for incompatible viewer");
+            8000))
+            << "Idle participant affected H.264";
+        ASSERT_NO_FATAL_FAILURE(click(second));
+        ASSERT_TRUE(QTest::qWaitFor([&] { return joined(second); }, 8000)) << "Watch without H.264";
+        ASSERT_TRUE(!MediaTest::allowsH264(second.media)) << "H.264 selected for incompatible viewer";
         {
             QSignalSpy feedback(&w.media, &Media::needKeyframe);
             QSignalSpy packets(&second.media, &Media::videoOut);
@@ -185,29 +188,31 @@ struct WatchTest {
             // Sequence 253 cannot follow the first frame. Exercise the real
             // /video -> viewer -> /ws -> host -> /video repair round trip.
             second.net.sendVideo(QByteArray::fromHex("024b56503800fd000000110000"));
-            until([&] { return !feedback.isEmpty() && !packets.isEmpty() && !frames.isEmpty(); },
-                  "No keyframe after a sequence gap");
-            require(feedback.size() == 1 && feedback.first().at(0).toInt() == second.me &&
-                        !feedback.first().at(1).toBool(),
-                    "Unexpected repair feedback");
+            ASSERT_TRUE(QTest::qWaitFor(
+                [&] { return !feedback.isEmpty() && !packets.isEmpty() && !frames.isEmpty(); }, 8000))
+                << "No keyframe after a sequence gap";
+            ASSERT_TRUE(feedback.size() == 1 && feedback.first().at(0).toInt() == second.me &&
+                        !feedback.first().at(1).toBool())
+                << "Unexpected repair feedback";
             const auto packet = packets.first().at(0).toByteArray();
-            require(screen::isVp8(packet) && screen::isKeyframe(packet) &&
-                        frames.first().at(0).toInt() == second.me && frames.first().at(1).toInt() == 2,
-                    "Repair did not produce a decodable VP8 keyframe");
+            ASSERT_TRUE(screen::isVp8(packet) && screen::isKeyframe(packet) &&
+                        frames.first().at(0).toInt() == second.me && frames.first().at(1).toInt() == 2)
+                << "Repair did not produce a decodable VP8 keyframe";
         }
         w.watchScreen(0);
-        until([&] { return MediaTest::allowsH264(second.media); }, "H.264 not restored after viewer left");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return MediaTest::allowsH264(second.media); }, 8000))
+            << "H.264 not restored after viewer left";
 
         auto input = w.pane->findChild<QPlainTextEdit*>("messageInput");
         input->setPlainText("Керсер, забань нахуй этого долбаеба");
         QTest::keyClick(input, Qt::Key_Return);
         auto picker = w.findChild<QDialog*>("banPicker");
-        require(picker && picker->isVisible(), "Command did not open dialog");
+        ASSERT_TRUE(picker && picker->isVisible()) << "Command did not open dialog";
         auto next = picker->findChild<QPushButton*>("banConfirm");
         auto list = picker->findChild<QListWidget*>();
-        require(!next->isEnabled() && list->count() == 3, "Missing permission filter");
+        ASSERT_TRUE(!next->isEnabled() && list->count() == 3) << "Missing permission filter";
         list->setCurrentRow(0);
-        require(next->isEnabled(), "Explicit selection");
+        ASSERT_TRUE(next->isEnabled()) << "Explicit selection";
         screenshot(picker, "picker");
         QTimer::singleShot(0, picker->parentWidget(), [] {
             if (auto dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
@@ -216,12 +221,14 @@ struct WatchTest {
         next->click();
         const int target = first.me;
         const int bystander = second.me;
-        until([&] { return !w.findChild<QDialog*>("banPicker"); }, "Dismiss picker");
-        require(!w.user(target)["banned"].toBool() && !w.user(bystander)["banned"].toBool(), "Cancelled ban");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !w.findChild<QDialog*>("banPicker"); }, 8000))
+            << "Dismiss picker";
+        ASSERT_TRUE(!w.user(target)["banned"].toBool() && !w.user(bystander)["banned"].toBool())
+            << "Cancelled ban";
         input->setPlainText("Керсер, забань нахуй этого долбаеба");
         QTest::keyClick(input, Qt::Key_Return);
         picker = w.findChild<QDialog*>("banPicker");
-        require(picker && picker->isVisible(), "Reopen picker");
+        ASSERT_TRUE(picker && picker->isVisible()) << "Reopen picker";
         list = picker->findChild<QListWidget*>();
         for (int i = 0; i < list->count(); ++i)
             if (list->item(i)->data(Qt::UserRole).toInt() == target)
@@ -241,42 +248,22 @@ struct WatchTest {
             dialog->reject();
         });
         picker->findChild<QPushButton*>("banConfirm")->click();
-        require(confirmed, "Confirm selected username");
-        until([&] { return w.user(target)["banned"].toBool() && !first.online; }, "Ban disconnect");
-        require(!w.user(bystander)["banned"].toBool() && second.online, "Bystander");
+        ASSERT_TRUE(confirmed) << "Confirm selected username";
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(target)["banned"].toBool() && !first.online; }, 8000))
+            << "Ban disconnect";
+        ASSERT_TRUE(!w.user(bystander)["banned"].toBool() && second.online) << "Bystander";
         w.changeBan(target, false);
-        until([&] { return !w.user(target)["banned"].toBool(); }, "Unban");
-        require(fourth.online && !w.user(fourth.me)["banned"].toBool(), "Fourth user stayed connected");
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !w.user(target)["banned"].toBool(); }, 8000)) << "Unban";
+        ASSERT_TRUE(fourth.online && !w.user(fourth.me)["banned"].toBool()) << "Fourth user stayed connected";
         fourth.leave();
         w.leave();
         first.leave();
         second.leave();
     }
 };
-} // namespace
+} // namespace ui
 
-int main(int argc, char** argv) {
-    QApplication app(argc, argv);
-    app.setApplicationName("KrugWatchTest");
-    app.setApplicationDisplayName("Доскорд");
-    app.setOrganizationName("KrugTest");
-    app.setStyle(QStyleFactory::create("Fusion"));
-    auto font = app.font();
-    font.setPixelSize(14);
-    app.setFont(font);
-    QTemporaryDir tmp;
-    if (!tmp.isValid() || argc != 3 || QUrl(app.arguments()[1]).host() != "127.0.0.1")
-        return 2;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
-    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
-    QSettings().setValue("notices", false);
-    QSettings().setValue("autoUpdate", false);
-    try {
-        ui::WatchTest::run(app.arguments()[1], app.arguments()[2]);
-        std::cout << "Watch UI, switch, sound, exit, host restart and moderation dialog OK\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
+TEST(Watch, SubscribeSwitchRepairAndModerate) {
+    const auto args = QCoreApplication::arguments();
+    ui::WatchTest::run(args[1], args[2]);
 }

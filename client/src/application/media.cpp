@@ -83,6 +83,8 @@ void Media::Impl::tick() {
         if (auto cast = broadcasts.value(kind); cast && cast->sink && !cast->busy && now >= cast->next)
             capture(kind, cast, now);
     }
+    if (const auto cast = broadcasts.value(screenKind); cast && cast->sink)
+        previewScreen(cast, now);
 }
 
 Media::Media(QObject* parent) : QObject(parent), d(std::make_unique<Impl>(this)) {}
@@ -289,7 +291,7 @@ void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8, bo
     cast->dueNs = cast->next = 0;
     cast->draining = false;
     if (cast->announced)
-        cast->pauseSource(!d->screenReady());
+        cast->pauseSource(!d->sourceNeeded());
     if (!d->screenReady()) {
         d->desktop.reset();
         cast->statsSince = -1;
@@ -329,6 +331,17 @@ void Media::setVideoBacklog(std::function<qint64()> queuedBytes) {
 
 void Media::clearViewers() {
     d->viewers.clear();
+}
+
+void Media::setScreenPreview(bool on) {
+    if (d->preview == on)
+        return;
+    d->preview = on;
+    if (const auto cast = d->broadcasts.value(screenKind)) {
+        cast->previewAt = 0;
+        if (cast->announced)
+            cast->pauseSource(!d->sourceNeeded());
+    }
 }
 
 void Media::stopVideo(int kind) {

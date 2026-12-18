@@ -27,6 +27,10 @@ class Window : public QWidget {
     QTimer toastTimer, ringTimer, watchTimer;
     QWidget *watchBar, *privateWatch;
     QLabel *watchTitle, *audience;
+    QWidget* broadcastInfo;
+    Preview* screenPreview;
+    QToolButton* previewToggle;
+    bool showPreview = true;
     int watching = 0;
     bool screenWatch = false, screenAudio = false, screenRepair = false;
     QCheckBox* sendSound;

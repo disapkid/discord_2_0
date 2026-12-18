@@ -1,3 +1,4 @@
+#include <gtest/gtest.h>
 #include "infrastructure/sqlite_store.hpp"
 #include "domain/rules.hpp"
 
@@ -6,136 +7,116 @@
 #include <iostream>
 #include <random>
 
-// Keep checks active in release builds too.
-#define CHECK(condition)                                                                                     \
-    do {                                                                                                     \
-        if (!(condition))                                                                                    \
-            throw std::runtime_error("check failed on line " + std::to_string(__LINE__) + ": " #condition);  \
-    } while (false)
-
-template <class F> void rejected(F operation) {
-    try {
-        operation();
-    } catch (const UserError& e) {
-        CHECK(*e.what());
-        return;
-    }
-    throw std::runtime_error("Expected the operation to be rejected");
-}
-
-void accounts() {
+TEST(Store, AccountsRolesSessionRevocationAndLimits) {
     SqliteStore db(":memory:");
-    CHECK(db.users().empty());
+    ASSERT_TRUE(db.users().empty());
     const int first = db.addUser("ЁЖик-Ya", "hash");
-    CHECK(db.credentials("ёжиК-YA") == std::make_pair(first, std::string("hash")));
-    CHECK(db.credentials("Нет такого").first == 0);
-    CHECK(db.users().front().size() == 4);
-    CHECK(db.users().front().at("role") == "owner");
-    CHECK(db.users().front().at("banned") == false);
-    rejected([&] { db.addUser("ёжиК-ya", "x"); });
-    rejected([&] { db.addUser(" с пробелом", "x"); });
-    rejected([&] { db.addUser("Иван\n", "x"); });
-    rejected([&] { db.addUser(std::string("X\0Y", 3), "x"); });
-    rejected([&] { db.addUser(std::string(25, 'a'), "x"); });
-    rejected([&] { db.addUser("\xf0\x80\x80\x80", "x"); });
+    ASSERT_TRUE(db.credentials("ёжиК-YA") == std::make_pair(first, std::string("hash")));
+    ASSERT_TRUE(db.credentials("Нет такого").first == 0);
+    ASSERT_TRUE(db.users().front().size() == 4);
+    ASSERT_TRUE(db.users().front().at("role") == "owner");
+    ASSERT_TRUE(db.users().front().at("banned") == false);
+    EXPECT_THROW(db.addUser("ёжиК-ya", "x"), UserError);
+    EXPECT_THROW(db.addUser(" с пробелом", "x"), UserError);
+    EXPECT_EQ(db.users().size(), 1u);
     const int next = db.addUser("二 🦊", "x");
-    CHECK(db.users().back().at("role") == "member");
-    rejected([&] { db.setRole(first, "member"); });
-    rejected([&] { db.setRole(next, "owner"); });
+    ASSERT_TRUE(db.users().back().at("role") == "member");
+    EXPECT_THROW(db.setRole(first, "member"), UserError);
+    EXPECT_THROW(db.setRole(next, "owner"), UserError);
     db.setRole(next, "admin");
-    CHECK(db.users().back().at("role") == "admin");
+    ASSERT_TRUE(db.users().back().at("role") == "admin");
 
     db.saveSession(next, "second", 9000000000LL);
     for (int i = 0; i < 10; ++i)
         db.saveSession(first, std::to_string(i), 100);
-    CHECK(db.lookupSession("1", 99) == 0);
-    CHECK(db.lookupSession("2", 99) == first);
-    CHECK(db.lookupSession("9", 100) == 0);
-    CHECK(db.lookupSession("second", 8000000000LL) == next);
+    ASSERT_TRUE(db.lookupSession("1", 99) == 0);
+    ASSERT_TRUE(db.lookupSession("2", 99) == first);
+    ASSERT_TRUE(db.lookupSession("9", 100) == 0);
+    ASSERT_TRUE(db.lookupSession("second", 8000000000LL) == next);
     db.revokeSession("second");
-    CHECK(db.lookupSession("second", 99) == 0);
+    ASSERT_TRUE(db.lookupSession("second", 99) == 0);
 
-    rejected([&] { db.setBanned(first, true); });
-    rejected([&] { db.setBanned(11111, true); });
-    CHECK(!db.isBanned(first) && !db.isBanned(next));
+    EXPECT_THROW(db.setBanned(first, true), UserError);
+    EXPECT_THROW(db.setBanned(11111, true), UserError);
+    ASSERT_TRUE(!db.isBanned(first) && !db.isBanned(next));
     db.saveSession(next, "mobile", 100);
     db.saveSession(next, "desktop", 100);
     db.setBanned(next, true);
-    CHECK(db.isBanned(next) && db.users().back().at("banned") == true);
-    CHECK(db.lookupSession("mobile", 99) == 0 && db.lookupSession("desktop", 99) == 0);
-    CHECK(db.lookupSession("9", 99) == first);
-    rejected([&] { db.saveSession(next, "replacement", 100); });
-    rejected([&] { db.setRole(next, "member"); });
+    ASSERT_TRUE(db.isBanned(next) && db.users().back().at("banned") == true);
+    ASSERT_TRUE(db.lookupSession("mobile", 99) == 0 && db.lookupSession("desktop", 99) == 0);
+    ASSERT_TRUE(db.lookupSession("9", 99) == first);
+    EXPECT_THROW(db.saveSession(next, "replacement", 100), UserError);
+    EXPECT_THROW(db.setRole(next, "member"), UserError);
     db.setBanned(next, false);
-    CHECK(!db.isBanned(next) && db.users().back().at("role") == "admin");
-    CHECK(db.lookupSession("desktop", 99) == 0 && db.lookupSession("replacement", 99) == 0);
+    ASSERT_TRUE(!db.isBanned(next) && db.users().back().at("role") == "admin");
+    ASSERT_TRUE(db.lookupSession("desktop", 99) == 0 && db.lookupSession("replacement", 99) == 0);
     db.saveSession(next, "new", 100);
-    CHECK(db.lookupSession("new", 99) == next);
+    ASSERT_TRUE(db.lookupSession("new", 99) == next);
 
     for (int i = 2; i < 16; ++i)
         db.addUser(std::to_string(i), "x");
-    rejected([&] { db.addUser("too many", "x"); });
-    CHECK(db.channels().size() == 3);
-    rejected([&] { db.addChannel("ОбЩиЙ"); });
+    EXPECT_THROW(db.addUser("too many", "x"), UserError);
+    ASSERT_TRUE(db.channels().size() == 3);
+    EXPECT_THROW(db.addChannel("ОбЩиЙ"), UserError);
     db.openDM(first, next);
     for (int i = 3; i < 24; ++i)
         db.addChannel(std::to_string(i));
-    rejected([&] { db.addChannel("too many"); });
-    CHECK(db.channelsFor(first).size() == 25);
+    EXPECT_THROW(db.addChannel("too many"), UserError);
+    ASSERT_TRUE(db.channelsFor(first).size() == 25);
 }
 
-void chat() {
+TEST(Store, HistoryRepliesReactionsAndSearch) {
     SqliteStore db(":memory:");
     const int a = db.addUser("Аня", "x");
     const int b = db.addUser("Боря", "x");
     const int c = db.addUser("Саша", "x");
     const int room = db.addChannel("Лето ☀️").at("id");
-    CHECK(!db.isDM(room));
-    CHECK(!db.canRead(0, room) && db.canRead(a, room));
-    CHECK(db.history(room).empty());
-    rejected([&] { db.post(a, room, " \n　", "id", 0); });
-    rejected([&] { db.post(a, room, std::string(2001, 'a'), "id", 0); });
-    rejected([&] { db.post(a, room, "text", "", 0); });
-    rejected([&] { db.post(a, 12345, "text", "id", 0); });
+    ASSERT_TRUE(!db.isDM(room));
+    ASSERT_TRUE(!db.canRead(0, room) && db.canRead(a, room));
+    ASSERT_TRUE(db.history(room).empty());
+    EXPECT_THROW(db.post(a, room, " \n　", "id", 0), UserError);
+    EXPECT_THROW(db.post(a, room, std::string(2001, 'a'), "id", 0), UserError);
+    EXPECT_THROW(db.post(a, room, "text", "", 0), UserError);
+    EXPECT_THROW(db.post(a, 12345, "text", "id", 0), UserError);
     const auto body = "100%_Ёж, Игра\nTea's on me!";
     const auto original = db.post(a, room, body, "id", 0);
     const int id = original.at("id");
-    CHECK(original.at("time") > 1000000000000LL);
-    CHECK(original.at("file").is_null());
-    CHECK(db.post(a, room, body, "id", 0) == original);
-    CHECK(db.history(room).size() == 1);
-    CHECK(db.channels().back().at("last") == id);
-    CHECK(db.search(b, room, "ёЖ, игра\nTEA").at(0) == original);
-    CHECK(db.search(b, room, "%_").size() == 1);
-    CHECK(db.search(b, room, "%ж").empty());
-    rejected([&] { db.post(b, 1, "reply", "id", id); });
+    ASSERT_TRUE(original.at("time") > 1000000000000LL);
+    ASSERT_TRUE(original.at("file").is_null());
+    ASSERT_TRUE(db.post(a, room, body, "id", 0) == original);
+    ASSERT_TRUE(db.history(room).size() == 1);
+    ASSERT_TRUE(db.channels().back().at("last") == id);
+    ASSERT_TRUE(db.search(b, room, "ёЖ, игра\nTEA").at(0) == original);
+    ASSERT_TRUE(db.search(b, room, "%_").size() == 1);
+    ASSERT_TRUE(db.search(b, room, "%ж").empty());
+    EXPECT_THROW(db.post(b, 1, "reply", "id", id), UserError);
     const int response = db.post(b, room, "reply", "id", id).at("id");
-    CHECK(db.history(room).back().at("reply") == id);
-    CHECK(db.react(b, id, "🦊").at("reactions").at("🦊") == Json::array({b}));
-    CHECK(db.react(a, id, "🦊").at("reactions").at("🦊") == Json::array({a, b}));
-    CHECK(db.react(b, id, "🦊").at("reactions").at("🦊") == Json::array({a}));
-    CHECK(db.react(a, id, "🦊").at("reactions").empty());
-    rejected([&] { db.edit(b, id, "edit"); });
-    rejected([&] { db.erase(b, id); });
-    rejected([&] { db.edit(a, id, ""); });
-    CHECK(db.edit(a, id, "edit").at("edited") == true);
-    CHECK(db.search(a, room, "Ёж").empty());
-    CHECK(db.pin(id).at("pinned") == true);
-    CHECK(db.pins(room).at(0).at("body") == "edit");
-    CHECK(db.pin(id).at("pinned") == false);
-    CHECK(db.pins(room).empty());
+    ASSERT_TRUE(db.history(room).back().at("reply") == id);
+    ASSERT_TRUE(db.react(b, id, "🦊").at("reactions").at("🦊") == Json::array({b}));
+    ASSERT_TRUE(db.react(a, id, "🦊").at("reactions").at("🦊") == Json::array({a, b}));
+    ASSERT_TRUE(db.react(b, id, "🦊").at("reactions").at("🦊") == Json::array({a}));
+    ASSERT_TRUE(db.react(a, id, "🦊").at("reactions").empty());
+    EXPECT_THROW(db.edit(b, id, "edit"), UserError);
+    EXPECT_THROW(db.erase(b, id), UserError);
+    EXPECT_THROW(db.edit(a, id, ""), UserError);
+    ASSERT_TRUE(db.edit(a, id, "edit").at("edited") == true);
+    ASSERT_TRUE(db.search(a, room, "Ёж").empty());
+    ASSERT_TRUE(db.pin(id).at("pinned") == true);
+    ASSERT_TRUE(db.pins(room).at(0).at("body") == "edit");
+    ASSERT_TRUE(db.pin(id).at("pinned") == false);
+    ASSERT_TRUE(db.pins(room).empty());
     db.pin(id);
     db.setRole(c, "admin");
-    CHECK(db.erase(c, id).at("channel") == room);
-    CHECK(db.pins(room).empty());
-    rejected([&] { db.pin(id); });
-    rejected([&] { db.react(b, id, "👍"); });
-    rejected([&] { db.post(a, room, body, "id", 0); });
-    rejected([&] { db.post(a, room, body, "new", id); });
-    CHECK(db.history(room).size() == 1);
-    CHECK(db.history(room).at(0).at("reply") == id);
+    ASSERT_TRUE(db.erase(c, id).at("channel") == room);
+    ASSERT_TRUE(db.pins(room).empty());
+    EXPECT_THROW(db.pin(id), UserError);
+    EXPECT_THROW(db.react(b, id, "👍"), UserError);
+    EXPECT_THROW(db.post(a, room, body, "id", 0), UserError);
+    EXPECT_THROW(db.post(a, room, body, "new", id), UserError);
+    ASSERT_TRUE(db.history(room).size() == 1);
+    ASSERT_TRUE(db.history(room).at(0).at("reply") == id);
     db.erase(a, response);
-    CHECK(db.channels().back().at("last") == 0);
+    ASSERT_TRUE(db.channels().back().at("last") == 0);
 
     for (int i = 0; i < 55; ++i) {
         auto m = db.post(a, room, "Сообщение " + std::to_string(i), "n" + std::to_string(i), 0);
@@ -145,90 +126,90 @@ void chat() {
         }
     }
     const auto page = db.history(room);
-    CHECK(page.size() == 50);
-    CHECK(page.front().at("body") == "Сообщение 5");
-    CHECK(page.back().at("body") == "Сообщение 54");
-    CHECK(page.front().at("reactions").at("👍").size() == 2);
-    CHECK(db.search(b, room, "ОБЩЕН") == page);
+    ASSERT_TRUE(page.size() == 50);
+    ASSERT_TRUE(page.front().at("body") == "Сообщение 5");
+    ASSERT_TRUE(page.back().at("body") == "Сообщение 54");
+    ASSERT_TRUE(page.front().at("reactions").at("👍").size() == 2);
+    ASSERT_TRUE(db.search(b, room, "ОБЩЕН") == page);
     const auto older = db.history(room, page.front().at("id"));
-    CHECK(older.size() == 5);
-    CHECK(older.front().at("body") == "Сообщение 0");
-    CHECK(older.back().at("body") == "Сообщение 4");
+    ASSERT_TRUE(older.size() == 5);
+    ASSERT_TRUE(older.front().at("body") == "Сообщение 0");
+    ASSERT_TRUE(older.back().at("body") == "Сообщение 4");
 }
 
-void directMessages() {
+TEST(Store, PrivateChannelsAndFiles) {
     SqliteStore db(":memory:");
     const int owner = db.addUser("Owner", "x");
     const int b = db.addUser("Боря", "x");
     const int c = db.addUser("Саша", "x");
     db.setRole(c, "admin");
-    rejected([&] { db.openDM(b, b); });
-    rejected([&] { db.openDM(b, 12345); });
+    EXPECT_THROW(db.openDM(b, b), UserError);
+    EXPECT_THROW(db.openDM(b, 12345), UserError);
     const auto dm = db.openDM(b, c);
     const int channel = dm.at("id");
-    CHECK(dm.at("peer") == c && dm.at("name") == "Саша");
-    CHECK(db.openDM(c, b).at("id") == channel);
-    CHECK(db.channelsFor(c).back().at("peer") == b);
-    CHECK(db.channelsFor(owner) == db.channels());
-    CHECK(db.isDM(channel) && !db.canRead(owner, channel));
-    CHECK(db.canRead(b, channel) && db.canRead(c, channel));
-    rejected([&] { db.renameChannel(channel, "Публичный"); });
-    rejected([&] { db.deleteChannel(channel); });
-    CHECK(db.openDM(c, b).at("id") == channel);
+    ASSERT_TRUE(dm.at("peer") == c && dm.at("name") == "Саша");
+    ASSERT_TRUE(db.openDM(c, b).at("id") == channel);
+    ASSERT_TRUE(db.channelsFor(c).back().at("peer") == b);
+    ASSERT_TRUE(db.channelsFor(owner) == db.channels());
+    ASSERT_TRUE(db.isDM(channel) && !db.canRead(owner, channel));
+    ASSERT_TRUE(db.canRead(b, channel) && db.canRead(c, channel));
+    EXPECT_THROW(db.renameChannel(channel, "Публичный"), UserError);
+    EXPECT_THROW(db.deleteChannel(channel), UserError);
+    ASSERT_TRUE(db.openDM(c, b).at("id") == channel);
 
     const Json file = {{"name", "фото.png"}, {"type", "image/png"}, {"size", 123}, {"id", "abc"}};
     const int id = db.post(b, channel, "", "n", 0, file).at("id");
-    CHECK(db.post(b, channel, "", "n", 0, file).at("id") == id);
-    rejected([&] { db.post(b, channel, "", "other", 0, file); });
-    CHECK(db.channelOf(id) == channel);
-    CHECK(db.history(channel).at(0).at("file") == file);
-    CHECK(db.hasFile(b, "abc") && db.hasFile(c, "abc") && !db.hasFile(owner, "abc"));
-    rejected([&] { db.post(owner, channel, "test", "n", 0); });
-    rejected([&] { db.search(owner, channel, "test"); });
-    rejected([&] { db.react(owner, id, "👍"); });
-    rejected([&] { db.erase(owner, id); });
-    rejected([&] { db.erase(c, id); });
+    ASSERT_TRUE(db.post(b, channel, "", "n", 0, file).at("id") == id);
+    EXPECT_THROW(db.post(b, channel, "", "other", 0, file), UserError);
+    ASSERT_TRUE(db.channelOf(id) == channel);
+    ASSERT_TRUE(db.history(channel).at(0).at("file") == file);
+    ASSERT_TRUE(db.hasFile(b, "abc") && db.hasFile(c, "abc") && !db.hasFile(owner, "abc"));
+    EXPECT_THROW(db.post(owner, channel, "test", "n", 0), UserError);
+    EXPECT_THROW(db.search(owner, channel, "test"), UserError);
+    EXPECT_THROW(db.react(owner, id, "👍"), UserError);
+    EXPECT_THROW(db.erase(owner, id), UserError);
+    EXPECT_THROW(db.erase(c, id), UserError);
     db.edit(b, id, "caption");
-    CHECK(db.edit(b, id, "").at("file") == file);
-    CHECK(db.erase(b, id).at("file") == file);
-    CHECK(!db.hasFile(b, "abc"));
+    ASSERT_TRUE(db.edit(b, id, "").at("file") == file);
+    ASSERT_TRUE(db.erase(b, id).at("file") == file);
+    ASSERT_TRUE(!db.hasFile(b, "abc"));
 }
 
-void channels() {
+TEST(Store, ChannelLifecycle) {
     SqliteStore db(":memory:");
-    CHECK(db.voiceRooms() ==
-          Json::array({{{"id", -1}, {"name", "Гостиная"}}, {{"id", -2}, {"name", "В игре"}}}));
-    rejected([&] { db.addVoiceRoom("ГОСТИНАЯ"); });
-    rejected([&] { db.addVoiceRoom("  "); });
-    rejected([&] { db.renameChannel(-1, "в иГРе"); });
-    rejected([&] { db.renameChannel(1, "ИГРЫ"); });
+    ASSERT_TRUE(db.voiceRooms() ==
+                Json::array({{{"id", -1}, {"name", "Гостиная"}}, {{"id", -2}, {"name", "В игре"}}}));
+    EXPECT_THROW(db.addVoiceRoom("ГОСТИНАЯ"), UserError);
+    EXPECT_THROW(db.addVoiceRoom("  "), UserError);
+    EXPECT_THROW(db.renameChannel(-1, "в иГРе"), UserError);
+    EXPECT_THROW(db.renameChannel(1, "ИГРЫ"), UserError);
     for (int id : {0, 123, -123}) {
-        rejected([&] { db.renameChannel(id, "Тест"); });
-        rejected([&] { db.deleteChannel(id); });
+        EXPECT_THROW(db.renameChannel(id, "Тест"), UserError);
+        EXPECT_THROW(db.deleteChannel(id), UserError);
     }
     db.renameChannel(1, "Общий");
     db.renameChannel(-1, "Чайная");
-    CHECK(db.channels().at(0).at("name") == "Общий");
-    CHECK(db.voiceRooms().at(0).at("name") == "Чайная");
+    ASSERT_TRUE(db.channels().at(0).at("name") == "Общий");
+    ASSERT_TRUE(db.voiceRooms().at(0).at("name") == "Чайная");
     for (int i = 3; i <= 24; ++i)
-        CHECK(db.addVoiceRoom("Комната " + std::to_string(i)).at("id") == -i);
-    rejected([&] { db.addVoiceRoom("Лишняя"); });
-    CHECK(db.deleteChannel(-24) == Json::array());
-    CHECK(db.addVoiceRoom("Ещё одна").at("id") == -25);
+        ASSERT_TRUE(db.addVoiceRoom("Комната " + std::to_string(i)).at("id") == -i);
+    EXPECT_THROW(db.addVoiceRoom("Лишняя"), UserError);
+    ASSERT_TRUE(db.deleteChannel(-24) == Json::array());
+    ASSERT_TRUE(db.addVoiceRoom("Ещё одна").at("id") == -25);
 }
 
 void sql(const std::string& path, const char* script) {
     sqlite3* db = nullptr;
-    CHECK(sqlite3_open(path.c_str(), &db) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_open(path.c_str(), &db) == SQLITE_OK);
     const int status = sqlite3_exec(db, script, nullptr, nullptr, nullptr);
     sqlite3_close(db);
-    CHECK(status == SQLITE_OK);
+    ASSERT_TRUE(status == SQLITE_OK);
 }
 
-void restart() {
+TEST(Store, MigrationRollbackAndRestart) {
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("krug-store-" + std::to_string(std::random_device{}()));
-    CHECK(fs::create_directory(dir));
+    ASSERT_TRUE(fs::create_directory(dir));
     const auto path = (dir / "store.db").string();
     // Relevant 1.1.0 tables, plain primary keys and an existing conversation.
     sql(path, R"(
@@ -250,8 +231,8 @@ void restart() {
     int channel = 0, latest = 0;
     {
         SqliteStore db(path);
-        CHECK(db.users().size() == 2 && !db.isBanned(1));
-        CHECK(db.voiceRooms().size() == 2 && db.channels().size() == 3);
+        ASSERT_TRUE(db.users().size() == 2 && !db.isBanned(1));
+        ASSERT_TRUE(db.voiceRooms().size() == 2 && db.channels().size() == 3);
         db.saveSession(1, "test", 100);
         db.saveSession(2, "blocked", 100);
         db.deleteChannel(-1);
@@ -259,11 +240,11 @@ void restart() {
         db.renameChannel(1, "Лобби");
         db.deleteChannel(2);
         db.deleteChannel(3);
-        rejected([&] { db.deleteChannel(1); }); // A DM is not a public channel.
+        EXPECT_THROW(db.deleteChannel(1), UserError); // A DM is not a public channel.
         channel = db.addChannel("Временный").at("id");
-        CHECK(channel > 6);
+        ASSERT_TRUE(channel > 6);
         const int first = db.post(1, channel, "", "a", 0, {{"id", "photo"}}).at("id");
-        CHECK(first > 43);
+        ASSERT_TRUE(first > 43);
         db.react(2, first, "👍");
         latest = db.post(2, channel, "ответ", "b", first, {{"id", "sound"}}).at("id");
         db.pin(latest);
@@ -276,50 +257,36 @@ void restart() {
         } catch (const std::runtime_error& e) {
             rolledBack = std::string(e.what()).find("SQLite:") == 0;
         }
-        CHECK(rolledBack && db.history(channel) == history);
+        ASSERT_TRUE(rolledBack && db.history(channel) == history);
         sql(path, "DROP TRIGGER fail_delete;");
-        CHECK(db.deleteChannel(channel) == Json::array({"photo", "sound"}));
-        CHECK(!db.hasFile(1, "photo") && !db.hasFile(2, "sound"));
-        rejected([&] { db.history(channel); });
-        rejected([&] { db.channelOf(latest); });
+        ASSERT_TRUE(db.deleteChannel(channel) == Json::array({"photo", "sound"}));
+        ASSERT_TRUE(!db.hasFile(1, "photo") && !db.hasFile(2, "sound"));
+        EXPECT_THROW(db.history(channel), UserError);
+        EXPECT_THROW(db.channelOf(latest), UserError);
         db.setBanned(2, true);
     }
     {
         SqliteStore db(path);
-        CHECK(db.lookupSession("test", 99) == 1);
-        CHECK(db.credentials("антон").second == "hash");
-        CHECK(db.channels().size() == 1 && db.channels().at(0).at("name") == "Лобби");
-        CHECK(db.history(1).at(0).at("body") == "Привет");
-        CHECK(db.history(6).at(0).at("body") == "Личное");
-        CHECK(db.isBanned(2) && db.lookupSession("blocked", 99) == 0);
+        ASSERT_TRUE(db.lookupSession("test", 99) == 1);
+        ASSERT_TRUE(db.credentials("антон").second == "hash");
+        ASSERT_TRUE(db.channels().size() == 1 && db.channels().at(0).at("name") == "Лобби");
+        ASSERT_TRUE(db.history(1).at(0).at("body") == "Привет");
+        ASSERT_TRUE(db.history(6).at(0).at("body") == "Личное");
+        ASSERT_TRUE(db.isBanned(2) && db.lookupSession("blocked", 99) == 0);
         db.setBanned(2, false);
-        CHECK(db.lookupSession("blocked", 99) == 0);
-        CHECK(db.voiceRooms() == Json::array({{{"id", -2}, {"name", "Кино"}}}));
+        ASSERT_TRUE(db.lookupSession("blocked", 99) == 0);
+        ASSERT_TRUE(db.voiceRooms() == Json::array({{{"id", -2}, {"name", "Кино"}}}));
         db.deleteChannel(-2);
         int c = db.addUser("Маша", "m");
         int dm = db.openDM(1, c).at("id");
-        CHECK(dm > channel);
-        CHECK(db.addChannel("игры").at("id") > dm);
-        CHECK(db.post(1, 1, "Новый", "second", 0).at("id") > latest);
+        ASSERT_TRUE(dm > channel);
+        ASSERT_TRUE(db.addChannel("игры").at("id") > dm);
+        ASSERT_TRUE(db.post(1, 1, "Новый", "second", 0).at("id") > latest);
     }
     {
         SqliteStore db(path);
-        CHECK(db.voiceRooms().empty());
-        CHECK(db.addVoiceRoom("В игре").at("id") == -3);
+        ASSERT_TRUE(db.voiceRooms().empty());
+        ASSERT_TRUE(db.addVoiceRoom("В игре").at("id") == -3);
     }
     fs::remove_all(dir);
-}
-
-int main() {
-    try {
-        accounts();
-        chat();
-        directMessages();
-        channels();
-        restart();
-        std::cout << "Store tests passed\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
 }

@@ -39,6 +39,8 @@ class Media final : public QObject {
     void startCamera();
     void startScreen();
     void selectSource(QScreen* display, const QCapturableWindow& window, int quality);
+    // A reduced local copy of the shared screen. Keeps capture running without viewers.
+    void setScreenPreview(bool on);
     void stopVideo(int kind);
 
   signals:
@@ -46,6 +48,7 @@ class Media final : public QObject {
     void audioOut(QByteArray data);
     void videoOut(QByteArray data);
     void frame(int id, int kind, QImage image);
+    void screenPreview(QImage image);
     void speaking(int id, bool on);
     void error(QString message);
     void started();

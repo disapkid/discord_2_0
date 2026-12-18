@@ -290,11 +290,11 @@ docker compose start krug
 
 ## Сборка из исходников
 
-Для сервера нужны CMake 3.19+, C++17, OpenSSL, SQLite и потоки. Заголовки cpp-httplib и nlohmann/json лежат в `vendor`. Для интеграционных тестов нужен Python 3.9+. Сам сервер работает без Python.
+Для сервера нужны CMake 3.19+, C++17, OpenSSL, SQLite и потоки. Заголовки cpp-httplib и nlohmann/json лежат в `vendor`. Для тестов нужны GoogleTest с конфигурацией CMake и Python 3.9+. Для сборки без тестов добавьте `-DBUILD_TESTING=OFF`. Сам сервер работает без Python и GoogleTest.
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential cmake ninja-build libssl-dev libsqlite3-dev python3
+sudo apt install build-essential cmake ninja-build libssl-dev libsqlite3-dev libgtest-dev python3
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-server --parallel 2
 ctest --test-dir build-server --output-on-failure
@@ -318,6 +318,12 @@ windeployqt build-client/client/Krug.exe
 ```
 
 Если на Linux или macOS включены оба параметра `KRUG_SERVER` и `KRUG_CLIENT`, CTest дополнительно запускает два экземпляра Qt-транспорта против временного сервера. Для дополнительного замера с синтетическим источником 1920×1080 и тремя получателями выполните `KRUG_STREAM_TEST=30 ctest --test-dir build -R '^transport$' -V`, где `build` — каталог общей сборки. Тест использует локальные сокеты и выводит частоту декодирования и максимальные интервалы между кадрами. Захват реального экрана, отрисовка и внешняя сеть в замер не входят.
+
+### GitHub Actions
+
+При pull request, отправке в `main` или ручном запуске [Доскорд](https://github.com/disapkid/discord_2_0/actions/workflows/ci.yml) проверяет сервер, Docker, клиент на Arch Linux, macOS и Windows. После успешного прогона в Actions доступен `release-bundle` с исходниками, сервером, пакетом и установочным архивом Arch Linux и файлом `SHA256SUMS.txt`. Назначение тестов описано в [карте проверок](tests/README.md).
+
+При отправке тега `vX.Y.Z`, совпадающего с версией проекта, тот же процесс создаёт черновик GitHub Release. Сборка установщиков Windows и macOS, подпись обновлений и публикация остаются отдельными шагами. Рабочий сервер автоматически не обновляется. Подробнее см. [порядок выпуска](memory-bank/playbook.md#обновления-и-релиз).
 
 ### Сборка установщиков
 
@@ -348,7 +354,7 @@ bash packaging/macos/build-pkg.sh build-client/client/Krug.app Krug-macOS.pkg
 
 ```sh
 python3 packaging/sign-update.py --key "$SIGNING_KEY" --version 1.1.4 --dir "$RELEASE_DIR"
-python3 tests/sign_update_test.py
+ctest --test-dir build-server -R '^Signing\.' --no-tests=error --output-on-failure
 ```
 
 Приложите `krug-update.json` и все установщики к одному стабильному релизу с тегом `v1.1.4`. Не заменяйте подписанные файлы задним числом. Любое исправление выпускайте под новым номером.

@@ -1,3 +1,4 @@
+#include <gtest/gtest.h>
 // Run only against an empty, temporary Krug instance on loopback.
 #include "network/transport.hpp"
 #include <QCoreApplication>
@@ -32,10 +33,6 @@ struct MediaTest {
 };
 
 namespace {
-void require(bool ok, const char* reason) {
-    if (!ok)
-        throw std::runtime_error(reason);
-}
 
 struct Peer {
     Transport client;
@@ -94,16 +91,22 @@ struct Peer {
     bool watch(int host) { return client.send({{"type", "watch"}, {"id", host}}); }
 };
 
-void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
+TEST(Transport, RejectsInvalidOrigins) {
     for (const auto* invalid :
          {"http://chat.invalid", "https://a:b@host.invalid", "https://host.invalid/path"}) {
         Peer check;
         check.client.resume(invalid);
-        require(check.signedOut && !check.error.isEmpty() && check.client.origin().isEmpty(),
-                "Bad origin accepted");
+        ASSERT_TRUE(check.signedOut && !check.error.isEmpty() && check.client.origin().isEmpty())
+            << "Bad origin accepted";
     }
+}
+TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto args = QCoreApplication::arguments();
+    const auto address = args[1], invite = args[2];
     Peer a, b;
-    auto wait = [&](const char* description, auto condition) {
+    auto wait = [&](auto condition) {
         QEventLoop loop;
         QTimer poll;
         QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
@@ -113,64 +116,71 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         poll.start(10);
         QTimer::singleShot(10000, &loop, &QEventLoop::quit);
         loop.exec();
-        if (!a.error.isEmpty() || !b.error.isEmpty()) {
-            std::cerr << "Transport error " << (a.error + b.error).toStdString() << '\n';
-            throw std::runtime_error(description);
-        }
-        require(condition(), description);
+        return a.error.isEmpty() && b.error.isEmpty() && condition();
     };
 
     const auto password = QUuid::createUuid().toString();
     a.client.login(address, "Аня", password, invite);
-    wait("First registration / media handshake", [&] { return a.id && a.channel && a.ready; });
-    require(QSettings().allKeys().isEmpty(), "Session saved without consent");
+    ASSERT_TRUE(wait([&] { return a.id && a.channel && a.ready; }))
+        << "First registration / media handshake" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(QSettings().allKeys().isEmpty()) << "Session saved without consent";
     a.client.invite();
-    wait("Invitation", [&] { return !a.invite.isEmpty(); });
-    require(a.invite == a.client.origin() + "/#invite=" + invite, "Wrong invitation URL");
+    ASSERT_TRUE(wait([&] { return !a.invite.isEmpty(); }))
+        << "Invitation" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(a.invite == a.client.origin() + "/#invite=" + invite) << "Wrong invitation URL";
     b.client.login(address, "Женя", password, invite, true);
-    wait("Second registration / media handshake", [&] { return b.id && b.ready; });
-    require(a.id != b.id && a.channel == b.channel, "Wrong user or channel");
-    require(a.screenWatch && b.screenWatch, "Screen subscriptions not advertised");
+    ASSERT_TRUE(wait([&] { return b.id && b.ready; }))
+        << "Second registration / media handshake" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(a.id != b.id && a.channel == b.channel) << "Wrong user or channel";
+    ASSERT_TRUE(a.screenWatch && b.screenWatch) << "Screen subscriptions not advertised";
 
     const QString text = "Проверка из Qt 🎧";
-    require(
-        a.client.send({{"type", "post"}, {"channel", a.channel}, {"body", text}, {"nonce", "qt-message"}}),
-        "Text not queued");
-    wait("Text delivery", [&] { return b.message.value("body") == text; });
+    ASSERT_TRUE(
+        a.client.send({{"type", "post"}, {"channel", a.channel}, {"body", text}, {"nonce", "qt-message"}}))
+        << "Text not queued";
+    ASSERT_TRUE(wait([&] { return b.message.value("body") == text; }))
+        << "Text delivery" << (a.error + b.error).toStdString();
     const auto messageId = b.message.value("id").toInt();
-    require(messageId && b.message.value("user") == a.id, "Wrong author");
+    ASSERT_TRUE(messageId && b.message.value("user") == a.id) << "Wrong author";
 
     const auto path = dir.filePath("Звук 1.bin");
     const QByteArray bytes = QByteArray("abc\0\xff", 5).repeated(40000);
     QFile file(path);
-    require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "File setup");
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size()) << "File setup";
     file.close();
     b.client.upload(b.channel, path, "С файлом", "qt-file", messageId);
-    wait("Upload and broadcast", [&] { return b.uploaded && a.message.value("nonce") == "qt-file"; });
+    ASSERT_TRUE(wait([&] { return b.uploaded && a.message.value("nonce") == "qt-file"; }))
+        << "Upload and broadcast" << (a.error + b.error).toStdString();
     const auto info = a.message.value("file").toObject();
-    require(info.value("name") == "Звук 1.bin" && a.message.value("reply") == messageId, "Filename/reply");
+    ASSERT_TRUE(info.value("name") == "Звук 1.bin" && a.message.value("reply") == messageId)
+        << "Filename/reply";
     QFile output(dir.filePath("received.bin"));
     a.client.download(info.value("id").toString(), output.fileName());
-    wait("Download", [&] { return a.downloaded == output.fileName(); });
-    require(output.open(QIODevice::ReadOnly) && output.readAll() == bytes, "File content changed");
+    ASSERT_TRUE(wait([&] { return a.downloaded == output.fileName(); }))
+        << "Download" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(output.open(QIODevice::ReadOnly) && output.readAll() == bytes) << "File content changed";
 
     const QJsonObject join{{"type", "voice"}, {"room", -1}, {"active", true}, {"camera", true}};
-    require(a.client.send(join) && b.client.send(join), "Join not queued");
-    wait("Voice presence", [&] { return b.inVoice(a.id) && b.inVoice(b.id); });
+    ASSERT_TRUE(a.client.send(join) && b.client.send(join)) << "Join not queued";
+    ASSERT_TRUE(wait([&] { return b.inVoice(a.id) && b.inVoice(b.id); }))
+        << "Voice presence" << (a.error + b.error).toStdString();
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());
     a.client.sendAudio(audio);
     a.client.sendVideo(video);
-    wait("Audio and video delivery", [&] { return !b.audio.isEmpty() && !b.video.isEmpty(); });
-    require(b.audio == sender + audio && b.video == sender + video, "Media payload changed");
+    ASSERT_TRUE(wait([&] { return !b.audio.isEmpty() && !b.video.isEmpty(); }))
+        << "Audio and video delivery" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(b.audio == sender + audio && b.video == sender + video) << "Media payload changed";
 
     auto present = join;
     present.insert("screen", true);
-    require(a.client.send(present), "Screen start not queued");
-    wait("Screen announced",
-         [&] { return a.member(a.id).value("screen").toBool() && b.member(a.id).value("screen").toBool(); });
-    require(a.member(a.id).value("screenViewers") == QJsonArray{}, "Unexpected initial viewers");
+    ASSERT_TRUE(a.client.send(present)) << "Screen start not queued";
+    ASSERT_TRUE(wait([&] {
+        return a.member(a.id).value("screen").toBool() && b.member(a.id).value("screen").toBool();
+    })) << "Screen announced"
+        << (a.error + b.error).toStdString();
+    ASSERT_TRUE(a.member(a.id).value("screenViewers") == QJsonArray{}) << "Unexpected initial viewers";
     const auto desktop = QByteArray(1, screenKind) + "synthetic screen";
     auto checkPrivate = [&](char marker) {
         // A camera packet on the same ordered video socket acts as a barrier.
@@ -178,19 +188,24 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         const auto before = b.screenPackets;
         a.client.sendVideo(desktop);
         a.client.sendVideo(camera);
-        wait("Camera blocked without subscription", [&] { return b.video == sender + camera; });
-        require(b.screenPackets == before, "Screen delivered without subscription");
+        ASSERT_TRUE(wait([&] { return b.video == sender + camera; }))
+            << "Camera blocked without subscription" << (a.error + b.error).toStdString();
+        ASSERT_TRUE(b.screenPackets == before) << "Screen delivered without subscription";
     };
     checkPrivate('1');
-    require(b.watch(a.id), "Watch not queued");
-    wait("Viewer joined", [&] { return a.member(a.id).value("screenViewers") == QJsonArray{b.id}; });
+    ASSERT_TRUE(b.watch(a.id)) << "Watch not queued";
+    ASSERT_TRUE(wait([&] { return a.member(a.id).value("screenViewers") == QJsonArray{b.id}; }))
+        << "Viewer joined" << (a.error + b.error).toStdString();
     a.client.sendVideo(desktop);
-    wait("Subscribed screen delivery", [&] { return b.video == sender + desktop; });
-    require(b.watch(0), "Unwatch not queued");
-    wait("Viewer left", [&] { return a.member(a.id).value("screenViewers") == QJsonArray{}; });
+    ASSERT_TRUE(wait([&] { return b.video == sender + desktop; }))
+        << "Subscribed screen delivery" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(b.watch(0)) << "Unwatch not queued";
+    ASSERT_TRUE(wait([&] { return a.member(a.id).value("screenViewers") == QJsonArray{}; }))
+        << "Viewer left" << (a.error + b.error).toStdString();
     checkPrivate('2');
-    require(a.client.send(join), "Screen stop not queued");
-    wait("Screen stopped", [&] { return !b.member(a.id).value("screen").toBool(); });
+    ASSERT_TRUE(a.client.send(join)) << "Screen stop not queued";
+    ASSERT_TRUE(wait([&] { return !b.member(a.id).value("screen").toBool(); }))
+        << "Screen stopped" << (a.error + b.error).toStdString();
 
     if (qEnvironmentVariableIsSet("KRUG_STREAM_TEST")) {
         // Opt-in paced benchmark. Report throughput, don't impose one machine's speed on CI.
@@ -200,21 +215,23 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         Peer c, d;
         for (auto* p : {&c, &d}) {
             p->client.login(address, p == &c ? "Коля" : "Лера", password, invite);
-            wait("Extra viewer", [&] { return p->id && p->ready; });
-            require(p->screenWatch, "Guest cannot subscribe");
+            ASSERT_TRUE(wait([&] { return p->id && p->ready; }))
+                << "Extra viewer" << (a.error + b.error).toStdString();
+            ASSERT_TRUE(p->screenWatch) << "Guest cannot subscribe";
         }
         QCoreApplication::setApplicationName(originalName);
         QJsonObject stream = join;
         stream.insert("screenHD", true);
         stream.insert("screenVP8", true);
         for (auto* p : {&a, &b, &c, &d})
-            require(p->client.send(stream), "Join stream");
-        wait("VP8 negotiation", [&] {
+            ASSERT_TRUE(p->client.send(stream)) << "Join stream";
+        ASSERT_TRUE(wait([&] {
             int n = 0;
             for (const auto& u : a.users)
                 n += u.toObject()["screenVP8"].toBool();
             return n == 4;
-        });
+        })) << "VP8 negotiation"
+            << (a.error + b.error).toStdString();
 
         QImage canvas(2560, 1440, QImage::Format_RGB32);
         canvas.fill(qRgb(21, 22, 32));
@@ -283,21 +300,23 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         // Each join requests a fresh keyframe. Let every current viewer decode it
         // before adding the next, so no handshake or warmup enters the sample.
         sink->setVideoFrame(QVideoFrame(canvas.copy(0, 0, 1920, 1080)));
-        wait("Screen visible to guests", [&] {
+        ASSERT_TRUE(wait([&] {
             return std::all_of(peers.begin(), peers.end(),
                                [&](Peer* p) { return p->member(a.id).value("screen").toBool(); });
-        });
+        })) << "Screen visible to guests"
+            << (a.error + b.error).toStdString();
         for (int i = 0; i < 3; ++i) {
             const auto before = warmup;
-            require(peers[i]->watch(a.id), "Guest subscription not queued");
-            wait("VP8 subscription and keyframe", [&] {
+            ASSERT_TRUE(peers[i]->watch(a.id)) << "Guest subscription not queued";
+            ASSERT_TRUE(wait([&] {
                 if (subscribers.size() != i + 1)
                     return false;
                 for (int j = 0; j <= i; ++j)
                     if (!subscribers.contains(peers[j]->id) || warmup[j] <= before[j])
                         return false;
                 return true;
-            });
+            })) << "VP8 subscription and keyframe"
+                << (a.error + b.error).toStdString();
         }
         QTimer pace;
         pace.setTimerType(Qt::PreciseTimer);
@@ -327,9 +346,9 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
             std::cout << "viewer " << i + 1 << ": " << decoded[i] << " frames, "
                       << double(decoded[i]) / elapsed << " fps, longest gap " << worst[i] / 1e6 << " ms"
                       << std::endl;
-            require(decoded[i] >= 2, "Stream not decoded");
+            ASSERT_TRUE(decoded[i] >= 2) << "Stream not decoded";
         }
-        require(!bad, "Unexpected video format, sender or audience");
+        ASSERT_TRUE(!bad) << "Unexpected video format, sender or audience";
         tx.stop();
         c.client.logout();
         d.client.logout();
@@ -341,40 +360,17 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
             break;
         }
     }
-    wait("Automatic reconnect", [&] { return a.losses > 0 && a.hellos > 1 && a.ready; });
-    require(!a.inVoice(a.id), "Unexpected microphone reconnect");
+    ASSERT_TRUE(wait([&] { return a.losses > 0 && a.hellos > 1 && a.ready; }))
+        << "Automatic reconnect" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(!a.inVoice(a.id)) << "Unexpected microphone reconnect";
 
     const int lastUser = b.id;
     b.client.resume(address);
-    wait("Resume saved session", [&] { return b.hellos > 1 && b.ready; });
-    require(b.id == lastUser, "Restored a different account");
+    ASSERT_TRUE(wait([&] { return b.hellos > 1 && b.ready; }))
+        << "Resume saved session" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(b.id == lastUser) << "Restored a different account";
     b.client.logout();
-    require(b.signedOut && QSettings().allKeys().isEmpty(), "Session retained after logout");
+    ASSERT_TRUE(b.signedOut && QSettings().allKeys().isEmpty()) << "Session retained after logout";
     a.client.logout();
 }
 } // namespace
-
-int main(int argc, char** argv) {
-    QCoreApplication app(argc, argv);
-    app.setOrganizationName("KrugTest");
-    app.setOrganizationDomain("krug-test.invalid");
-    app.setApplicationName("Transport");
-    try {
-        require(argc == 3, "Usage: transport_test http://127.0.0.1:PORT INVITE");
-        const auto address = app.arguments()[1];
-        const auto host = QUrl(address).host();
-        require(host == "127.0.0.1" || host == "localhost" || host == "::1", "Use a local test server");
-        QTemporaryDir dir;
-        require(dir.isValid(), "Temporary directory unavailable");
-        QSettings::setDefaultFormat(QSettings::IniFormat);
-        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
-        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, dir.path());
-        test(address, app.arguments()[2], dir);
-        std::cout << "OK: Qt chat, attachment, audio/video relay, screen subscriptions, reconnect, resume, "
-                     "logout\n";
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
-}

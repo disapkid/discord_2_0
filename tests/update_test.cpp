@@ -1,3 +1,4 @@
+#include <gtest/gtest.h>
 // Device-free updater tests with a synthetic signing key and no real installer.
 #include "updates/detail/state.hpp"
 #include "monocypher/monocypher-ed25519.h"
@@ -50,10 +51,6 @@ bool launchKrugInstaller(const QString&) {
     launched = true;
     return true;
 }
-void require(bool ok, const char* message) {
-    if (!ok)
-        throw std::runtime_error(message);
-}
 struct UpdateTest {
     static void run(const QString& dir) {
         uint8_t seed[32]{1}, secret[64], pub[32];
@@ -75,92 +72,82 @@ struct UpdateTest {
         };
         auto json = sign("2.10.0");
         auto release = parseRelease(json, key);
-        require(release.newerThan("2.9.9") && !release.newerThan("2.10.0") && !release.newerThan("3.0.0"),
-                "semver");
-        require(parseRelease(json, QByteArray::fromHex(publicKey)).file.isEmpty(), "untrusted key");
+        ASSERT_TRUE(release.newerThan("2.9.9") && !release.newerThan("2.10.0") && !release.newerThan("3.0.0"))
+            << "semver";
+        ASSERT_TRUE(parseRelease(json, QByteArray::fromHex(publicKey)).file.isEmpty()) << "untrusted key";
         json[20] ^= 1;
-        require(parseRelease(json, key).file.isEmpty(), "tampered");
-        require(parseRelease(sign("2.10.0", "other"), key).file.isEmpty(), "wrong app");
+        ASSERT_TRUE(parseRelease(json, key).file.isEmpty()) << "tampered";
+        ASSERT_TRUE(parseRelease(sign("2.10.0", "other"), key).file.isEmpty()) << "wrong app";
         for (auto v : {"../", "2.10.0rc", "2.10", "02.10.0", "-1.0.0", "2.10.0.0", "9.42.0/../"})
-            require(parseRelease(sign(v), key).file.isEmpty(), "malformed version");
-        require(parseRelease(sign("2.0.0", "chat.krug.desktop", 300000000), key).file.isEmpty(), "too large");
-        require(trustedHost(QUrl("https://release-assets.githubusercontent.com/file")), "trusted redirect");
+            ASSERT_TRUE(parseRelease(sign(v), key).file.isEmpty()) << "malformed version";
+        ASSERT_TRUE(parseRelease(sign("2.0.0", "chat.krug.desktop", 300000000), key).file.isEmpty())
+            << "too large";
+        ASSERT_TRUE(trustedHost(QUrl("https://release-assets.githubusercontent.com/file")))
+            << "trusted redirect";
         for (auto url : {"http://github.com/x", "https://github.com.evil.example/x", "file:///tmp/x",
                          "https://github.com:8787/x", "https://user@github.com/x"})
-            require(!trustedHost(QUrl(url)), "untrusted redirect");
+            ASSERT_TRUE(!trustedHost(QUrl(url))) << "untrusted redirect";
         bool busy = true;
         QWidget window;
         FakeNetwork network;
         Updater updater(&window, [&] { return busy; }, &network);
         auto& state = *updater.state;
         state.check();
-        require(!state.active && state.deferred, "defer during call");
+        ASSERT_TRUE(!state.active && state.deferred) << "defer during call";
         state.automatic->setChecked(false);
-        require(!state.deferred && !QSettings().value("autoUpdate").toBool(), "disable updates");
+        ASSERT_TRUE(!state.deferred && !QSettings().value("autoUpdate").toBool()) << "disable updates";
         window.show();
         updater.showSettings();
         QApplication::processEvents();
         auto* button = state.panel.findChild<QPushButton*>("checkUpdates");
-        require(button && button->isVisible() && button->isEnabled() && !network.requests,
-                "available on opening, no implicit request");
+        ASSERT_TRUE(button && button->isVisible() && button->isEnabled() && !network.requests)
+            << "available on opening, no implicit request";
         click(button);
-        require(network.requests == 1 && state.active && state.manual &&
+        ASSERT_TRUE(network.requests == 1 && state.active && state.manual &&
                     state.active->url().path().endsWith("/latest/download/krug-update.json") &&
-                    !state.target && button->isEnabled(),
-                "manual manifest check in call");
+                    !state.target && button->isEnabled())
+            << "manual manifest check in call";
         QMetaObject::invokeMethod(&state.idle, "timeout", Qt::DirectConnection);
-        require(state.active && !state.deferred, "call must not cancel manual manifest");
+        ASSERT_TRUE(state.active && !state.deferred) << "call must not cancel manual manifest";
         click(button);
-        require(!state.active && button->isEnabled(), "cancel active request");
+        ASSERT_TRUE(!state.active && button->isEnabled()) << "cancel active request";
         busy = false;
         click(button);
-        require(network.requests == 2 && state.active, "retry after cancellation");
+        ASSERT_TRUE(network.requests == 2 && state.active) << "retry after cancellation";
         state.active->abort();
-        require(!state.active && button->isEnabled(), "recover from network failure");
+        ASSERT_TRUE(!state.active && button->isEnabled()) << "recover from network failure";
         state.panel.hide();
         updater.showSettings();
         click(button);
-        require(network.requests == 3 && state.active, "retry on reopen");
+        ASSERT_TRUE(network.requests == 3 && state.active) << "retry on reopen";
         click(button);
         busy = true;
         state.release = release;
         state.path = dir + "/" + release.file;
         QFile file(state.path);
-        require(file.open(QIODevice::WriteOnly) && file.write(body) == body.size(), "write");
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly) && file.write(body) == body.size()) << "write";
         file.close();
         state.downloaded();
-        require(state.ready && !launched, "ready without launch");
+        ASSERT_TRUE(state.ready && !launched) << "ready without launch";
         state.install();
-        require(!launched, "blocked install in call");
+        ASSERT_TRUE(!launched) << "blocked install in call";
         busy = false;
-        require(file.open(QIODevice::WriteOnly) && file.write(QByteArray(body.size(), 'x')) == body.size(),
-                "replace file");
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly) &&
+                    file.write(QByteArray(body.size(), 'x')) == body.size())
+            << "replace file";
         file.close();
         state.install();
-        require(!launched && !state.ready, "tampered after verification");
-        require(file.open(QIODevice::WriteOnly) && file.write(body) == body.size(), "rewrite");
+        ASSERT_TRUE(!launched && !state.ready) << "tampered after verification";
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly) && file.write(body) == body.size()) << "rewrite";
         file.close();
         state.downloaded();
         state.install();
-        require(launched, "explicit install");
+        ASSERT_TRUE(launched) << "explicit install";
     }
 };
 
-int main(int argc, char** argv) {
-    QApplication app(argc, argv);
-    app.setOrganizationName("DoscordTest");
-    app.setApplicationName("UpdateTest");
+TEST(Updates, VerifyCheckCancelAndInstall) {
     QTemporaryDir tmp;
-    if (!tmp.isValid())
-        return 2;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
-    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
-    try {
-        UpdateTest::run(tmp.path());
-        std::cout << "Signature, release, version, redirects, pause, consent and tamper checks passed\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
+    ASSERT_TRUE(tmp.isValid());
+    UpdateTest::run(tmp.path());
 }
