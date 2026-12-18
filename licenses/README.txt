@@ -1,4 +1,4 @@
-Third-party components in Doscord (Krug) 1.1.4
+Third-party components in Doscord (Krug) 1.1.5
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,

@@ -1,6 +1,6 @@
 # Local build from this source checkout. Run makepkg in packaging/arch.
 pkgname=krug-desktop
-pkgver=1.1.4
+pkgver=1.1.5
 pkgrel=1
 pkgdesc='Доскорд — текстовые и голосовые каналы, видео и показ экрана'
 arch=('x86_64')
