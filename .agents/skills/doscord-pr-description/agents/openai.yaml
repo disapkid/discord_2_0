@@ -1,0 +1,3 @@
+interface:
+  display_name: "Описание PR Доскорда"
+  short_description: "Подготовка заголовка и описания PR по изменениям"
