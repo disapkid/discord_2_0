@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Krug</string>
+<key>CFBundleDisplayName</key><string>Круг</string>
+<key>CFBundleExecutable</key><string>Krug</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>Krug.icns</string>
+<key>CFBundleIdentifier</key><string>chat.krug.desktop</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Чтобы собеседники слышали вас в голосовом канале.</string>
+<key>NSCameraUsageDescription</key><string>Чтобы передавать видео в звонке, когда вы включаете камеру.</string>
+<key>NSScreenCaptureUsageDescription</key><string>Чтобы показать выбранный экран или окно участникам звонка.</string>
+</dict></plist>

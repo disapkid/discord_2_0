@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Krug
+Name[ru]=Круг
+Comment=Text, voice, video and screen sharing
+Comment[ru]=Переписка, голос, видео и показ экрана
+Exec=krug-desktop
+Icon=chat.krug.Krug
+Terminal=false
+Categories=Network;InstantMessaging;Chat;AudioVideo;
+StartupNotify=true
+StartupWMClass=chat.krug.Krug
+Keywords=chat;voice;video;call;
+Keywords[ru]=чат;голос;видео;звонок;

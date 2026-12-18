@@ -1,0 +1,149 @@
+#undef NDEBUG
+#include <QCoreApplication>
+#include <QImage>
+#include <QObject>
+#include <QString>
+#include <cassert>
+#include <cstdio>
+#include <memory>
+#include "media.hpp"
+#include "media.cpp"
+
+struct MediaTest {
+    static void run() {
+
+        for (int hz : {8000, 16000, 22050, 24000, 44100, 48000, 88200, 96000}) {
+            for (auto fmt :
+                 {QAudioFormat::Int16, QAudioFormat::Int32, QAudioFormat::Float, QAudioFormat::UInt8}) {
+                QAudioFormat f;
+                f.setSampleRate(hz);
+                f.setChannelCount(2);
+                f.setSampleFormat(fmt);
+                QByteArray rawAudio;
+                for (int i = 0; i < hz; i++)
+                    appendSample(rawAudio, f, .62f * std::sin(2 * 3.141592653589793 * 440 * i / hz));
+                Media a, b;
+                QBuffer input(&rawAudio);
+                input.open(QIODevice::ReadOnly);
+                a.d->running = b.d->running = true;
+                a.d->inputFormat = f;
+                b.d->outputFormat = f;
+                a.d->microphone = &input;
+                QByteArray pcm;
+                int local = 0, remote = 0;
+                QObject::connect(&a, &Media::speaking, [&](int id, bool on) {
+                    assert(id == 0);
+                    if (on)
+                        local++;
+                });
+                QObject::connect(&b, &Media::speaking, [&](int id, bool on) {
+                    assert(id == 1025);
+                    if (on)
+                        remote++;
+                });
+                QVector<QByteArray> packets;
+                QObject::connect(&a, &Media::audioOut, [&](QByteArray data) {
+                    assert(data.size() == 960);
+                    pcm.append(data);
+                    packets.append(QByteArray("\x01\x04\x00\x00", 4) + data);
+                });
+                a.d->collect();
+                assert(pcm.size() == 48000);
+                assert(packets.size() == 50);
+                assert(local == 1);
+                double rms = 0;
+                int rising = 0, last = 0;
+                for (int i = 0; i < 24000; i++) {
+                    int sample = qFromLittleEndian<qint16>(pcm.constData() + 2 * i);
+                    rms += double(sample) * sample / 32768 / 32768;
+                    if (last <= 0 && sample > 0)
+                        rising++;
+                    last = sample;
+                }
+                rms = std::sqrt(rms / 24000);
+                assert(rms > .40 && rms < .46);
+                assert(std::abs(rising - 440) <= 1);
+                b.receiveAudio(packets[0]);
+                b.receiveAudio(packets[1]);
+                b.receiveAudio(packets[2]);
+                QByteArray output;
+                for (int j = 0; j < 100; j++) {
+                    if (j > 0 && j % 2 == 0 && j / 2 + 2 < packets.size())
+                        b.receiveAudio(packets[j / 2 + 2]);
+                    b.d->mix();
+                    output.append(b.d->pending);
+                    b.d->pending.clear();
+                }
+                assert(output.size() == rawAudio.size());
+                assert(remote == 1);
+                rms = 0;
+                rising = last = 0;
+                for (int i = 0; i < hz; i++) {
+                    double sample = f.normalizedSampleValue(output.constData() + i * f.bytesPerFrame());
+                    rms += sample * sample;
+                    if (last <= 0 && sample > 0)
+                        rising++;
+                    last = sample > 0;
+                }
+                rms = std::sqrt(rms / hz);
+                assert(rms > .37 && rms < .48);
+                assert(std::abs(rising - 440) <= 1);
+                b.setDeaf(true);
+                b.receiveAudio(packets[0]);
+                assert(b.d->talkers.isEmpty());
+                b.setDeaf(false);
+                for (const auto& p : packets)
+                    b.receiveAudio(p);
+                assert(b.d->talkers[1025].queue.size() <= 7 * 960);
+                b.removePeer(1025);
+                assert(b.d->talkers.isEmpty());
+                a.setMuted(true);
+                input.seek(0);
+                a.d->collect();
+                assert(pcm.size() == 48000);
+            }
+            printf("%d Hz x4 formats ok\n", hz);
+        }
+        Media v;
+        v.d->running = true;
+        int delivered = 0;
+        QObject::connect(&v, &Media::frame, [&](int id, int kind, QImage image) {
+            assert(id == 1025);
+            assert(kind == 2);
+            assert(image.size() == QSize(1280, 720));
+            delivered++;
+        });
+        QImage large(1280, 720, QImage::Format_RGB32);
+        large.fill(Qt::red);
+        auto jpeg = makeJpeg(large, 2);
+        assert(jpeg.size() > 500);
+        assert(jpeg[0] == 2);
+        assert(quint8(jpeg[1]) == 255 && quint8(jpeg[2]) == 216);
+        assert(!readJpeg(jpeg.mid(1), 2).isNull());
+        assert(readJpeg(jpeg.mid(1), 1).isNull());
+        assert(readJpeg("not a jpeg", 2).isNull());
+        QByteArray packet = QByteArray("\x01\x04\x00\x00", 4) + jpeg;
+        for (int i = 0; i < 1000; i++)
+            v.receiveVideo(packet);
+        v.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        v.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        assert(delivered == 2);
+        v.receiveVideo(packet);
+        v.removePeer(1025, 2);
+        v.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        assert(delivered == 2);
+        v.receiveVideo(packet);
+        v.stop();
+        v.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        assert(delivered == 2);
+        puts("JPEG header, limits, coalescing, cleanup passed.");
+    }
+};
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    MediaTest::run();
+}

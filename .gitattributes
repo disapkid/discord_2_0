@@ -1,0 +1,11 @@
+* text=auto
+*.sh text eol=lf
+*.command text eol=lf
+*.desktop text eol=lf
+*.py text eol=lf
+PKGBUILD text eol=lf
+*.icns binary
+*.ico binary
+*.bmp binary
+*.png binary
+vendor/** linguist-vendored

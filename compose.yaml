@@ -1,0 +1,33 @@
+name: krug
+services:
+  krug:
+    build: .
+    restart: unless-stopped
+    environment:
+      KRUG_BIND: 0.0.0.0
+      KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}"
+      KRUG_NAME: "${KRUG_NAME:-Свой круг}"
+    volumes:
+      - chat:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [krug]
+    environment:
+      KRUG_DOMAIN: "${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}"
+    ports:
+      - "443:443/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certs:/data
+      - caddy_config:/config
+volumes:
+  chat:
+  certs:
+  caddy_config:

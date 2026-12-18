@@ -1,0 +1,1293 @@
+#include "icons.hpp"
+#include "media.hpp"
+#include "messages.hpp"
+#include "transport.hpp"
+#include <QtWidgets>
+#ifdef Q_OS_LINUX
+#include <QtDBus/QDBusConnection>
+#include <QtDBus/QDBusMessage>
+#endif
+#include <QSvgRenderer>
+#include <cmath>
+
+namespace {
+using Object = QJsonObject;
+using Array = QJsonArray;
+const QString accent = "#ad9bff", weak = "#a5a7b5", green = "#53d9a1", red = "#ff828e";
+QString color(int id) {
+    static const QStringList colors = {"#b19cf9", "#83d4bd", "#f3a784", "#90b8fa", "#ef95b8", "#e6ca82"};
+    return colors.at(qMax(0, id - 1) % colors.size());
+}
+QString roleName(Object user) {
+    const auto role = user["role"].toString();
+    return role == "owner" ? "Владелец" : role == "admin" ? "Администратор" : "Участник";
+}
+QString letter(QString s) {
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, s);
+    return s.left(finder.toNextBoundary()).toUpper();
+}
+QWidget* box(QString name = "") {
+    auto w = new QFrame;
+    w->setObjectName(name);
+    w->setFrameShape(QFrame::NoFrame);
+    return w;
+}
+template <class T> T* buildLayout(QWidget* w, int x = 0, int y = 0, int spacing = 0) {
+    auto l = new T(w);
+    l->setContentsMargins(x, y, x, y);
+    l->setSpacing(spacing);
+    return l;
+}
+auto row(QWidget* w, int x = 0, int y = 0, int spacing = 0) {
+    return buildLayout<QHBoxLayout>(w, x, y, spacing);
+}
+auto col(QWidget* w, int x = 0, int y = 0, int spacing = 0) {
+    return buildLayout<QVBoxLayout>(w, x, y, spacing);
+}
+QLabel* label(QString s, int size = 14, QString ink = "#f1f1f5", int weight = 400) {
+    auto l = new QLabel;
+    l->setTextFormat(Qt::PlainText);
+    l->setText(s);
+    l->setStyleSheet(QString("color:%1; font-size:%2px; font-weight:%3; background:transparent; border:none;")
+                         .arg(ink)
+                         .arg(size)
+                         .arg(weight));
+    return l;
+}
+void truncate(QLabel* l, QString value, int width) {
+    l->setText(l->fontMetrics().elidedText(value, Qt::ElideRight, width));
+    l->setToolTip(value.toHtmlEscaped());
+}
+QToolButton* tool(QString iconName, QString title, QString ink = weak, int width = 34, int size = 19) {
+    auto w = new QToolButton;
+    w->setObjectName("tool");
+    w->setAccessibleName(title);
+    w->setToolTip(title);
+    w->setFixedSize(width, width);
+    w->setIconSize(QSize(size, size));
+    w->setIcon(icon(iconName, ink, size));
+    w->setCursor(Qt::PointingHandCursor);
+    w->setFocusPolicy(Qt::NoFocus);
+    return w;
+}
+QPushButton* action(QString title, QString style = "primary") {
+    auto b = new QPushButton(title);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setObjectName(style);
+    b->setMinimumHeight(40);
+    return b;
+}
+QScrollArea* makeScroll(QWidget* w) {
+    auto area = new QScrollArea;
+    area->setFrameStyle(QFrame::NoFrame);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidgetResizable(true);
+    area->setWidget(w);
+    return area;
+}
+void clear(QLayout* l) {
+    while (auto item = l->takeAt(0)) {
+        if (auto w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+}
+QPixmap avatar(Object user, int size = 34, bool speaking = false, bool onlineDot = true) {
+    int id = user["id"].toInt();
+    QPixmap pm(size * 2, size * 2);
+    pm.setDevicePixelRatio(2);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(speaking ? QPen(QColor(green), 2) : QPen(Qt::NoPen));
+    p.setBrush(QColor(color(id)));
+    p.drawEllipse(QRectF(1, 1, size - 2, size - 2));
+    QFont f = qApp->font();
+    f.setPixelSize(size * 0.43);
+    f.setBold(true);
+    p.setFont(f);
+    p.setPen(QColor("#211d2b"));
+    p.drawText(QRect(0, 0, size, size), Qt::AlignCenter, letter(user["name"].toString()));
+    if (onlineDot) {
+        p.setPen(QPen(QColor("#191a20"), 2.0));
+        p.setBrush(QColor(user["online"].toBool() ? green : "#828492"));
+        p.drawEllipse(QRectF(size * 0.64, size * 0.64, size * 0.33, size * 0.33));
+    }
+    return pm;
+}
+QLabel* face(Object user, int size = 34, bool talking = false, bool dot = true) {
+    auto l = label("");
+    l->setPixmap(avatar(user, size, talking, dot));
+    l->setFixedSize(size, size);
+    return l;
+}
+
+// Draw the landing illustration at the current display scale.
+class Night : public QWidget {
+  public:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const qreal scale = qMax(width() / 510., height() / 670.);
+        p.translate((width() - 510 * scale) / 2., (height() - 670 * scale) / 2.);
+        p.scale(scale, scale);
+        p.setPen(Qt::NoPen);
+        QLinearGradient sky(0, 0, 0, 520);
+        sky.setColorAt(0, QColor("#171635"));
+        sky.setColorAt(.42, QColor("#494086"));
+        sky.setColorAt(.78, QColor("#b28ae3"));
+        sky.setColorAt(1, QColor("#ffc4a5"));
+        p.fillRect(0, 0, 510, 670, sky);
+        QRandomGenerator rand(31);
+        for (int i = 0; i < 180; i++) {
+            double x = rand.bounded(510), y = rand.bounded(370), r = rand.generateDouble() * 1.25 + .25;
+            p.setBrush(QColor(246, 236, 255, rand.bounded(80, 240)));
+            p.drawEllipse(QPointF(x, y), r, r);
+            if (i % 18 == 0 && y > 100) {
+                p.setPen(QPen(QColor("#ffede5"), 1.1));
+                p.drawLine(x - 5, y, x + 5, y);
+                p.drawLine(x, y - 5, x, y + 5);
+                p.setPen(Qt::NoPen);
+            }
+        }
+        QRadialGradient halo(332, 265, 185);
+        halo.setColorAt(0, QColor(255, 215, 179, 164));
+        halo.setColorAt(1, QColor(255, 188, 171, 0));
+        p.setBrush(halo);
+        p.drawEllipse(QPoint(332, 265), 185, 185);
+        p.setBrush(QColor("#ffe1c1"));
+        p.drawEllipse(QPoint(332, 265), 60, 60);
+        p.setPen(QPen(QColor(255, 255, 255, 135), 1));
+        p.drawLine(87, 204, 182, 156);
+        p.setPen(Qt::NoPen);
+        auto poly = [&](QString c, QPolygonF points) {
+            p.setBrush(QColor(c));
+            p.drawPolygon(points);
+        };
+        poly("#645898", {{0, 341},
+                         {90, 279},
+                         {156, 351},
+                         {189, 335},
+                         {251, 391},
+                         {366, 321},
+                         {410, 348},
+                         {510, 301},
+                         {510, 490},
+                         {0, 490}});
+        poly("#393563",
+             {{0, 368}, {86, 336}, {202, 402}, {266, 414}, {389, 355}, {510, 393}, {510, 522}, {0, 522}});
+        QLinearGradient lake(0, 410, 0, 615);
+        lake.setColorAt(0, QColor("#b993dc"));
+        lake.setColorAt(1, QColor("#393460"));
+        p.fillRect(0, 419, 510, 251, lake);
+        for (int i = 0; i < 83; i++) {
+            int y = rand.bounded(422, 595), x = rand.bounded(250, 416);
+            p.fillRect(x, y, rand.bounded(4, 44), 2, QColor(255, 218, 188, rand.bounded(10, 110)));
+        }
+        poly("#272449", {{0, 342}, {89, 382}, {141, 425}, {239, 465}, {0, 473}});
+        poly("#201e3a", {{510, 340}, {437, 390}, {384, 434}, {312, 444}, {510, 458}});
+        poly("#161728", {{0, 464}, {127, 486}, {243, 523}, {371, 551}, {510, 493}, {510, 670}, {0, 670}});
+        auto tree = [&](int x, int y, int h, QString ink) {
+            p.save();
+            p.translate(x, y);
+            p.scale(h / 100., h / 100.);
+            poly(ink, {{0, -100},
+                       {-18, -57},
+                       {-9, -60},
+                       {-26, -27},
+                       {-15, -31},
+                       {-32, -4},
+                       {-3, -7},
+                       {-3, 4},
+                       {3, 4},
+                       {3, -7},
+                       {32, -4},
+                       {15, -31},
+                       {26, -27},
+                       {9, -60},
+                       {18, -57}});
+            p.restore();
+        };
+        for (int i = 0; i < 17; i++)
+            tree(512 - i * 7, 405 + i * 2, rand.bounded(20, 54), "#201e3a");
+        for (int i = 0; i < 16; i++)
+            tree(i * 9, 427 + i * 1.6, rand.bounded(24, 78), "#272449");
+        tree(68, 520, 155, "#161728");
+        tree(15, 524, 228, "#161728");
+        tree(475, 555, 166, "#161728");
+        tree(410, 563, 91, "#161728");
+        poly("#524265", {{149, 503}, {149, 462}, {181, 435}, {222, 472}, {222, 527}});
+        poly("#201c36", {{195, 469}, {252, 469}, {252, 530}, {195, 530}});
+        poly("#302844", {{134, 473}, {174, 430}, {229, 430}, {265, 474}, {198, 474}, {174, 447}, {149, 473}});
+        p.fillRect(160, 470, 21, 24, QColor("#ffd6a2"));
+        p.fillRect(211, 485, 26, 13, QColor("#f4ac89"));
+        p.fillRect(169, 470, 2, 24, QColor("#6b4457"));
+        p.fillRect(160, 481, 21, 2, QColor("#6b4457"));
+        poly("#12131e", {{0, 498}, {134, 493}, {265, 521}, {369, 578}, {510, 529}, {510, 670}, {0, 670}});
+    }
+};
+
+class Tile : public QWidget {
+    QImage frame;
+    QString title;
+    QPointer<Tile> big;
+
+  public:
+    explicit Tile(QString title) : title(title) {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setMinimumSize(44, 40);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip("Нажмите, чтобы развернуть");
+    }
+    ~Tile() override {
+        if (big)
+            big->close();
+    }
+    void setImage(QImage image) {
+        frame = image;
+        if (big)
+            big->setImage(image);
+        update();
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setBrush(QColor("#101116"));
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(rect(), 8, 8);
+        if (!frame.isNull()) {
+            QRect target(QPoint(), frame.size().scaled(size(), Qt::KeepAspectRatio));
+            target.moveCenter(rect().center());
+            p.drawImage(target, frame);
+        }
+        QString s = fontMetrics().elidedText(title, Qt::ElideRight, qMax(10, width() - 44));
+        QRect name(6, height() - 29, fontMetrics().horizontalAdvance(s) + 16, 23);
+        p.setBrush(QColor(14, 15, 20, 180));
+        p.drawRoundedRect(name, 5, 5);
+        p.setPen(Qt::white);
+        p.drawText(name, Qt::AlignCenter, s);
+        icon("maximize", "#ffffff", 16).paint(&p, width() - 23, height() - 24, 16, 16);
+    }
+    void mousePressEvent(QMouseEvent*) override {
+        if (isWindow()) {
+            close();
+            return;
+        }
+        if (!big) {
+            big = new Tile(title);
+            big->setAttribute(Qt::WA_DeleteOnClose);
+            big->setImage(frame);
+            big->setWindowTitle(title);
+            big->setToolTip("Нажмите на видео или Esc для выхода");
+            new QShortcut(QKeySequence(Qt::Key_Escape), big.data(), [w = big.data()] { w->close(); });
+        }
+        big->showFullScreen();
+        big->raise();
+    }
+};
+
+class Window : public QWidget {
+    Transport net;
+    Media media;
+    QStackedLayout* pages;
+    QLineEdit *address, *nickname, *password, *code;
+    QLabel *warning, *serverTitle, *chatTitle, *chatIcon, *memberCount, *ownName, *ownPic, *status,
+        *voiceTitle, *voiceSubtitle, *toast, *incomingText;
+    QToolButton *inviteButton, *addButton, *peopleButton, *callButton, *mic, *deafen, *camera, *share, *hang;
+    QPushButton *submit, *mode;
+    QWidget *mainPage, *sidebar, *members = nullptr, *voicePanel, *videoBox, *incoming;
+    QVBoxLayout *channelList, *memberList;
+    QGridLayout* videos;
+    MessagePane* pane = nullptr;
+    QVBoxLayout* center;
+    QMap<int, Tile*> tiles;
+    QMap<int, QLabel*> voiceFaces;
+    QSet<int> speaking;
+    QSet<int> unread;
+    QTimer toastTimer, ringTimer;
+    QSystemTrayIcon tray;
+    Array users, channels;
+    int me = 0, current = 0, room = 0, pending = 0, ring = 0;
+    bool registration = false, online = false, muted = false, deaf = false, mediaReady = false,
+         notices = true;
+    bool memberPanel = true, videoOn[3]{}, waiting[3]{};
+    QString serverName;
+    Object find(const Array& array, int id) const {
+        for (auto v : array)
+            if (v.toObject()["id"].toInt() == id)
+                return v.toObject();
+        return {};
+    }
+    Object user(int id) const { return find(users, id); }
+    Object channel(int id) const { return find(channels, id); }
+    QString roomName(int id) const {
+        return id == -1 ? "Гостиная" : id == -2 ? "В игре" : channel(id)["name"].toString();
+    }
+    bool admin() const { return user(me)["role"] == "owner" || user(me)["role"] == "admin"; }
+    QString readKey(int id) const {
+        return "read/" +
+               QString::fromLatin1(
+                   QCryptographicHash::hash(net.origin().toUtf8(), QCryptographicHash::Sha256).toHex()) +
+               "/" + QString::number(me) + "/" + QString::number(id);
+    }
+    void notice(QString text) {
+        if (pages->currentIndex() == 0) {
+            warning->setText(text);
+            submit->setEnabled(true);
+            return;
+        }
+        toast->setText(text);
+        toast->show();
+        toastTimer.start(4500);
+    }
+    void setMode(bool signup) {
+        registration = signup;
+        code->setVisible(signup);
+        submit->setText(signup ? "Создать аккаунт" : "Войти");
+        mode->setText(signup ? "Уже есть аккаунт? Войти" : "У меня есть приглашение");
+        password->setPlaceholderText(signup ? "Пароль от 8 символов" : "Пароль");
+        warning->clear();
+    }
+    QWidget* loginPage() {
+        auto w = box("landing");
+        auto split = row(w);
+        auto art = new Night;
+        auto left = col(art, 44, 48, 14);
+        auto brand = box();
+        auto line = row(brand, 0, 0, 11);
+        auto logo = label("");
+        logo->setPixmap(QIcon(":/logo.svg").pixmap(46, 46));
+        line->addWidget(logo);
+        line->addWidget(label("Круг", 29, "#ffffff", 750));
+        line->addStretch();
+        left->addWidget(brand);
+        left->addStretch();
+        left->addWidget(label("Вечер в сборе", 31, "#fbf8ff", 700));
+        auto desc = label("Своя компания, общие игры\nи разговоры до утра.", 16, "#bbb8d6");
+        left->addWidget(desc);
+        split->addWidget(art, 10);
+        auto side = box();
+        auto middle = row(side, 38, 12);
+        middle->addStretch();
+        auto form = box();
+        form->setMaximumWidth(360);
+        form->setMinimumWidth(300);
+        auto stack = col(form, 0, 0, 12);
+        stack->addStretch();
+        stack->addWidget(label("Добро пожаловать", 26, "#ffffff", 700));
+        auto help = label("Укажите адрес сервера или вставьте ссылку с приглашением.", 14, weak);
+        help->setWordWrap(true);
+        stack->addWidget(help);
+        stack->addSpacing(12);
+        auto input = [&](QString objectName, QString hint) {
+            auto e = new QLineEdit;
+            e->setPlaceholderText(hint);
+            e->setObjectName(objectName);
+            e->setAccessibleName(hint);
+            e->setFixedHeight(45);
+            stack->addWidget(e);
+            connect(e, &QLineEdit::returnPressed, this, [this] { submit->click(); });
+            return e;
+        };
+        address = input("server", "Адрес сервера");
+        connect(address, &QLineEdit::textEdited, this, [this] { code->clear(); });
+        address->setText(QSettings().value("lastServer", "http://127.0.0.1:8787").toString());
+        nickname = input("nickname", "Имя");
+        nickname->setMaxLength(48);
+        password = input("password", "Пароль");
+        password->setEchoMode(QLineEdit::Password);
+        password->setMaxLength(256);
+        code = input("invite", "Код приглашения");
+        code->setMaxLength(128);
+        connect(address, &QLineEdit::textChanged, this, [this](QString s) {
+            QUrl url(s.trimmed());
+            if (url.fragment().startsWith("invite=")) {
+                code->setText(url.fragment().mid(7));
+                setMode(true);
+                url.setFragment({});
+                address->setText(url.toString(QUrl::StripTrailingSlash));
+            }
+        });
+        warning = label("", 13, red);
+        warning->setWordWrap(true);
+        warning->setMinimumHeight(20);
+        stack->addWidget(warning);
+        submit = action("");
+        submit->setFixedHeight(46);
+        stack->addWidget(submit);
+        mode = action("", "link");
+        stack->addWidget(mode);
+        stack->addStretch();
+        connect(mode, &QPushButton::clicked, this, [this] { setMode(!registration); });
+        connect(submit, &QPushButton::clicked, this, [this] {
+            if (nickname->text().trimmed().isEmpty() || password->text().isEmpty() ||
+                (registration && code->text().trimmed().isEmpty()))
+                return notice("Заполните все поля.");
+            if (registration && password->text().toUcs4().size() < 8)
+                return notice("Введите пароль от 8 символов.");
+            submit->setEnabled(false);
+            warning->clear();
+            net.login(address->text(), nickname->text(), password->text(),
+                      registration ? code->text().trimmed() : QString{});
+        });
+        setMode(false);
+        middle->addWidget(form, 8);
+        middle->addStretch();
+        split->addWidget(side, 10);
+        return w;
+    }
+    void buildSidebar(QHBoxLayout* root) {
+        sidebar = box("side");
+        sidebar->setFixedWidth(238);
+        root->addWidget(sidebar);
+        auto side = col(sidebar);
+        auto head = box("head");
+        head->setFixedHeight(64);
+        auto h = row(head, 14, 0, 9);
+        auto mark = label("");
+        mark->setPixmap(QIcon(":/logo.svg").pixmap(34, 34));
+        h->addWidget(mark);
+        serverTitle = label("", 16, "#ffffff", 700);
+        h->addWidget(serverTitle, 1);
+        inviteButton = tool("user-plus", "Пригласить друзей", accent);
+        h->addWidget(inviteButton);
+        side->addWidget(head);
+        connect(inviteButton, &QToolButton::clicked, &net, &Transport::invite);
+        auto list = box("side");
+        channelList = col(list, 10, 14, 3);
+        side->addWidget(makeScroll(list), 1);
+
+        voicePanel = box("voice");
+        auto v = col(voicePanel, 12, 10, 6);
+        auto state = box();
+        auto line = row(state, 0, 0, 6);
+        auto s = label("");
+        s->setPixmap(icon("signal", green, 19).pixmap(19, 19));
+        line->addWidget(s);
+        voiceTitle = label("В эфире", 13, green, 600);
+        line->addWidget(voiceTitle, 1);
+        hang = tool("phone-off", "Завершить звонок", red);
+        line->addWidget(hang);
+        v->addWidget(state);
+        voiceSubtitle = label("", 13, weak);
+        v->addWidget(voiceSubtitle);
+        auto tools = box();
+        auto controls = row(tools, 0, 0, 7);
+        mic = tool("mic", "Микрофон", weak, 42);
+        deafen = tool("headphones", "Звук", weak, 42);
+        camera = tool("video", "Камера", weak, 42);
+        share = tool("monitor-up", "Демонстрация экрана", weak, 42);
+        for (auto b : {mic, deafen, camera, share})
+            controls->addWidget(b);
+        v->addWidget(tools);
+        side->addWidget(voicePanel);
+        voicePanel->hide();
+        connect(hang, &QToolButton::clicked, this, [this] { leave(); });
+        connect(mic, &QToolButton::clicked, this, [this] {
+            if (deaf) {
+                deaf = muted = false;
+                media.setDeaf(false);
+            } else
+                muted = !muted;
+            media.setMuted(muted);
+            syncVoice();
+        });
+        connect(deafen, &QToolButton::clicked, this, [this] {
+            deaf = !deaf;
+            media.setDeaf(deaf);
+            syncVoice();
+        });
+        connect(camera, &QToolButton::clicked, this, [this] { toggleVideo(1); });
+        connect(share, &QToolButton::clicked, this, [this] { toggleVideo(2); });
+
+        auto self = box("self");
+        auto profile = row(self, 13, 12, 8);
+        ownPic = label("");
+        profile->addWidget(ownPic);
+        auto meta = box();
+        auto fields = col(meta, 0, 0, 2);
+        ownName = label("", 14, "#f1f1f5", 600);
+        status = label("В сети", 12, green);
+        fields->addWidget(ownName);
+        fields->addWidget(status);
+        profile->addWidget(meta, 1);
+        auto prefs = tool("settings", "Настройки");
+        profile->addWidget(prefs);
+        side->addWidget(self);
+        connect(prefs, &QToolButton::clicked, this, [this, prefs] {
+            QMenu menu(this);
+            auto devices = menu.addAction(icon("headphones"), "Звук и видео");
+            auto toggle = menu.addAction(icon(notices ? "bell-off" : "bell"),
+                                         notices ? "Отключить уведомления" : "Включить уведомления");
+            auto copy = menu.addAction(icon("copy"), "Скопировать адрес сервера");
+            menu.addSeparator();
+            auto out = menu.addAction(icon("log-out", red), "Выйти из аккаунта");
+            auto picked = menu.exec(prefs->mapToGlobal(QPoint(0, 0)));
+            if (picked == devices)
+                media.settings(this);
+            if (picked == toggle) {
+                notices = !notices;
+                QSettings().setValue("notices", notices);
+            }
+            if (picked == copy) {
+                QApplication::clipboard()->setText(net.origin());
+                notice("Адрес скопирован");
+            }
+            if (picked == out) {
+                leave();
+                net.logout();
+            }
+        });
+    }
+    void buildCenter(QHBoxLayout* root) {
+        auto body = box("center");
+        center = col(body);
+        root->addWidget(body, 1);
+        auto head = box("head");
+        head->setFixedHeight(64);
+        auto bar = row(head, 15, 0, 6);
+        chatIcon = label("");
+        chatIcon->setFixedWidth(26);
+        chatTitle = label("", 17, "#f2f1f8", 650);
+        chatTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        bar->addWidget(chatIcon);
+        bar->addWidget(chatTitle, 1);
+        callButton = tool("phone", "Позвонить", green);
+        auto pins = tool("pin", "Закреплённые сообщения");
+        auto search = tool("search", "Поиск по сообщениям");
+        peopleButton = tool("users", "Список участников", accent);
+        for (auto b : {callButton, pins, search, peopleButton})
+            bar->addWidget(b);
+        connect(pins, &QToolButton::clicked, this, [this] {
+            if (pane)
+                pane->pins();
+        });
+        connect(search, &QToolButton::clicked, this, [this] {
+            if (pane)
+                pane->search();
+        });
+        connect(callButton, &QToolButton::clicked, this, [this] { join(current); });
+        connect(peopleButton, &QToolButton::clicked, this, [this] {
+            memberPanel = !memberPanel;
+            resizeMembers();
+        });
+        center->addWidget(head);
+        incoming = box("ring");
+        auto inc = row(incoming, 14, 7, 9);
+        incomingText = label("Входящий звонок", 14, green, 600);
+        incomingText->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        inc->addWidget(incomingText, 1);
+        auto accept = tool("phone", "Ответить", green);
+        auto decline = tool("phone-off", "Отклонить", red);
+        inc->addWidget(accept);
+        inc->addWidget(decline);
+        connect(accept, &QToolButton::clicked, this, [this] {
+            select(ring);
+            join(ring);
+            incoming->hide();
+        });
+        connect(decline, &QToolButton::clicked, incoming, &QWidget::hide);
+        ringTimer.setSingleShot(true);
+        connect(&ringTimer, &QTimer::timeout, incoming, &QWidget::hide);
+        center->addWidget(incoming);
+        incoming->hide();
+        toast = label("", 13, "#e6dcff");
+        toast->setAlignment(Qt::AlignCenter);
+        toast->setWordWrap(true);
+        toast->setStyleSheet("background:#3a334c; color:#e6dcff; padding:8px;");
+        center->addWidget(toast);
+        toast->hide();
+        toastTimer.setSingleShot(true);
+        connect(&toastTimer, &QTimer::timeout, toast, &QWidget::hide);
+        videoBox = box("video");
+        videos = buildLayout<QGridLayout>(videoBox, 6, 6, 5);
+        center->addWidget(videoBox, 5);
+        videoBox->hide();
+        members = box("side");
+        members->setFixedWidth(211);
+        root->addWidget(members);
+        auto aside = col(members);
+        auto title = box("head");
+        title->setFixedHeight(64);
+        memberCount = label("", 13, weak, 600);
+        row(title, 17)->addWidget(memberCount);
+        aside->addWidget(title);
+        auto list = box("side");
+        memberList = col(list, 9, 12, 3);
+        aside->addWidget(makeScroll(list), 1);
+    }
+    void buildChat() {
+        if (pane) {
+            center->removeWidget(pane);
+            pane->hide();
+            delete pane;
+        }
+        pane = new MessagePane;
+        center->addWidget(pane, 6);
+        connect(pane, &MessagePane::request, this, [this](Object cmd) {
+            if (net.send(cmd))
+                return;
+            pane->handle({{"type", "error"}, {"op", cmd["type"]}, {"nonce", cmd["nonce"]}});
+            notice("Соединение прервано. Повторите после подключения.");
+        });
+        connect(pane, &MessagePane::notice, this, [this](QString s) { notice(s); });
+        connect(pane, &MessagePane::download, &net, &Transport::download);
+        connect(pane, &MessagePane::upload, &net, &Transport::upload);
+        connect(&net, &Transport::uploaded, pane, &MessagePane::uploaded);
+    }
+    void resizeMembers() {
+        if (!members)
+            return;
+        members->setVisible(memberPanel && width() >= 955);
+        peopleButton->setIcon(icon("users", members->isHidden() ? weak : accent));
+        peopleButton->setVisible(width() >= 955);
+    }
+    void resizeEvent(QResizeEvent* e) override {
+        QWidget::resizeEvent(e);
+        resizeMembers();
+    }
+    void profileMenu(int id, QPoint pos) {
+        Object other = user(id);
+        QMenu menu(this);
+        auto info = menu.addAction(roleName(other));
+        info->setEnabled(false);
+        if (id != me) {
+            auto dm = menu.addAction(icon("message-circle"), "Написать лично");
+            connect(dm, &QAction::triggered, this, [this, id] { net.send({{"type", "dm"}, {"id", id}}); });
+            if (user(me)["role"] == "owner") {
+                menu.addSeparator();
+                const bool promote = other["role"] != "admin";
+                auto opt = menu.addAction(icon("shield"), promote ? "Назначить администратором"
+                                                                  : "Снять роль администратора");
+                connect(opt, &QAction::triggered, this, [this, id, promote] {
+                    net.send({{"type", "role"}, {"id", id}, {"role", promote ? "admin" : "member"}});
+                });
+            }
+        }
+        menu.exec(pos);
+    }
+    void drawMembers() {
+        clear(memberList);
+        int count = 0;
+        for (auto v : users)
+            if (v.toObject()["online"].toBool())
+                count++;
+        memberCount->setText(QString("В сети  %1 из %2").arg(count).arg(users.size()));
+        for (bool active : {true, false}) {
+            if (!active && count < users.size()) {
+                memberList->addSpacing(13);
+                memberList->addWidget(label("   НЕ В СЕТИ", 11, weak, 600));
+            }
+            for (auto v : users) {
+                auto u = v.toObject();
+                if (u["online"].toBool() != active)
+                    continue;
+                int id = u["id"].toInt();
+                auto b = new QPushButton;
+                b->setObjectName("person");
+                b->setFixedHeight(51);
+                b->setCursor(Qt::PointingHandCursor);
+                auto l = row(b, 7, 3, 8);
+                l->addWidget(face(u, 35));
+                auto text = box();
+                auto stack = col(text, 0, 0, 2);
+                auto name = label("", 14, active ? "#f2f1f8" : "#9395a5", 550);
+                truncate(name, u["name"].toString(), 117);
+                stack->addWidget(name);
+                auto what = u["screen"].toBool()  ? "Показывает экран"
+                            : u["voice"].toBool() ? "В разговоре"
+                                                  : roleName(u);
+                stack->addWidget(label(what, 11, u["voice"].toBool() ? green : weak));
+                l->addWidget(text, 1);
+                if (u["role"] != "member") {
+                    auto badge = label("");
+                    const bool owner = u["role"] == "owner";
+                    badge->setPixmap(
+                        icon(owner ? "crown" : "shield", owner ? "#eac880" : accent, 15).pixmap(15, 15));
+                    l->addWidget(badge);
+                }
+                for (auto child : b->findChildren<QWidget*>())
+                    child->setAttribute(Qt::WA_TransparentForMouseEvents);
+                b->setAccessibleName(u["name"].toString());
+                b->setToolTip(id == me ? "Ваш профиль" : "Написать лично · Правая кнопка для меню");
+                connect(b, &QPushButton::clicked, this, [this, b, id] {
+                    if (id == me)
+                        profileMenu(id, b->mapToGlobal(QPoint(0, 35)));
+                    else
+                        net.send({{"type", "dm"}, {"id", id}});
+                });
+                b->setContextMenuPolicy(Qt::CustomContextMenu);
+                connect(b, &QWidget::customContextMenuRequested, this,
+                        [this, b, id](QPoint p) { profileMenu(id, b->mapToGlobal(p)); });
+                memberList->addWidget(b);
+            }
+        }
+        memberList->addStretch();
+    }
+    void section(QString title, QWidget* extra = nullptr) {
+        auto w = box();
+        auto r = row(w, 8, 2, 0);
+        w->setFixedHeight(31);
+        r->addWidget(label(title, 11, "#9799a9", 650), 1);
+        if (extra)
+            r->addWidget(extra);
+        channelList->addWidget(w);
+    }
+    QPushButton* nav(QString title, QIcon mark, bool selected, bool hot = false) {
+        auto b = new QPushButton;
+        b->setObjectName(selected ? "selected" : hot ? "hot" : "nav");
+        b->setFixedHeight(37);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setIcon(mark);
+        b->setIconSize(QSize(21, 21));
+        b->setText("  " + b->fontMetrics().elidedText(title, Qt::ElideRight, 148).replace("&", "&&"));
+        b->setToolTip(title.toHtmlEscaped());
+        b->setAccessibleName(title);
+        channelList->addWidget(b);
+        if (hot) {
+            auto dot = label("●", 10, accent);
+            dot->setParent(b);
+            dot->move(187, 11);
+            dot->setAttribute(Qt::WA_TransparentForMouseEvents);
+        }
+        return b;
+    }
+    void drawChannels() {
+        clear(channelList);
+        voiceFaces.clear();
+        addButton = tool("plus", "Создать текстовый канал", weak, 26, 17);
+        addButton->setVisible(admin());
+        connect(addButton, &QToolButton::clicked, this, [this] {
+            bool ok = false;
+            auto title =
+                QInputDialog::getText(this, "Новый канал", "Название канала", QLineEdit::Normal, {}, &ok)
+                    .trimmed();
+            if (ok && online && !title.isEmpty())
+                net.send({{"type", "create"}, {"name", title}});
+        });
+        section("ТЕКСТОВЫЕ КАНАЛЫ", addButton);
+        for (auto v : channels) {
+            auto ch = v.toObject();
+            if (ch.contains("peer"))
+                continue;
+            int id = ch["id"].toInt();
+            auto b = nav(ch["name"].toString(), icon("hash", current == id ? accent : weak), current == id,
+                         unread.contains(id));
+            connect(b, &QPushButton::clicked, this, [this, id] { select(id); });
+        }
+        channelList->addSpacing(13);
+        section("ГОЛОСОВЫЕ КАНАЛЫ");
+        for (int id : {-1, -2}) {
+            auto b = nav(roomName(id), icon("volume-2", room == id ? green : weak), room == id);
+            connect(b, &QPushButton::clicked, this, [this, id] { join(id); });
+            for (auto v : users) {
+                auto u = v.toObject();
+                if (u["room"].toInt() != id)
+                    continue;
+                int uid = u["id"].toInt();
+                auto item = box();
+                auto r = row(item, 6, 1, 7);
+                r->addSpacing(22);
+                auto pic = face(u, 25, speaking.contains(uid), false);
+                voiceFaces[uid] = pic;
+                r->addWidget(pic);
+                auto name = label("", 13, "#d4d5e0");
+                truncate(name, u["name"].toString(), 98);
+                r->addWidget(name, 1);
+                for (auto key : {"screen", "camera", "muted"})
+                    if (u[key].toBool()) {
+                        auto i = label("");
+                        auto type = QString(key);
+                        i->setPixmap(icon(type == "screen"   ? "monitor"
+                                          : type == "camera" ? "video"
+                                                             : "mic-off",
+                                          type == "muted" ? red : accent, 14)
+                                         .pixmap(14, 14));
+                        r->addWidget(i);
+                    }
+                channelList->addWidget(item);
+            }
+        }
+        channelList->addSpacing(13);
+        auto more = tool("plus", "Написать лично", weak, 26, 17);
+        connect(more, &QToolButton::clicked, this, [this, more] {
+            QMenu menu(this);
+            for (auto v : users) {
+                auto u = v.toObject();
+                int id = u["id"].toInt();
+                if (id == me)
+                    continue;
+                auto a = menu.addAction(QIcon(avatar(u)), u["name"].toString().replace("&", "&&"));
+                connect(a, &QAction::triggered, this, [this, id] { net.send({{"type", "dm"}, {"id", id}}); });
+            }
+            if (menu.isEmpty())
+                return notice("Пригласите друзей, чтобы начать диалог.");
+            menu.exec(more->mapToGlobal(QPoint(0, 24)));
+        });
+        section("ЛИЧНЫЕ СООБЩЕНИЯ", more);
+        int n = 0;
+        for (auto v : channels) {
+            auto ch = v.toObject();
+            if (!ch.contains("peer"))
+                continue;
+            int id = ch["id"].toInt();
+            n++;
+            auto b = nav(ch["name"].toString(), QIcon(avatar(user(ch["peer"].toInt()), 22)), current == id,
+                         unread.contains(id));
+            connect(b, &QPushButton::clicked, this, [this, id] { select(id); });
+        }
+        if (!n) {
+            auto hint = label("   Выберите участника", 13, "#848798");
+            hint->setMinimumHeight(28);
+            channelList->addWidget(hint);
+        }
+        channelList->addStretch();
+    }
+    void select(int id) {
+        auto ch = channel(id);
+        if (ch.isEmpty())
+            return;
+        current = id;
+        unread.remove(id);
+        QSettings().setValue(readKey(id), ch["last"].toInt());
+        const bool dm = ch.contains("peer");
+        chatIcon->setPixmap(icon(dm ? "at-sign" : "hash", weak, 22).pixmap(22, 22));
+        chatTitle->setText(ch["name"].toString());
+        callButton->setVisible(dm);
+        setWindowTitle(chatTitle->text() + "  ·  " + serverName + "  ·  Круг");
+        pane->openChannel(ch);
+        drawChannels();
+    }
+
+    void updatePeople(Array all) {
+        const auto old = users;
+        users = all;
+        bool changed = old.size() != users.size();
+        for (auto v : old) {
+            auto u = v.toObject();
+            int id = u["id"].toInt();
+            auto other = user(id);
+            if (u["role"] != other["role"] || u["name"] != other["name"])
+                changed = true;
+            if (id == me)
+                continue;
+            if (u["room"].toInt() == room && other["room"].toInt() != room)
+                media.removePeer(id);
+            for (int kind : {1, 2}) {
+                auto key = kind == 1 ? "camera" : "screen";
+                if (!room || other["room"].toInt() != room || !other[key].toBool()) {
+                    if (u[key].toBool())
+                        media.removePeer(id, kind);
+                    removeTile(id, kind);
+                }
+            }
+        }
+        if (changed || old.isEmpty())
+            pane->setUsers(me, all);
+        if (ring && !incoming->isHidden() && user(channel(ring)["peer"].toInt())["room"].toInt() != ring)
+            incoming->hide();
+        ownPic->setPixmap(avatar(user(me), 36, speaking.contains(me)));
+        truncate(ownName, user(me)["name"].toString(), 117);
+        inviteButton->setVisible(admin());
+        drawMembers();
+        drawChannels();
+    }
+    void notification(QString title, QString body) {
+        if (!notices || isActiveWindow())
+            return;
+        QApplication::alert(this, 5000);
+#ifdef Q_OS_LINUX
+        auto message =
+            QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                           "org.freedesktop.Notifications", "Notify");
+        QVariantMap hints{{"desktop-entry", "chat.krug.Krug"}};
+        message << QString("Круг") << uint(0) << QString("chat.krug.Krug") << title
+                << body.left(120).toHtmlEscaped() << QStringList{} << hints << int(4000);
+        QDBusConnection::sessionBus().send(message);
+#else
+        if (tray.isVisible())
+            tray.showMessage(title, body.left(120), QSystemTrayIcon::Information, 4000);
+#endif
+    }
+    void receive(Object event) {
+        const QString type = event["type"].toString();
+        if (type == "hello") {
+            online = true;
+            if (!pane)
+                buildChat();
+            me = event["me"].toInt();
+            serverName = event["name"].toString();
+            truncate(serverTitle, serverName, 124);
+            QSettings().setValue("lastServer", net.origin());
+            address->setText(net.origin());
+            password->clear();
+            code->clear();
+            setMode(false);
+            mainPage->setEnabled(true);
+            pages->setCurrentWidget(mainPage);
+            status->setText("В сети");
+            toast->hide();
+            submit->setEnabled(true);
+            channels = event["channels"].toArray();
+            unread.clear();
+            for (auto v : channels) {
+                auto c = v.toObject();
+                int id = c["id"].toInt();
+                if (c["last"].toInt() > QSettings().value(readKey(id), 0).toInt())
+                    unread.insert(id);
+            }
+            updatePeople(event["users"].toArray());
+            select(!channel(current).isEmpty() ? current : channels.first().toObject()["id"].toInt());
+        } else if (type == "users")
+            updatePeople(event["users"].toArray());
+        else if (type == "channels") {
+            channels = event["channels"].toArray();
+            if (event["open"].toInt())
+                select(event["open"].toInt());
+            else
+                drawChannels();
+        } else if (type == "message") {
+            auto m = event["message"].toObject();
+            int id = m["channel"].toInt(), mid = m["id"].toInt();
+            for (qsizetype i = 0; i < channels.size(); i++) {
+                auto c = channels.at(i).toObject();
+                if (c["id"].toInt() != id || c["last"].toInt() >= mid)
+                    continue;
+                c["last"] = mid;
+                channels[i] = c;
+                if (id != current && m["user"].toInt() != me) {
+                    unread.insert(id);
+                    drawChannels();
+                } else
+                    QSettings().setValue(readKey(id), mid);
+                if (m["user"].toInt() != me)
+                    notification(c["name"].toString() + " · " + user(m["user"].toInt())["name"].toString(),
+                                 m["body"].toString().isEmpty() ? "Вложение" : m["body"].toString());
+                break;
+            }
+        } else if (type == "ring") {
+            ring = event["channel"].toInt();
+            incomingText->setText(user(event["user"].toInt())["name"].toString() + " звонит");
+            incoming->show();
+            ringTimer.start(30000);
+            notification("Круг", incomingText->text());
+        } else if (type == "error") {
+            if (event["op"] == "voice")
+                leave();
+            notice(event["error"].toString());
+        }
+        if (pane)
+            pane->handle(event);
+    }
+    void join(int id) {
+        if ((!online) || !id || id == room || pending)
+            return;
+        if (room)
+            leave();
+        pending = id;
+        drawCall();
+        media.start();
+    }
+    void leave() {
+        bool wasInCall = room != 0;
+        room = pending = 0;
+        muted = deaf = false;
+        if (wasInCall && online)
+            net.send({{"type", "voice"}, {"active", false}});
+        media.stop();
+        for (auto t : tiles) {
+            t->hide();
+            t->deleteLater();
+        }
+        tiles.clear();
+        videoBox->hide();
+        speaking.clear();
+        videoOn[1] = videoOn[2] = waiting[1] = waiting[2] = false;
+        drawCall();
+        if (me)
+            drawChannels();
+    }
+    void syncVoice() {
+        if (room && online) {
+            if (!net.send({{"type", "voice"},
+                           {"active", true},
+                           {"room", room},
+                           {"deaf", deaf},
+                           {"muted", muted},
+                           {"camera", videoOn[1]},
+                           {"screen", videoOn[2]}})) {
+                leave();
+                notice("Не удалось подключиться к звонку.");
+            }
+        }
+        drawCall();
+    }
+    void drawCall() {
+        voicePanel->setVisible(room || pending);
+        if (!room && !pending)
+            return;
+        voiceTitle->setText(pending ? "Подключение…" : "На связи");
+        truncate(voiceSubtitle, roomName(room ? room : pending), 204);
+        auto set = [](QToolButton* b, QString mark, QString text, QString ink, bool enabled) {
+            b->setIcon(icon(mark, ink));
+            b->setToolTip(text);
+            b->setAccessibleName(text);
+            b->setEnabled(enabled);
+        };
+        set(mic, (muted || deaf) ? "mic-off" : "mic",
+            (muted || deaf) ? "Включить микрофон" : "Выключить микрофон", (muted || deaf) ? red : weak,
+            room && !media.listeningOnly());
+        if (room && media.listeningOnly())
+            mic->setToolTip("Вы вошли без микрофона");
+        set(deafen, deaf ? "headphone-off" : "headphones",
+            deaf ? "Включить звук" : "Отключить звук и микрофон", deaf ? red : weak, room);
+        set(camera, videoOn[1] ? "video-off" : "video", videoOn[1] ? "Выключить камеру" : "Включить камеру",
+            videoOn[1] ? green : weak, room && mediaReady && !waiting[1]);
+        set(share, videoOn[2] ? "monitor-off" : "monitor-up",
+            videoOn[2] ? "Завершить показ" : "Показать экран или окно", videoOn[2] ? green : weak,
+            room && mediaReady && !waiting[2]);
+        if (waiting[2])
+            set(share, "x", "Отменить выбор экрана", accent, room && mediaReady);
+        if (waiting[1])
+            set(camera, "x", "Отменить включение камеры", accent, room && mediaReady);
+    }
+    void toggleVideo(int kind) {
+        if (!room || !mediaReady)
+            return;
+        if (videoOn[kind] || waiting[kind]) {
+            media.stopVideo(kind);
+            return;
+        }
+        waiting[kind] = true;
+        drawCall();
+        if (kind == 1)
+            media.startCamera();
+        else
+            media.startScreen(this);
+    }
+    void arrange() {
+        while (auto it = videos->takeAt(0))
+            delete it;
+        int n = 0, columns = tiles.size() > 4 ? 3 : tiles.size() > 1 ? 2 : 1;
+        for (auto t : tiles) {
+            videos->addWidget(t, n / columns, n % columns);
+            n++;
+        }
+        videoBox->setVisible(!tiles.isEmpty());
+    }
+    void removeTile(int id, int kind) {
+        if (auto t = tiles.take(id * 3 + kind)) {
+            t->hide();
+            t->deleteLater();
+            arrange();
+        }
+    }
+    void display(int id, int kind, QImage image) {
+        if (!room)
+            return;
+        id = id ? id : me;
+        // Voice state and video use different sockets. Ignore a late image after a stop event.
+        const auto peer = user(id);
+        if (!mediaReady || (id != me && (peer["room"].toInt() != room ||
+                                         !peer[kind == 1 ? "camera" : "screen"].toBool())))
+            return;
+        auto& tile = tiles[id * 3 + kind];
+        if (!tile) {
+            tile = new Tile(user(id)["name"].toString() + (kind == 2 ? " · Экран" : ""));
+            arrange();
+        }
+        tile->setImage(image);
+    }
+    void connectSignals() {
+        connect(&net, &Transport::eventReceived, this, &Window::receive);
+        connect(&net, &Transport::error, this, &Window::notice);
+        connect(&net, &Transport::downloaded, this, [this](QString s) { notice("Сохранено в " + s); });
+        connect(&net, &Transport::invitation, this, [this](QString url) {
+            QApplication::clipboard()->setText(url);
+            notice("Ссылка скопирована. Друг может вставить её в поле адреса при входе.");
+        });
+        connect(&net, &Transport::signedOut, this, [this] {
+            online = mediaReady = false;
+            leave();
+            current = me = 0;
+            channels = users = Array{};
+            ring = 0;
+            incoming->hide();
+            if (pane) {
+                center->removeWidget(pane);
+                pane->deleteLater();
+                pane = nullptr;
+            }
+            pages->setCurrentIndex(0);
+            setWindowTitle("Круг");
+            submit->setEnabled(true);
+            warning->clear();
+        });
+        connect(&net, &Transport::disconnected, this, [this] {
+            online = mediaReady = false;
+            leave();
+            mainPage->setEnabled(false);
+            status->setText("Нет связи");
+            if (pages->currentIndex() == 0)
+                notice("Нет связи. Пытаемся подключиться…");
+            else {
+                toastTimer.stop();
+                toast->setText("Восстанавливаем соединение…");
+                toast->show();
+            }
+        });
+        connect(&net, &Transport::mediaReady, this, [this](bool on) {
+            mediaReady = on;
+            if (!on && room) {
+                media.stopVideo(1);
+                media.stopVideo(2);
+                for (auto it = tiles.begin(); it != tiles.end(); ++it) {
+                    it.value()->hide();
+                    it.value()->deleteLater();
+                }
+                tiles.clear();
+                arrange();
+                notice("Видео отключено. Восстанавливаем соединение…");
+            }
+            drawCall();
+        });
+        connect(&media, &Media::audioOut, &net, &Transport::sendAudio);
+        connect(&media, &Media::videoOut, &net, &Transport::sendVideo);
+        connect(&net, &Transport::audioIn, &media, &Media::receiveAudio);
+        connect(&net, &Transport::videoIn, &media, &Media::receiveVideo);
+        connect(&media, &Media::error, this, &Window::notice);
+        connect(&media, &Media::started, this, [this] {
+            room = std::exchange(pending, 0);
+            muted = media.listeningOnly();
+            if (!online || !room)
+                return leave();
+            syncVoice();
+            drawChannels();
+        });
+        connect(&media, &Media::stopped, this, [this] {
+            if (room || pending)
+                leave();
+        });
+        connect(&media, &Media::videoState, this, [this](int kind, bool on) {
+            waiting[kind] = false;
+            videoOn[kind] = on;
+            if (!on)
+                removeTile(me, kind);
+            syncVoice();
+        });
+        connect(&media, &Media::frame, this, &Window::display);
+        connect(&media, &Media::speaking, this, [this](int id, bool on) {
+            if (!id)
+                id = me;
+            if (on)
+                speaking.insert(id);
+            else
+                speaking.remove(id);
+            if (auto pic = voiceFaces.value(id))
+                pic->setPixmap(avatar(user(id), 25, on, false));
+            if (id == me)
+                ownPic->setPixmap(avatar(user(me), 36, on));
+        });
+        connect(&tray, &QSystemTrayIcon::activated, this, [this] {
+            showNormal();
+            raise();
+            activateWindow();
+        });
+        connect(&tray, &QSystemTrayIcon::messageClicked, this, [this] {
+            showNormal();
+            raise();
+            activateWindow();
+        });
+    }
+
+  public:
+    Window() {
+        setObjectName("app");
+        setWindowTitle("Круг");
+        setMinimumSize(820, 570);
+        resize(1180, 754);
+        auto palette = qApp->palette();
+        palette.setColor(QPalette::Window, QColor("#202127"));
+        palette.setColor(QPalette::WindowText, QColor("#f1f1f5"));
+        palette.setColor(QPalette::Text, QColor("#f1f1f5"));
+        palette.setColor(QPalette::Button, QColor("#30313a"));
+        palette.setColor(QPalette::ButtonText, QColor("#f1f1f5"));
+        palette.setColor(QPalette::Base, QColor("#18191e"));
+        palette.setColor(QPalette::PlaceholderText, QColor("#989aa9"));
+        palette.setColor(QPalette::Highlight, QColor("#6b57ad"));
+        palette.setColor(QPalette::HighlightedText, Qt::white);
+        qApp->setPalette(palette);
+        qApp->setStyleSheet(R"(
+            QToolTip {color:#eeeeff; background:#14141b; padding:5px; border:1px solid #494859;}
+            QMenu {background:#15161c; color:#f1f1f5; border:1px solid #393a45; padding:6px; border-radius:9px}
+            QMenu::item{padding:9px 16px 9px 27px; border-radius:5px}
+            QMenu::item:selected {background:#39344c}
+            QMenu::item:disabled {color:#a7a5b7}
+            QMenu::separator {height:1px; background:#393a44; margin:4px}
+            QScrollBar:vertical {background:transparent; width:6px; margin:0;}
+            QScrollBar::handle:vertical {background:#40414b; border-radius:3px; min-height:22px;}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:none;}
+            #landing {background:#1b1b23;}
+            #landing QLineEdit {color:#f3f2ff; background:#262731; border:1px solid #3b3c49; border-radius:10px; padding:0 12px;}
+            #landing QLineEdit:focus {border:1px solid #b29aff;}
+            #primary {color:#221d31; background:#b19cff; border-radius:10px; font-size:15px; font-weight:650;}
+            #primary:hover {background:#c2b1ff;} #primary:disabled {background:#74698e;}
+            #link {color:#b6a4ff; border:none; background:none;} #link:hover {color:#d8cdff;}
+            #side {background:#191a20;} #self {background:#15161c;}
+            #head {border-bottom:1px solid #32333d;} #center {background:#202127;}
+            #voice,#ring {background:#1e2c2d;} #video {background:#13141a;}
+            #tool {border:none; border-radius:8px; background:transparent;}
+            #tool:hover {background:#393a46;}
+            #voice #tool {background:#29393a;} #voice #tool:hover {background:#3c494b;}
+            #person,#nav,#selected,#hot {border:none; border-radius:8px; background:transparent; text-align:left; color:#aeb0bf;}
+            #nav,#selected,#hot {padding-left:10px; font-size:14px; font-weight:500;}
+            #hot {color:#ffffff;font-weight:650;}
+            #person:hover,#nav:hover,#hot:hover {background:#272831; color:#f1f1f5;}
+            #selected {background:#383248; color:#e4daff; font-weight:650;}
+        )");
+        pages = new QStackedLayout(this);
+        pages->setContentsMargins(0, 0, 0, 0);
+        pages->addWidget(loginPage());
+        mainPage = box();
+        auto root = row(mainPage);
+        buildSidebar(root);
+        buildCenter(root);
+        pages->addWidget(mainPage);
+        connectSignals();
+        resizeMembers();
+        notices = QSettings().value("notices", true).toBool();
+        if (QSystemTrayIcon::isSystemTrayAvailable()) {
+            tray.setIcon(qApp->windowIcon());
+            tray.setToolTip("Круг");
+            tray.show();
+        }
+        new QShortcut(QKeySequence::Find, this, [this] {
+            if (pane)
+                pane->search();
+        });
+        new QShortcut(QKeySequence("Ctrl+Shift+M"), this, [this] {
+            if (room && mic->isEnabled())
+                mic->click();
+        });
+        new QShortcut(QKeySequence("Ctrl+Shift+D"), this, [this] {
+            if (room)
+                deafen->click();
+        });
+        if (QSettings().contains("lastServer")) {
+            submit->setEnabled(false);
+            net.resume(address->text());
+        }
+    }
+    ~Window() override {
+        media.disconnect(this);
+        net.disconnect(this);
+        media.stop();
+    }
+};
+} // namespace
+QWidget* createWindow() {
+    return new Window;
+}
