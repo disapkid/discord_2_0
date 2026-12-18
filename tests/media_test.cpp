@@ -67,6 +67,54 @@ struct MediaTest {
         ASSERT_TRUE(d.stream.queue.isEmpty());
         puts("System audio isolation, PCM packet boundaries, stereo levels, mute and stop OK");
     }
+    static void screenPreview() {
+        Media m;
+        m.d->running = true;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        int previews = 0, sent = 0;
+        QImage shown;
+        QObject::connect(&m, &Media::screenPreview, [&](QImage image) {
+            ++previews;
+            shown = image;
+        });
+        QObject::connect(&m, &Media::videoOut, [&](const QByteArray&) { ++sent; });
+        auto finish = [&] {
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        QImage source(1920, 1080, QImage::Format_RGB32);
+        source.fill(Qt::green);
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        // Disabled by the user: no local copies, even after the source is announced.
+        m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        assert(cast->announced);
+        m.d->previewScreen(cast, m.d->clock.elapsed());
+        finish();
+        assert(!previews);
+        // Without viewers the preview still updates, nothing is transmitted.
+        m.setScreenPreview(true);
+        m.d->previewScreen(cast, m.d->clock.elapsed());
+        assert(cast->previewBusy);
+        m.d->previewScreen(cast, m.d->clock.elapsed());
+        finish();
+        assert(previews == 1 && sent == 0 && !cast->previewBusy);
+        assert(shown.size() == QSize(480, 270) && qGreen(shown.pixel(10, 10)) > 200);
+        // The rate is limited independently of the encoder.
+        m.d->previewScreen(cast, cast->previewAt - 1);
+        finish();
+        assert(previews == 1);
+        m.d->previewScreen(cast, cast->previewAt);
+        finish();
+        assert(previews == 2);
+        // A result that finishes after the show stops is discarded.
+        m.d->previewScreen(cast, cast->previewAt);
+        m.stopVideo(screenKind);
+        finish();
+        assert(previews == 2);
+        m.stop();
+        puts("Screen preview: opt-out, no viewers, reduced size, rate limit and stop OK");
+    }
     static void screenAudience(bool vp8) {
         Media m;
         m.d->running = true;

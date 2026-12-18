@@ -29,6 +29,10 @@ bool Media::Impl::screenReady() const {
     return screenConfirmed && screenHasViewers;
 }
 
+bool Media::Impl::sourceNeeded() const {
+    return screenReady() || preview;
+}
+
 void Media::Impl::refreshScreen(const std::shared_ptr<Broadcast>& cast) {
     if (!running || !screenReady() || !cast->sink || cast->busy)
         return;
@@ -81,7 +85,7 @@ void Media::Impl::pumpScreen() {
     }
     if (!cast->announced) {
         cast->announced = true;
-        cast->pauseSource(true);
+        cast->pauseSource(!sourceNeeded());
         emit q->videoState(screenKind, true);
         return;
     }
@@ -175,7 +179,7 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
         // A valid source must be discoverable before anyone can subscribe.
         if (!cast->announced) {
             cast->announced = true;
-            cast->pauseSource(true);
+            cast->pauseSource(!sourceNeeded());
             emit q->videoState(kind, true);
             return;
         }
@@ -253,6 +257,32 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
                 if (broadcasts.value(kind) == cast &&
                     (kind != screenKind || (version == cast->audienceVersion && screenReady())))
                     emit q->videoOut(encoded.packet);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Media::Impl::previewScreen(const std::shared_ptr<Broadcast>& cast, qint64 now) {
+    // About 8 frames per second is enough to confirm the source and costs little.
+    constexpr int interval = 125;
+    if (!preview || !cast->announced || cast->previewBusy || now < cast->previewAt)
+        return;
+    const auto frame = cast->currentFrame();
+    if (!frame.isValid())
+        return;
+    cast->previewBusy = true;
+    cast->previewAt = now + interval;
+    pool.start([this, cast, frame] {
+        auto image = frame.toImage();
+        const QSize limit(480, 270);
+        if (image.width() > limit.width() || image.height() > limit.height())
+            image = image.scaled(limit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QMetaObject::invokeMethod(
+            q,
+            [this, cast, image] {
+                cast->previewBusy = false;
+                if (preview && !image.isNull() && broadcasts.value(screenKind) == cast)
+                    emit q->screenPreview(image);
             },
             Qt::QueuedConnection);
     });

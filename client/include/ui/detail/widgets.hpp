@@ -49,4 +49,15 @@ class Tile : public QWidget {
     void mousePressEvent(QMouseEvent*) override;
 };
 
+// The presenter's own reduced copy of the shared screen or window.
+class Preview : public QWidget {
+    QImage frame;
+
+  public:
+    Preview();
+    void setImage(QImage image);
+    void clear();
+    void paintEvent(QPaintEvent*) override;
+};
+
 } // namespace ui

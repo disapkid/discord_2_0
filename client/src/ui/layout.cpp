@@ -150,14 +150,36 @@ void Window::buildSidebar(QHBoxLayout* root) {
     col(privateWatch);
     privateWatch->hide();
     v->addWidget(privateWatch);
+    broadcastInfo = box();
+    auto infoRow = row(broadcastInfo, 0, 0, 6);
+    auto infoText = box();
+    auto infoLines = col(infoText, 0, 0, 6);
     audience = label("", 12, green, 600);
     audience->hide();
-    v->addWidget(audience);
+    infoLines->addWidget(audience);
     screenStatus = label("Вы показываете экран", 12, green, 600);
     screenStatus->setToolTip("Качество можно изменить в настройках «Звук и видео». Чтобы завершить "
                              "показ, нажмите на значок монитора.");
     screenStatus->hide();
-    v->addWidget(screenStatus);
+    infoLines->addWidget(screenStatus);
+    infoRow->addWidget(infoText, 1);
+    previewToggle = tool("eye-off", "Скрыть предпросмотр", weak, 26, 15);
+    infoRow->addWidget(previewToggle, 0, Qt::AlignTop);
+    broadcastInfo->hide();
+    v->addWidget(broadcastInfo);
+    screenPreview = new Preview;
+    screenPreview->hide();
+    v->addWidget(screenPreview);
+    showPreview = QSettings().value("screen/preview", true).toBool();
+    media.setScreenPreview(showPreview);
+    connect(previewToggle, &QToolButton::clicked, this, [this] {
+        showPreview = !showPreview;
+        QSettings().setValue("screen/preview", showPreview);
+        media.setScreenPreview(showPreview);
+        if (!showPreview)
+            screenPreview->clear();
+        drawCall();
+    });
     sendSound = new QCheckBox("Звук всех приложений");
     sendSound->setObjectName("systemSound");
     sendSound->setToolTip("Зрители услышат звук других приложений, включая уведомления, даже если вы "
