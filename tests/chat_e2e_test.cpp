@@ -74,20 +74,3 @@ TEST(Chat, InviteRegisterDeliverAndReloadHistory) {
     EXPECT_TRUE(QTest::qWaitFor([&] { return hasMessage(*reader, text); }, 8000));
 }
 } // namespace
-
-int main(int argc, char** argv) {
-    testing::InitGoogleTest(&argc, argv);
-    QApplication app(argc, argv);
-    app.setOrganizationName("KrugTest");
-    app.setApplicationName("ChatE2E");
-    app.setApplicationDisplayName("Доскорд");
-    QTemporaryDir tmp;
-    if (!tmp.isValid() || argc != 3 || QUrl(app.arguments()[1]).host() != "127.0.0.1")
-        return 2;
-    QSettings::setDefaultFormat(QSettings::IniFormat);
-    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
-    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
-    QSettings().setValue("autoUpdate", false);
-    QSettings().setValue("notices", false);
-    return RUN_ALL_TESTS();
-}

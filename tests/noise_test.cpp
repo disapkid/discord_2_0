@@ -1,6 +1,5 @@
-#undef NDEBUG
+#include <gtest/gtest.h>
 #include "audio/noise_filter.hpp"
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -10,42 +9,42 @@
 namespace {
 constexpr int block = 480;
 
-void bypassAndReset() {
+TEST(Noise, BypassFrameCadenceAndReset) {
     NoiseFilter filter;
     std::vector<float> out;
     auto write = [&](float x) {
-        assert(std::isfinite(x) && std::abs(x) <= 1.0f);
+        ASSERT_TRUE(std::isfinite(x) && std::abs(x) <= 1.0f);
         out.push_back(x);
     };
-    assert(!filter.enabled());
+    ASSERT_TRUE(!filter.enabled());
     filter.reset();
     for (float x : {-1.0f, -0.75f, 0.0f, 0.001f, 1.0f}) {
         filter.push(x, write);
-        assert(out.size() == 1 && out.front() == x);
+        ASSERT_TRUE(out.size() == 1 && out.front() == x);
         out.clear();
     }
 
-    assert(filter.enable(true) && filter.enabled());
+    ASSERT_TRUE(filter.enable(true) && filter.enabled());
     for (int i = 0; i < block - 1; ++i)
         filter.push(0.7f, write);
-    assert(out.empty());
-    assert(filter.enable(true)); // unchanged settings must preserve partial input
+    ASSERT_TRUE(out.empty());
+    ASSERT_TRUE(filter.enable(true)); // unchanged settings must preserve partial input
     filter.push(0.7f, write);
-    assert(out.size() == block);
+    ASSERT_TRUE(out.size() == block);
     for (int i = 0; i < 10 * block + 123; ++i)
         filter.push(float(std::sin(i * 0.04)), write);
-    assert(out.size() == 11 * block);
+    ASSERT_TRUE(out.size() == 11 * block);
 
     // Muting must flush both the 123 queued samples and the previous overlap.
     filter.reset();
-    assert(filter.enabled());
+    ASSERT_TRUE(filter.enabled());
     out.clear();
     for (int i = 0; i < 3 * block; ++i) {
         filter.push(0, write);
-        assert(out.size() == std::size_t((i + 1) / block * block));
+        ASSERT_TRUE(out.size() == std::size_t((i + 1) / block * block));
     }
     for (float x : out)
-        assert(std::abs(x) < 1e-6f);
+        ASSERT_TRUE(std::abs(x) < 1e-6f);
 
     out.clear();
     for (int i = 0; i < 4 * block; ++i) {
@@ -53,22 +52,22 @@ void bypassAndReset() {
                              -std::numeric_limits<float>::infinity(), 2.0f, -2.0f};
         filter.push(bad[i % 5], write);
     }
-    assert(out.size() == 4 * block);
+    ASSERT_TRUE(out.size() == 4 * block);
     out.clear();
     filter.push(0.9f, write);
-    assert(filter.enable(false) && !filter.enabled());
+    ASSERT_TRUE(filter.enable(false) && !filter.enabled());
     filter.push(-0.2f, write);
-    assert(out.size() == 1 && out[0] == -0.2f);
+    ASSERT_TRUE(out.size() == 1 && out[0] == -0.2f);
     out.clear();
-    assert(filter.enable(true));
+    ASSERT_TRUE(filter.enable(true));
     for (int i = 0; i < block - 1; ++i)
         filter.push(0, write);
-    assert(out.empty());
+    ASSERT_TRUE(out.empty());
 }
 
-void stationaryNoise() {
+TEST(Noise, AttenuatesStationaryNoise) {
     NoiseFilter filter;
-    assert(filter.enable(true));
+    ASSERT_TRUE(filter.enable(true));
     std::mt19937 generator(42);
     constexpr int samples = 2 * 48000, warmup = 48000 / 2;
     double before = 0, after = 0;
@@ -79,20 +78,15 @@ void stationaryNoise() {
         if (i >= warmup)
             before += x * x;
         filter.push(x, [&](float y) {
-            assert(std::isfinite(y) && std::abs(y) <= 1.0f);
+            ASSERT_TRUE(std::isfinite(y) && std::abs(y) <= 1.0f);
             nonzero |= std::abs(y) > 1e-6f;
             if (count++ >= warmup)
                 after += y * y;
         });
     }
-    assert(count == samples && nonzero);
-    assert(after < before * 0.5); // at least 3 dB on stationary synthetic noise
+    ASSERT_TRUE(count == samples && nonzero);
+    ASSERT_TRUE(after < before * 0.5); // at least 3 dB on stationary synthetic noise
     std::printf("OK: bypass, frame cadence, mute reset, finite samples, noise reduction %.1f dB\n",
                 10.0 * std::log10(before / std::max(after, 1e-30)));
 }
 } // namespace
-
-int main() {
-    bypassAndReset();
-    stationaryNoise();
-}

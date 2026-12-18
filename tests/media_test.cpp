@@ -1,9 +1,8 @@
-#undef NDEBUG
+#include <gtest/gtest.h>
 #include <QCoreApplication>
 #include <QImage>
 #include <QObject>
 #include <QString>
-#include <cassert>
 #include <cstdio>
 #include <memory>
 #include "application/media.hpp"
@@ -19,15 +18,15 @@ struct MediaTest {
             qToLittleEndian<qint16>(-8140, pcm.data() + i + 2);
         }
         input.push(pcm.constData(), 140);
-        assert(input.takePacket().isEmpty());
+        ASSERT_TRUE(input.takePacket().isEmpty());
         input.push(pcm.constData() + 140, int(pcm.size()) - 140);
         const QByteArray packet = input.takePacket();
-        assert(packet == "KSA1" + pcm && input.takePacket().isEmpty());
+        ASSERT_TRUE(packet == "KSA1" + pcm && input.takePacket().isEmpty());
         for (int i = 0; i < 15; ++i)
             input.push(pcm.constData(), int(pcm.size()));
-        assert(input.pending.size() == 5 * DesktopAudio::pcmBytes);
+        ASSERT_TRUE(input.pending.size() == 5 * DesktopAudio::pcmBytes);
         input.fail("test");
-        assert(input.takePacket().isEmpty() && input.takeError() == "test");
+        ASSERT_TRUE(input.takePacket().isEmpty() && input.takeError() == "test");
         Media m;
         auto& d = *m.d;
         d.running = true;
@@ -42,30 +41,30 @@ struct MediaTest {
         auto invalid = data;
         invalid[4] = '?';
         m.receiveAudio(invalid);
-        assert(d.stream.queue.isEmpty());
+        ASSERT_TRUE(d.stream.queue.isEmpty());
         m.setStreamVolume(50);
         for (int i = 0; i < 3; i++)
             m.receiveAudio(data);
-        assert(d.talkers.isEmpty() && !d.stream.queue.isEmpty());
+        ASSERT_TRUE(d.talkers.isEmpty() && !d.stream.queue.isEmpty());
         d.mix();
-        assert(d.pending.size() == 1920 && d.speakingUntil.isEmpty());
+        ASSERT_TRUE(d.pending.size() == 1920 && d.speakingUntil.isEmpty());
         for (int i = 0; i < d.pending.size(); i += 4) {
-            assert(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i) - 6172) <= 1);
-            assert(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i + 2) + 4070) <= 1);
+            ASSERT_TRUE(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i) - 6172) <= 1);
+            ASSERT_TRUE(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i + 2) + 4070) <= 1);
         }
         m.setStreamVolume(0);
         m.receiveAudio(data);
-        assert(d.stream.queue.isEmpty());
+        ASSERT_TRUE(d.stream.queue.isEmpty());
         m.setStreamVolume(100);
         m.receiveAudio(data);
         m.setDeaf(true);
         m.receiveAudio(data);
-        assert(d.stream.queue.isEmpty());
+        ASSERT_TRUE(d.stream.queue.isEmpty());
         m.setDeaf(false);
         m.receiveAudio(data);
-        assert(!d.stream.queue.isEmpty());
+        ASSERT_TRUE(!d.stream.queue.isEmpty());
         m.setStreamSource(0);
-        assert(d.stream.queue.isEmpty());
+        ASSERT_TRUE(d.stream.queue.isEmpty());
         puts("System audio isolation, PCM packet boundaries, stereo levels, mute and stop OK");
     }
     static void screenAudience(bool vp8) {
@@ -84,12 +83,12 @@ struct MediaTest {
         QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
             ++sent;
             if (vp8) {
-                assert(screen::isKeyframe(packet));
+                ASSERT_TRUE(screen::isKeyframe(packet));
                 shown = screen::VideoDecoder().decode(packet);
             } else {
                 shown = readJpeg(packet.mid(1), screenKind);
             }
-            assert(!shown.isNull());
+            ASSERT_TRUE(!shown.isNull());
         });
         auto pump = [&] {
             if (vp8)
@@ -105,32 +104,32 @@ struct MediaTest {
         source.fill(Qt::red);
         cast->sink->setVideoFrame(QVideoFrame(source));
         pump();
-        assert(announced == 1 && !cast->busy);
+        ASSERT_TRUE(announced == 1 && !cast->busy);
         // Even a waiting viewer must not receive frames until the server confirms.
         m.setScreenPeers(true, false, true, vp8, true);
         pump();
-        assert(!cast->busy);
+        ASSERT_TRUE(!cast->busy);
         m.setScreenPeers(true, true, false, vp8, false);
         pump();
         finish();
-        assert(announced == 1 && sent == 0 && !cast->busy && cast->lastEncoded < 0 && cast->dueNs == 0);
+        ASSERT_TRUE(announced == 1 && sent == 0 && !cast->busy && cast->lastEncoded < 0 && cast->dueNs == 0);
 
         // The source is stationary. Joining must schedule a frame without a capture notification.
         m.setScreenPeers(true, true, true, vp8, true);
-        assert(cast->busy);
+        ASSERT_TRUE(cast->busy);
         finish();
-        assert(sent == 1 && qRed(shown.pixel(10, 10)) > 200);
+        ASSERT_TRUE(sent == 1 && qRed(shown.pixel(10, 10)) > 200);
         m.setScreenPeers(true, true, false, vp8, false);
         pump();
-        assert(!cast->busy);
+        ASSERT_TRUE(!cast->busy);
         m.setScreenPeers(true, true, false, vp8, true);
-        assert(cast->busy);
+        ASSERT_TRUE(cast->busy);
         finish();
-        assert(sent == 2 && !cast->busy);
+        ASSERT_TRUE(sent == 2 && !cast->busy);
 
         // Leave and rejoin before the queued encoder result is delivered.
         m.setScreenPeers(true, true, true, vp8, true);
-        assert(cast->busy);
+        ASSERT_TRUE(cast->busy);
         m.d->pool.waitForDone();
         m.setScreenPeers(true, true, false, vp8, false);
         source.fill(Qt::blue);
@@ -138,13 +137,13 @@ struct MediaTest {
         m.setScreenPeers(true, true, true, vp8, true);
         QCoreApplication::processEvents();
         finish();
-        assert(sent == 3 && qBlue(shown.pixel(10, 10)) > 200);
+        ASSERT_TRUE(sent == 3 && qBlue(shown.pixel(10, 10)) > 200);
         m.setScreenPeers(true, true, true, vp8, true);
-        assert(cast->busy);
+        ASSERT_TRUE(cast->busy);
         m.setScreenPeers(true, true, false, vp8, false);
         finish();
         pump();
-        assert(sent == 3 && announced == 1 && !cast->busy && !m.d->screenWake.isActive());
+        ASSERT_TRUE(sent == 3 && announced == 1 && !cast->busy && !m.d->screenWake.isActive());
         m.stop();
     }
 
@@ -154,11 +153,11 @@ struct MediaTest {
         m.d->running = true;
         int frames = 0, requests = 0, failures = 0;
         QObject::connect(&m, &Media::frame, [&](int id, int kind, const QImage& image) {
-            assert(id == 1025 && kind == screenKind && !image.isNull());
+            ASSERT_TRUE(id == 1025 && kind == screenKind && !image.isNull());
             ++frames;
         });
         QObject::connect(&m, &Media::needKeyframe, [&](int id, bool h264Failed) {
-            assert(id == 1025);
+            ASSERT_TRUE(id == 1025);
             ++requests;
             failures += h264Failed;
         });
@@ -173,35 +172,35 @@ struct MediaTest {
         };
         receive(key);
         receive(delta);
-        assert(frames == 2 && !requests);
+        ASSERT_TRUE(frames == 2 && !requests);
         receive(gap);
-        assert(frames == 2 && requests == 1 && !failures);
+        ASSERT_TRUE(frames == 2 && requests == 1 && !failures);
         receive(gap);
-        assert(frames == 2 && requests == 1);
+        ASSERT_TRUE(frames == 2 && requests == 1);
         receive(recovery);
-        assert(frames == 3 && requests == 1);
+        ASSERT_TRUE(frames == 3 && requests == 1);
 
         // Expire the cooldown without a sleep. A missing H.264 reference
         // requests another keyframe, never a codec downgrade.
         auto viewer = m.d->viewers.value(channel(1025, screenKind));
         viewer->lastRepair -= 1000;
         receive(QByteArray::fromHex("024b48323600090000000000000141e22001fe18"));
-        assert(frames == 3 && requests == 2 && !failures);
+        ASSERT_TRUE(frames == 3 && requests == 2 && !failures);
         // A broken IDR (missing SPS/PPS) must be reported immediately, even
         // when the ordinary keyframe request was sent only moments ago.
         const auto badIdr = QByteArray::fromHex("024b483236010a0000000000000165b849");
         receive(badIdr);
-        assert(requests == 3 && failures == 1);
+        ASSERT_TRUE(requests == 3 && failures == 1);
         receive(badIdr);
-        assert(requests == 3 && failures == 1 && frames == 3);
+        ASSERT_TRUE(requests == 3 && failures == 1 && frames == 3);
         receive(recovery);
-        assert(frames == 4 && requests == 3);
+        ASSERT_TRUE(frames == 4 && requests == 3);
 
         viewer->lastRepair -= 1000;
         m.receiveVideo(prefix + badIdr);
         m.removePeer(1025, screenKind);
         finish();
-        assert(requests == 3); // Never repair a stream we stopped watching.
+        ASSERT_TRUE(requests == 3); // Never repair a stream we stopped watching.
     }
 
     static void repairHost() {
@@ -216,38 +215,38 @@ struct MediaTest {
         cast->sink->setVideoFrame(QVideoFrame(source));
         m.d->pumpScreen();
         m.repairScreen(true);
-        assert(cast->announced && !cast->rejectH264 && !cast->busy);
+        ASSERT_TRUE(cast->announced && !cast->rejectH264 && !cast->busy);
 
         // Hold the first encode behind backpressure so this test does not
         // depend on the presence of a hardware encoder.
         m.setVideoBacklog([] { return 256 * 1024; });
         m.setScreenPeers(true, true, true, true, true, true);
         const auto version = cast->audienceVersion;
-        assert(m.d->screenH264 && cast->draining && !cast->busy);
+        ASSERT_TRUE(m.d->screenH264 && cast->draining && !cast->busy);
         m.repairScreen(false);
-        assert(!cast->rejectH264 && cast->audienceVersion == version);
+        ASSERT_TRUE(!cast->rejectH264 && cast->audienceVersion == version);
         m.repairScreen(true);
-        assert(cast->rejectH264 && cast->audienceVersion != version);
+        ASSERT_TRUE(cast->rejectH264 && cast->audienceVersion != version);
 
         int sent = 0;
         QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
-            assert(screen::isVp8(packet) && screen::isKeyframe(packet));
-            assert(!screen::VideoDecoder().decode(packet).isNull());
+            ASSERT_TRUE(screen::isVp8(packet) && screen::isKeyframe(packet));
+            ASSERT_TRUE(!screen::VideoDecoder().decode(packet).isNull());
             ++sent;
         });
         m.setVideoBacklog({});
         m.d->pumpScreen();
         m.d->pool.waitForDone();
         QCoreApplication::processEvents();
-        assert(sent == 1 && !cast->busy);
+        ASSERT_TRUE(sent == 1 && !cast->busy);
         cast->dueNs = 0;
         m.repairScreen(false); // A stationary source must still refresh.
         m.d->pool.waitForDone();
         QCoreApplication::processEvents();
-        assert(sent == 2 && cast->rejectH264);
+        ASSERT_TRUE(sent == 2 && cast->rejectH264);
         m.stopVideo(screenKind);
         auto restarted = m.d->prepare(screenKind);
-        assert(restarted && !restarted->rejectH264);
+        ASSERT_TRUE(restarted && !restarted->rejectH264);
     }
 
     static void video() {
@@ -256,37 +255,38 @@ struct MediaTest {
         const QSize hd(1920, 1080);
         QImage source(hd, QImage::Format_RGB32);
         source.fill(Qt::cyan);
-        assert(enc.encode({}, 0, 0, false).isEmpty());
+        ASSERT_TRUE(enc.encode({}, 0, 0, false).isEmpty());
         auto key = enc.encode(source, 1, 0, false);
-        assert(screen::isKeyframe(key) && key.size() <= screen::packetLimit);
-        assert(dec.decode(key).size() == hd);
+        ASSERT_TRUE(screen::isKeyframe(key) && key.size() <= screen::packetLimit);
+        ASSERT_TRUE(dec.decode(key).size() == hd);
         auto delta = enc.encode(source, 17, 0, false);
-        assert(screen::isVp8(delta) && !screen::isKeyframe(delta));
-        assert(dec.decode(delta).size() == hd);
+        ASSERT_TRUE(screen::isVp8(delta) && !screen::isKeyframe(delta));
+        ASSERT_TRUE(dec.decode(delta).size() == hd);
         // Lose one frame in transit. Never render a delta against a stale reference.
-        assert(!enc.encode(source, 34, 0, false).isEmpty());
+        ASSERT_TRUE(!enc.encode(source, 34, 0, false).isEmpty());
         const auto gap = enc.encode(source, 51, 0, false);
-        assert(screen::isVp8(gap) && !screen::isKeyframe(gap) && dec.decode(gap).isNull());
-        assert(dec.decode(delta).isNull());
+        ASSERT_TRUE(screen::isVp8(gap) && !screen::isKeyframe(gap) && dec.decode(gap).isNull());
+        ASSERT_TRUE(dec.decode(delta).isNull());
         auto recovery = enc.encode(source, 68, 1, true);
-        assert(screen::isKeyframe(recovery) && dec.decode(recovery).size() == hd);
+        ASSERT_TRUE(screen::isKeyframe(recovery) && dec.decode(recovery).size() == hd);
         repairViewer(key, delta, gap, recovery);
-        repairHost();
+
         auto bad = key;
         bad[5] = 0;
-        assert(dec.decode(bad).isNull());
+        ASSERT_TRUE(dec.decode(bad).isNull());
         bad = key;
         qToLittleEndian<quint16>(8192, bad.data() + screen::videoHeader + 6);
-        assert(dec.decode(bad).isNull());
-        assert(dec.decode(key.left(screen::videoHeader + 2)).isNull());
-        assert(dec.decode(key + QByteArray(screen::packetLimit, 'x')).isNull());
-        assert(dec.decode(key).size() == hd);
+        ASSERT_TRUE(dec.decode(bad).isNull());
+        ASSERT_TRUE(dec.decode(key.left(screen::videoHeader + 2)).isNull());
+        ASSERT_TRUE(dec.decode(key + QByteArray(screen::packetLimit, 'x')).isNull());
+        ASSERT_TRUE(dec.decode(key).size() == hd);
         // Resized input must leave black bars, not stale pixels from the previous screen.
         auto resized = enc.encode(source.copy(0, 0, 500, 700), 85, 2, false);
-        assert(screen::isKeyframe(resized));
+        ASSERT_TRUE(screen::isKeyframe(resized));
         auto shown = dec.decode(resized);
-        assert(shown.size() == hd && qGray(shown.pixel(10, 540)) < 10 && qGray(shown.pixel(960, 540)) > 100);
-        assert(screen::isKeyframe(enc.encode(source, 900, 0, false)));
+        ASSERT_TRUE(shown.size() == hd && qGray(shown.pixel(10, 540)) < 10 &&
+                    qGray(shown.pixel(960, 540)) > 100);
+        ASSERT_TRUE(screen::isKeyframe(enc.encode(source, 900, 0, false)));
 
         Media m;
         m.d->running = true;
@@ -298,19 +298,19 @@ struct MediaTest {
         m.setVideoBacklog([&] { return backlog; });
         m.setScreenPeers(true, false, false, true);
         m.d->pumpScreen();
-        assert(cast->announced && !cast->busy);
+        ASSERT_TRUE(cast->announced && !cast->busy);
         m.setScreenPeers(true, true, false, true);
-        assert(cast->draining && !cast->busy && m.d->pressure == 1);
+        ASSERT_TRUE(cast->draining && !cast->busy && m.d->pressure == 1);
         backlog = 100 * 1024;
         m.d->pumpScreen();
-        assert(!cast->busy);
+        ASSERT_TRUE(!cast->busy);
         backlog = 0;
         m.d->pumpScreen();
-        assert(cast->busy && !cast->draining);
+        ASSERT_TRUE(cast->busy && !cast->draining);
         m.d->pool.waitForDone();
         QCoreApplication::processEvents();
         m.setScreenPeers(true, true, true, false);
-        assert(!m.d->liveMode() && cast->refresh);
+        ASSERT_TRUE(!m.d->liveMode() && cast->refresh);
         m.stop();
         puts("VP8 1080p: gaps, key recovery, packet limits, resize, backpressure and fallback OK");
     }
@@ -324,28 +324,28 @@ struct MediaTest {
 
         screen::Encoder encoder;
         auto initial = encoder.encode(still, 0, screen::Auto, true, 0);
-        assert(initial.resolution == still.size());
-        assert(readJpeg(initial.packet.mid(1), screenKind).size() == still.size());
+        ASSERT_TRUE(initial.resolution == still.size());
+        ASSERT_TRUE(readJpeg(initial.packet.mid(1), screenKind).size() == still.size());
         auto repeated = encoder.encode(still, 60, screen::Auto, true, 0);
-        assert(repeated.duplicate && repeated.packet == initial.packet);
+        ASSERT_TRUE(repeated.duplicate && repeated.packet == initial.packet);
 
         QImage changed(still.size(), still.format());
         changed.fill(Qt::cyan);
         auto moving = encoder.encode(changed, 100, screen::Auto, true, 0);
-        assert(moving.resolution == QSize(1280, 720) && moving.interval == 33);
+        ASSERT_TRUE(moving.resolution == QSize(1280, 720) && moving.interval == 33);
         auto settled = encoder.encode(changed, 450, screen::Auto, true, 0);
-        assert(!settled.duplicate && settled.resolution == still.size());
+        ASSERT_TRUE(!settled.duplicate && settled.resolution == still.size());
         auto legacy = encoder.encode(changed, 500, screen::Auto, false, 0);
-        assert(!legacy.duplicate && legacy.resolution == QSize(1280, 720));
+        ASSERT_TRUE(!legacy.duplicate && legacy.resolution == QSize(1280, 720));
         auto detail = encoder.encode(still, 600, screen::Detail, true, 0);
-        assert(detail.resolution == still.size() && detail.interval >= 50);
+        ASSERT_TRUE(detail.resolution == still.size() && detail.interval >= 50);
         auto congested = encoder.encode(still, 700, screen::Detail, true, 2);
-        assert(congested.resolution == QSize(800, 450));
-        assert(encoder.encode(still, 800, screen::Economy, true, 0).interval >= 66);
-        assert(encoder.encode({}, 900, screen::Auto, true, 0).packet.isEmpty());
-        assert(screen::validProfile(9999) == screen::Auto);
+        ASSERT_TRUE(congested.resolution == QSize(800, 450));
+        ASSERT_TRUE(encoder.encode(still, 800, screen::Economy, true, 0).interval >= 66);
+        ASSERT_TRUE(encoder.encode({}, 900, screen::Auto, true, 0).packet.isEmpty());
+        ASSERT_TRUE(screen::validProfile(9999) == screen::Auto);
         auto invalid = makeJpeg(QImage(1921, 200, QImage::Format_RGB32), screenKind);
-        assert(readJpeg(invalid.mid(1), screenKind).isNull());
+        ASSERT_TRUE(readJpeg(invalid.mid(1), screenKind).isNull());
 
         // The first complete frame waits for the server to acknowledge /ws.
         Media m;
@@ -370,22 +370,22 @@ struct MediaTest {
             QCoreApplication::processEvents();
         };
         capture(0);
-        assert(announced == 1 && sent == 0);
+        ASSERT_TRUE(announced == 1 && sent == 0);
         m.setScreenPeers(true, true, false);
         capture(50);
-        assert(sent == 1 && size == still.size());
+        ASSERT_TRUE(sent == 1 && size == still.size());
         capture(100);
-        assert(sent == 1);
+        ASSERT_TRUE(sent == 1);
         m.setScreenPeers(false, true, true);
         capture(110);
-        assert(sent == 2 && size == QSize(1280, 720));
+        ASSERT_TRUE(sent == 2 && size == QSize(1280, 720));
         m.setScreenPeers(true, true, false);
         capture(200);
-        assert(sent == 3 && size == still.size());
+        ASSERT_TRUE(sent == 3 && size == still.size());
         m.videoCongested();
-        assert(m.d->pressure == 1);
+        ASSERT_TRUE(m.d->pressure == 1);
         m.stop();
-        assert(!m.d->screenHD && !m.d->screenConfirmed);
+        ASSERT_TRUE(!m.d->screenHD && !m.d->screenConfirmed);
         puts("Screen: motion, detail, congestion, stationary frames, startup, legacy mode OK");
     }
     static void run() {
@@ -410,25 +410,25 @@ struct MediaTest {
                 QByteArray pcm;
                 int local = 0, remote = 0;
                 QObject::connect(&a, &Media::speaking, [&](int id, bool on) {
-                    assert(id == 0);
+                    ASSERT_TRUE(id == 0);
                     if (on)
                         local++;
                 });
                 QObject::connect(&b, &Media::speaking, [&](int id, bool on) {
-                    assert(id == 1025);
+                    ASSERT_TRUE(id == 1025);
                     if (on)
                         remote++;
                 });
                 QVector<QByteArray> packets;
                 QObject::connect(&a, &Media::audioOut, [&](QByteArray data) {
-                    assert(data.size() == 960);
+                    ASSERT_TRUE(data.size() == 960);
                     pcm.append(data);
                     packets.append(QByteArray("\x01\x04\x00\x00", 4) + data);
                 });
                 a.d->collect();
-                assert(pcm.size() == 48000);
-                assert(packets.size() == 50);
-                assert(local == 1);
+                ASSERT_TRUE(pcm.size() == 48000);
+                ASSERT_TRUE(packets.size() == 50);
+                ASSERT_TRUE(local == 1);
                 double rms = 0;
                 int rising = 0, last = 0;
                 for (int i = 0; i < 24000; i++) {
@@ -439,8 +439,8 @@ struct MediaTest {
                     last = sample;
                 }
                 rms = std::sqrt(rms / 24000);
-                assert(rms > .40 && rms < .46);
-                assert(std::abs(rising - 440) <= 1);
+                ASSERT_TRUE(rms > .40 && rms < .46);
+                ASSERT_TRUE(std::abs(rising - 440) <= 1);
                 b.receiveAudio(packets[0]);
                 b.receiveAudio(packets[1]);
                 b.receiveAudio(packets[2]);
@@ -452,8 +452,8 @@ struct MediaTest {
                     output.append(b.d->pending);
                     b.d->pending.clear();
                 }
-                assert(output.size() == rawAudio.size());
-                assert(remote == 1);
+                ASSERT_TRUE(output.size() == rawAudio.size());
+                ASSERT_TRUE(remote == 1);
                 rms = 0;
                 rising = last = 0;
                 for (int i = 0; i < hz; i++) {
@@ -464,21 +464,21 @@ struct MediaTest {
                     last = sample > 0;
                 }
                 rms = std::sqrt(rms / hz);
-                assert(rms > .37 && rms < .48);
-                assert(std::abs(rising - 440) <= 1);
+                ASSERT_TRUE(rms > .37 && rms < .48);
+                ASSERT_TRUE(std::abs(rising - 440) <= 1);
                 b.setDeaf(true);
                 b.receiveAudio(packets[0]);
-                assert(b.d->talkers.isEmpty());
+                ASSERT_TRUE(b.d->talkers.isEmpty());
                 b.setDeaf(false);
                 for (const auto& p : packets)
                     b.receiveAudio(p);
-                assert(b.d->talkers[1025].queue.size() <= 7 * 960);
+                ASSERT_TRUE(b.d->talkers[1025].queue.size() <= 7 * 960);
                 b.removePeer(1025);
-                assert(b.d->talkers.isEmpty());
+                ASSERT_TRUE(b.d->talkers.isEmpty());
                 a.setMuted(true);
                 input.seek(0);
                 a.d->collect();
-                assert(pcm.size() == 48000);
+                ASSERT_TRUE(pcm.size() == 48000);
             }
             printf("%d Hz x4 formats ok\n", hz);
         }
@@ -486,20 +486,20 @@ struct MediaTest {
         v.d->running = true;
         int delivered = 0;
         QObject::connect(&v, &Media::frame, [&](int id, int kind, QImage image) {
-            assert(id == 1025);
-            assert(kind == 2);
-            assert(image.size() == QSize(1280, 720));
+            ASSERT_TRUE(id == 1025);
+            ASSERT_TRUE(kind == 2);
+            ASSERT_TRUE(image.size() == QSize(1280, 720));
             delivered++;
         });
         QImage large(1280, 720, QImage::Format_RGB32);
         large.fill(Qt::red);
         auto jpeg = makeJpeg(large, 2);
-        assert(jpeg.size() > 500);
-        assert(jpeg[0] == 2);
-        assert(quint8(jpeg[1]) == 255 && quint8(jpeg[2]) == 216);
-        assert(!readJpeg(jpeg.mid(1), 2).isNull());
-        assert(readJpeg(jpeg.mid(1), 1).isNull());
-        assert(readJpeg("not a jpeg", 2).isNull());
+        ASSERT_TRUE(jpeg.size() > 500);
+        ASSERT_TRUE(jpeg[0] == 2);
+        ASSERT_TRUE(quint8(jpeg[1]) == 255 && quint8(jpeg[2]) == 216);
+        ASSERT_TRUE(!readJpeg(jpeg.mid(1), 2).isNull());
+        ASSERT_TRUE(readJpeg(jpeg.mid(1), 1).isNull());
+        ASSERT_TRUE(readJpeg("not a jpeg", 2).isNull());
         QByteArray packet = QByteArray("\x01\x04\x00\x00", 4) + jpeg;
         for (int i = 0; i < 1000; i++)
             v.receiveVideo(packet);
@@ -507,27 +507,45 @@ struct MediaTest {
         QCoreApplication::processEvents();
         v.d->pool.waitForDone();
         QCoreApplication::processEvents();
-        assert(delivered == 2);
+        ASSERT_TRUE(delivered == 2);
         v.receiveVideo(packet);
         v.removePeer(1025, 2);
         v.d->pool.waitForDone();
         QCoreApplication::processEvents();
-        assert(delivered == 2);
+        ASSERT_TRUE(delivered == 2);
         v.receiveVideo(packet);
         v.stop();
         v.d->pool.waitForDone();
         QCoreApplication::processEvents();
-        assert(delivered == 2);
+        ASSERT_TRUE(delivered == 2);
         puts("JPEG header, limits, coalescing, cleanup passed.");
     }
 };
-int main(int argc, char** argv) {
-    QCoreApplication app(argc, argv);
+
+TEST(MediaPipeline, VoiceAndJpeg) {
     MediaTest::run();
+}
+
+TEST(MediaPipeline, ScreenAudio) {
     MediaTest::screenSound();
+}
+
+TEST(MediaPipeline, ScreenCapture) {
     MediaTest::screenShare();
+}
+
+TEST(MediaPipeline, VideoAndRepair) {
     MediaTest::video();
+}
+
+TEST(MediaPipeline, RepairHost) {
+    MediaTest::repairHost();
+}
+
+TEST(MediaPipeline, JpegAudience) {
     MediaTest::screenAudience(false);
+}
+
+TEST(MediaPipeline, Vp8Audience) {
     MediaTest::screenAudience(true);
-    puts("Screen: no viewers, immediate join, static rejoin and stale frame cancellation OK");
 }
