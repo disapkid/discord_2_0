@@ -123,6 +123,7 @@ class Client:
             return
         self.hello = self.wait("hello")
         assert self.hello["screenWatch"] is True
+        assert self.hello["screenRepair"] is True
         assert self.hello["screenAudio"] is True
         assert isinstance(self.hello["voiceRooms"], list)
         assert all(isinstance(u["banned"], bool) for u in self.hello["users"])
@@ -316,6 +317,28 @@ def test_video(server, clients, cookies):
         streams[0].send_frame(2, vp8(0, 1)[:10])
         streams[0].send_frame(2, vp8(0, 2))
         relay(camera)
+        # Legacy viewers receive VP8, never the Annex B stream. Refuse an
+        # unannounced codec and drop queued video on capability withdrawal.
+        def h264(seq=0, key=1):
+            return b"\x02KH26" + struct.pack("<BI", key, seq) + b"encoded"
+        streams[0].send_frame(2, h264())
+        relay(camera)
+        a.send("voice", active=True, room=-1, camera=True, screen=True, screenHD=True,
+               screenVP8=True, screenH264=True)
+        wait_state(b, a, screen=True, screenH264=True)
+        streams[0].send_frame(2, h264())
+        relay(camera)
+        b.send("voice", active=True, room=-1, screenHD=True, screenVP8=True, screenH264=True)
+        wait_state(a, b, screenH264=True)
+        streams[0].send_frame(2, h264()[:10])
+        streams[0].send_frame(2, h264(0, 3))
+        relay(camera)
+        relay(h264())
+        relay(h264(1, 0))
+        b.send("voice", active=True, room=-1, screenHD=True, screenVP8=True)
+        wait_state(a, b, screenH264=False)
+        streams[0].send_frame(2, h264())
+        relay(camera)
         # A full second of screen video and simultaneous camera fits both budgets.
         for i in range(60):
             relay(vp8(0x01234500 + i, int(i == 0)))
@@ -434,6 +457,8 @@ def test_watch(server, cookies):
         wait_state(a, a, screenViewers=[b.id])
         va.send_frame(2, b"\x02private-call")
         assert vb.wait("video") == struct.pack("<I", a.id) + b"\x02private-call"
+        b.send("screenRepair", id=a.id)
+        assert a.wait("screenRepair") == {"type": "screenRepair"}
         sound = b"KSA1" + os.urandom(3840)
         a.send_frame(2, sound)
         assert b.wait("audio") == struct.pack("<I", a.id) + sound
@@ -441,6 +466,64 @@ def test_watch(server, cookies):
         a.send_frame(8, struct.pack("!H", 1000))
         wait_state(b, a, voice=False, screen=False)
         rejected(b, id=a.id)
+
+
+def test_screen_repair(server, cookies):
+    with ExitStack() as stack:
+        peers = [stack.enter_context(server.ws(cookie)) for cookie in cookies]
+        a, b, c, d = peers
+        second = stack.enter_context(server.ws(cookies[0]))
+        for peer, cookie in zip(peers, cookies):
+            stack.enter_context(server.ws(cookie, video_key=peer.hello["videoKey"]))
+            room = -2 if peer == d else -1
+            peer.send("voice", active=True, room=room, screen=peer in (a, c),
+                      screenVP8=True, screenH264=peer != c)
+            wait_state(peer, peer, room=room, screen=peer in (a, c), screenH264=peer != c)
+
+        # A history reply on the originating socket confirms processing. On
+        # each recipient it catches any earlier unexpected feedback or error.
+        channel = next(ch["id"] for ch in a.hello["channels"] if not ch.get("peer"))
+
+        def quiet(*clients):
+            for client in clients:
+                client.history(channel)
+
+        b.send("screenRepair", id=a.id)  # same call but not subscribed
+        d.send("screenRepair", id=a.id, h264Failed=True)  # another room
+        quiet(b, d, a, second)
+        for viewer in (b, c):
+            viewer.send("watch", id=a.id)
+        wait_state(a, a, screenViewers=sorted([b.id, c.id]))
+        for fields in ({}, {"id": 0}, {"id": c.id}, {"id": str(a.id)}, {"id": float(a.id)},
+                       {"id": a.id, "h264Failed": "true"}):
+            b.send("screenRepair", **fields)
+        quiet(b, c, a)
+
+        b.send("screenRepair", id=a.id)
+        b.send("screenRepair", id=a.id, h264Failed=True)
+        assert a.wait("screenRepair") == {"type": "screenRepair"}
+        assert a.wait("screenRepair") == {"type": "screenRepair", "h264Failed": True}
+        # Both viewers share the host's two-request budget. Even a burst in
+        # excess of the ordinary chat limit leaves all sockets usable.
+        for _ in range(40):
+            b.send("screenRepair", id=a.id)
+        c.send("screenRepair", id=a.id)
+        quiet(b, c, a, d, second)
+
+        # Switching hosts changes the rate budget. An unsupported codec at
+        # either endpoint must never turn a repair into a codec downgrade.
+        b.send("watch", id=c.id)
+        wait_state(c, c, screenViewers=[b.id])
+        b.send("screenRepair", id=c.id, h264Failed=True)
+        assert c.wait("screenRepair") == {"type": "screenRepair"}
+        b.send("watch", id=0)
+        wait_state(c, c, screenViewers=[])
+        b.send("screenRepair", id=c.id)  # late feedback
+        quiet(b, c)
+        time.sleep(1.05)
+        c.send("screenRepair", id=a.id, h264Failed=True)
+        assert a.wait("screenRepair") == {"type": "screenRepair"}
+        quiet(b, c, d, second)
 
 
 def test_screen_audio(server, cookies):
@@ -788,12 +871,14 @@ def run(server):
         cookies[-1] = server.http("/api/login", dict(name=names[-1], password=PASSWORD))
         test_watch(server, cookies)
     with server.run():
+        test_screen_repair(server, cookies)
+    with server.run():
         test_screen_audio(server, cookies)
     test_channels(server, cookies)
     test_bans(server, cookies, names)
     test_closed_registration(Server(server.binary, server.db.with_name("closed.sqlite")))
     print("OK: authentication, four clients, chat, voice, JPEG and VP8 relay, roles, pins, search,"
-          " DM files, restart, screen subscriptions, stereo screen audio, channels, bans, closed registration")
+          " DM files, restart, screen subscriptions, repair, stereo screen audio, channels, bans, closed registration")
 
 
 if __name__ == "__main__":

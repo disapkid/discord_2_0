@@ -81,8 +81,9 @@ struct Peer {
     Peer* watching = nullptr;
     int room = 0;
     bool muted = false, deaf = false, camera = false, screen = false;
-    bool screenHD = false, screenVP8 = false, screenAudio = false;
+    bool screenHD = false, screenVP8 = false, screenH264 = false, screenAudio = false;
     Rate chat{}, audio{}, screenAudioFrames{}, cameraFrames{}, screenFrames{};
+    steady_clock::time_point previousRepair{}, lastRepair{};
     void send(const Json& json) { out.push(json.dump()); }
     bool videoReady() const { return video && !video->done() && !out.done(); }
 };
@@ -129,6 +130,7 @@ class Krug {
             u["screenAudio"] = active && active->screenAudio;
             u["screenHD"] = active && active->screenHD;
             u["screenVP8"] = active && active->screenVP8;
+            u["screenH264"] = active && active->screenH264;
             if (active == &viewer) {
                 std::set<int> audience;
                 for (auto* p : peers)
@@ -260,7 +262,7 @@ class Krug {
                 if (peer->room == id) {
                     leaveVideoRoom(*peer);
                     peer->room = 0;
-                    peer->muted = peer->deaf = peer->screenHD = peer->screenVP8 = false;
+                    peer->muted = peer->deaf = peer->screenHD = peer->screenVP8 = peer->screenH264 = false;
                     ended = true;
                 }
         channelsChanged();
@@ -292,6 +294,27 @@ class Krug {
         usersChanged();
     }
 
+    void screenRepair(const Peer& viewer, const Json& cmd) {
+        auto* host = viewer.watching;
+        const auto id = cmd.find("id"), failed = cmd.find("h264Failed");
+        if (!host || !viewer.room || viewer.room != host->room || !host->screen || !viewer.videoReady() ||
+            !host->videoReady() || id == cmd.end() || !id->is_number_integer() || *id != host->id ||
+            (failed != cmd.end() && !failed->is_boolean()))
+            return;
+
+        // A rolling one-second window shared by all viewers of this broadcast.
+        // Allow a decode failure to follow a keyframe request immediately.
+        const auto t = steady_clock::now();
+        if (t < host->previousRepair + 1s)
+            return;
+        host->previousRepair = host->lastRepair;
+        host->lastRepair = t;
+        Json request{{"type", "screenRepair"}};
+        if (host->screenH264 && viewer.screenH264 && failed != cmd.end() && failed->get<bool>())
+            request["h264Failed"] = true;
+        host->send(request);
+    }
+
     void changeVoice(Peer& p, const Json& cmd) {
         const bool active = cmd.at("active").get<bool>();
         const int room = active ? number(cmd, "room", -1) : 0;
@@ -311,6 +334,7 @@ class Krug {
         bool muted = cmd.value("muted", false), deaf = cmd.value("deaf", false);
         bool camera = cmd.value("camera", false), screen = cmd.value("screen", false);
         bool screenHD = cmd.value("screenHD", false), screenVP8 = cmd.value("screenVP8", false);
+        const bool screenH264 = screenVP8 && cmd.value("screenH264", false);
         const bool screenAudio = cmd.value("screenAudio", false) && room && screen && !deaf && p.videoReady();
         const bool ring = room > 0 && p.room != room;
         if (p.room != room) {
@@ -324,9 +348,9 @@ class Krug {
                 discardSentVideo(p, 1);
             if (p.screen && !screen)
                 clearAudience(p);
-            else if (p.screen && p.screenVP8 && !screenVP8)
+            else if (p.screen && ((p.screenVP8 && !screenVP8) || (p.screenH264 && !screenH264)))
                 discardSentVideo(p, 2);
-            if (p.video && p.screenVP8 && !screenVP8)
+            if (p.video && ((p.screenVP8 && !screenVP8) || (p.screenH264 && !screenH264)))
                 p.video->discardVideo(0, 2);
         }
         p.room = room;
@@ -337,6 +361,7 @@ class Krug {
         p.screenAudio = screenAudio;
         p.screenHD = room && screenHD;
         p.screenVP8 = room && screenVP8;
+        p.screenH264 = room && screenH264;
         usersChanged();
         if (ring)
             for (auto* other : peers) {
@@ -418,6 +443,9 @@ class Krug {
         try {
             auto cmd = parse(raw);
             type = text(cmd, "type");
+            // Stale or redundant decoder feedback must not consume the chat quota.
+            if (type == "screenRepair")
+                return screenRepair(p, cmd);
             nonce = text(cmd, "nonce");
             if (!p.chat.allow(35))
                 throw UserError("Слишком много запросов. Подождите секунду.");
@@ -434,6 +462,7 @@ class Krug {
             return;
         using Frame = VideoQueue::Frame;
         Frame encoding = Frame::Jpeg;
+        bool h264 = false;
         int kind = 0;
         // 20 ms of 48 kHz stereo s16le, separate from 960-byte microphone PCM.
         const bool screenAudio = !video && frame.size() == 3844 && frame.compare(0, 4, "KSA1") == 0;
@@ -448,11 +477,13 @@ class Krug {
             } else if (kind == 2 && sender.screen) {
                 if (!sender.screenFrames.allow(80))
                     return;
-                if (frame.compare(1, 4, "KVP8") == 0) {
-                    // kind | KVP8 | key flag | uint32 LE sequence | encoded frame
-                    if (!sender.screenVP8 || frame.size() <= 10 || (frame[5] != 0 && frame[5] != 1))
+                h264 = frame.compare(1, 4, "KH26") == 0;
+                if (h264 || frame.compare(1, 4, "KVP8") == 0) {
+                    // kind | codec | key flag | uint32 LE sequence | encoded frame
+                    if (!sender.screenVP8 || (h264 && !sender.screenH264) || frame.size() <= 10 ||
+                        (frame[5] != 0 && frame[5] != 1))
                         return;
-                    encoding = frame[5] ? Frame::VP8Key : Frame::VP8Delta;
+                    encoding = frame[5] ? Frame::Key : Frame::Delta;
                 }
             } else {
                 return;
@@ -472,7 +503,7 @@ class Krug {
             if (target->room == sender.room && target != &sender) {
                 if (video) {
                     if (target->video && (kind != 2 || target->watching == &sender) &&
-                        (encoding == Frame::Jpeg || target->screenVP8))
+                        (encoding == Frame::Jpeg || (h264 ? target->screenH264 : target->screenVP8)))
                         target->video->pushVideo(sender.id, kind, packet, encoding);
                 } else if (!target->deaf) {
                     if (!screenAudio)
@@ -498,6 +529,7 @@ class Krug {
                         {"me", p.id},
                         {"users", presence(p)},
                         {"screenWatch", true},
+                        {"screenRepair", true},
                         {"screenAudio", true},
                         {"name", name},
                         {"channels", db.channelsFor(p.id)},

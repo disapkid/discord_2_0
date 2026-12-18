@@ -1,10 +1,11 @@
 # Local build from this source checkout. Run makepkg in packaging/arch.
 pkgname=krug-desktop
-pkgver=1.1.2
+pkgver=1.1.3
 pkgrel=1
 pkgdesc='Доскорд — текстовые и голосовые каналы, видео и показ экрана'
 arch=('x86_64')
 depends=('glibc' 'libgcc' 'libstdc++' 'libvpx' 'libyuv' 'libpulse' 'rnnoise'
+         'ffmpeg' 'libavcodec.so' 'libavutil.so'
          'qt6-base>=6.8' 'qt6-svg' 'qt6-multimedia'
          'qt6-multimedia-ffmpeg' 'qt6-websockets' 'qt6-wayland' 'pipewire' 'xdg-desktop-portal')
 optdepends=('polkit: Authenticate installation of in-app updates with pkexec'

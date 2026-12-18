@@ -1,4 +1,5 @@
 #include "transport.hpp"
+#include "vp8.hpp"
 
 #include <QCryptographicHash>
 #include <QFile>
@@ -189,7 +190,8 @@ void Transport::start(QString address, QJsonObject auth) {
     }
     watch(net_.get(request("/health", false)), [this, auth](QNetworkReply* health) {
         if (!success(health) || health->rawHeader("X-Krug") != "1") {
-            const QString reason = success(health) ? "По этому адресу нет сервера «Доскорд»" : problem(health);
+            const QString reason =
+                success(health) ? "По этому адресу нет сервера «Доскорд»" : problem(health);
             token_.clear();
             emit signedOut();
             emit error(reason);
@@ -362,7 +364,7 @@ qint64 Transport::videoBacklog() const {
 void Transport::sendVideo(QByteArray data) {
     if (!videoReady_ || data.isEmpty())
         return;
-    const bool predicted = data.size() >= 10 && data.at(0) == 2 && data.mid(1, 4) == "KVP8";
+    const bool predicted = screen::isPredictedVideo(data);
     if (video_->bytesToWrite() >= (predicted ? 192 : 64) * 1024) {
         if (data.at(0) == 2)
             emit videoCongested();

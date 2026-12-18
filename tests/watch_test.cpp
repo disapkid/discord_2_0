@@ -1,6 +1,7 @@
 // Integration test against an empty loopback server. Substitute the devices only.
 #include "media.cpp"
 #include "window.cpp"
+#include <QSignalSpy>
 #include <QTest>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +24,7 @@ struct MediaTest {
     }
     static bool silent(Media& m) { return m.d->stream.queue.isEmpty(); }
     static bool idle(Media& m) { return m.d->viewers.isEmpty() && silent(m) && !m.d->stream.source; }
+    static bool allowsH264(Media& m) { return m.d->screenH264; }
 };
 
 namespace {
@@ -40,8 +42,11 @@ struct WatchTest {
         w.show();
         auto login = [&](Window& win, QString name) {
             win.net.login(url, name, QUuid::createUuid().toString(), invite);
-            until([&] { return win.me && win.mediaReady && win.screenWatch && win.screenAudio; },
-                  "Login / handshake");
+            until(
+                [&] {
+                    return win.me && win.mediaReady && win.screenWatch && win.screenAudio && win.screenRepair;
+                },
+                "Login / handshake");
             win.pending = -1;
             MediaTest::enable(win.media);
             until([&] { return win.user(win.me)["room"].toInt() == -1; }, "Voice join");
@@ -145,6 +150,46 @@ struct WatchTest {
         MediaTest::share(second.media, Qt::black);
         until([&] { return w.activeScreen(second.me); }, "Restart");
         require(!w.watching && MediaTest::idle(w.media), "Restart must require consent");
+
+        // Emulate different decoder capabilities even on a machine without
+        // FFmpeg. A non-viewer must not constrain the host's codec choice.
+        auto advertise = [](Window& win, bool sharing, bool h264) {
+            require(win.net.send({{"type", "voice"},
+                                  {"room", -1},
+                                  {"active", true},
+                                  {"screen", sharing},
+                                  {"screenHD", true},
+                                  {"screenVP8", true},
+                                  {"screenH264", h264}}),
+                    "Announce codec support");
+        };
+        advertise(w, false, false);
+        advertise(second, true, true);
+        until(
+            [&] { return MediaTest::allowsH264(second.media) && !second.user(w.me)["screenH264"].toBool(); },
+            "Idle participant affected H.264");
+        click(second);
+        until([&] { return joined(second); }, "Watch without H.264");
+        require(!MediaTest::allowsH264(second.media), "H.264 selected for incompatible viewer");
+        {
+            QSignalSpy feedback(&w.media, &Media::needKeyframe);
+            QSignalSpy packets(&second.media, &Media::videoOut);
+            QSignalSpy frames(&w.media, &Media::frame);
+            // Sequence 253 cannot follow the first frame. Exercise the real
+            // /video -> viewer -> /ws -> host -> /video repair round trip.
+            second.net.sendVideo(QByteArray::fromHex("024b56503800fd000000110000"));
+            until([&] { return !feedback.isEmpty() && !packets.isEmpty() && !frames.isEmpty(); },
+                  "No keyframe after a sequence gap");
+            require(feedback.size() == 1 && feedback.first().at(0).toInt() == second.me &&
+                        !feedback.first().at(1).toBool(),
+                    "Unexpected repair feedback");
+            const auto packet = packets.first().at(0).toByteArray();
+            require(screen::isVp8(packet) && screen::isKeyframe(packet) &&
+                        frames.first().at(0).toInt() == second.me && frames.first().at(1).toInt() == 2,
+                    "Repair did not produce a decodable VP8 keyframe");
+        }
+        w.watchScreen(0);
+        until([&] { return MediaTest::allowsH264(second.media); }, "H.264 not restored after viewer left");
 
         auto input = w.pane->findChild<QPlainTextEdit*>("messageInput");
         input->setPlainText("Керсер, забань нахуй этого долбаеба");

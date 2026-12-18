@@ -12,12 +12,12 @@
 
 using Socket = httplib::ws::WebSocket;
 
-// A stream keeps its turn when updated. JPEGs and VP8 keyframes can replace
-// stale images, but VP8 deltas need their predecessors in WebSocket order.
+// A stream keeps its turn when updated. JPEGs and video keyframes can replace
+// stale images, but deltas need their predecessors in WebSocket order.
 class VideoQueue {
   public:
     using Packet = std::shared_ptr<const std::string>;
-    enum class Frame { Jpeg, VP8Key, VP8Delta };
+    enum class Frame { Jpeg, Key, Delta };
 
   private:
     struct Pending {
@@ -57,7 +57,7 @@ class VideoQueue {
                                     [&](const Stream& s) { return s.sender == sender && s.kind == kind; });
         if (current == streams.end()) {
             current = streams.insert(current, Stream{sender, kind, {}});
-        } else if (frame != Frame::VP8Delta) {
+        } else if (frame != Frame::Delta) {
             clear(*current);
         } else if (current->pending.size() >= maxPending) {
             // A sequence gap makes the receiver wait for the next keyframe.

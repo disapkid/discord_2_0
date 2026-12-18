@@ -148,6 +148,108 @@ struct MediaTest {
         m.stop();
     }
 
+    static void repairViewer(const QByteArray& key, const QByteArray& delta, const QByteArray& gap,
+                             const QByteArray& recovery) {
+        Media m;
+        m.d->running = true;
+        int frames = 0, requests = 0, failures = 0;
+        QObject::connect(&m, &Media::frame, [&](int id, int kind, const QImage& image) {
+            assert(id == 1025 && kind == screenKind && !image.isNull());
+            ++frames;
+        });
+        QObject::connect(&m, &Media::needKeyframe, [&](int id, bool h264Failed) {
+            assert(id == 1025);
+            ++requests;
+            failures += h264Failed;
+        });
+        const auto prefix = QByteArray::fromHex("01040000");
+        auto finish = [&] {
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        auto receive = [&](const QByteArray& packet) {
+            m.receiveVideo(prefix + packet);
+            finish();
+        };
+        receive(key);
+        receive(delta);
+        assert(frames == 2 && !requests);
+        receive(gap);
+        assert(frames == 2 && requests == 1 && !failures);
+        receive(gap);
+        assert(frames == 2 && requests == 1);
+        receive(recovery);
+        assert(frames == 3 && requests == 1);
+
+        // Expire the cooldown without a sleep. A missing H.264 reference
+        // requests another keyframe, never a codec downgrade.
+        auto viewer = m.d->viewers.value(channel(1025, screenKind));
+        viewer->lastRepair -= 1000;
+        receive(QByteArray::fromHex("024b48323600090000000000000141e22001fe18"));
+        assert(frames == 3 && requests == 2 && !failures);
+        // A broken IDR (missing SPS/PPS) must be reported immediately, even
+        // when the ordinary keyframe request was sent only moments ago.
+        const auto badIdr = QByteArray::fromHex("024b483236010a0000000000000165b849");
+        receive(badIdr);
+        assert(requests == 3 && failures == 1);
+        receive(badIdr);
+        assert(requests == 3 && failures == 1 && frames == 3);
+        receive(recovery);
+        assert(frames == 4 && requests == 3);
+
+        viewer->lastRepair -= 1000;
+        m.receiveVideo(prefix + badIdr);
+        m.removePeer(1025, screenKind);
+        finish();
+        assert(requests == 3); // Never repair a stream we stopped watching.
+    }
+
+    static void repairHost() {
+        Media m;
+        m.d->running = true;
+        m.d->profile = screen::FullHD60;
+        m.setScreenPeers(true, false, false, true, false, true);
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        QImage source(640, 360, QImage::Format_RGB32);
+        source.fill(Qt::cyan);
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        m.d->pumpScreen();
+        m.repairScreen(true);
+        assert(cast->announced && !cast->rejectH264 && !cast->busy);
+
+        // Hold the first encode behind backpressure so this test does not
+        // depend on the presence of a hardware encoder.
+        m.setVideoBacklog([] { return 256 * 1024; });
+        m.setScreenPeers(true, true, true, true, true, true);
+        const auto version = cast->audienceVersion;
+        assert(m.d->screenH264 && cast->draining && !cast->busy);
+        m.repairScreen(false);
+        assert(!cast->rejectH264 && cast->audienceVersion == version);
+        m.repairScreen(true);
+        assert(cast->rejectH264 && cast->audienceVersion != version);
+
+        int sent = 0;
+        QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            assert(screen::isVp8(packet) && screen::isKeyframe(packet));
+            assert(!screen::VideoDecoder().decode(packet).isNull());
+            ++sent;
+        });
+        m.setVideoBacklog({});
+        m.d->pumpScreen();
+        m.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        assert(sent == 1 && !cast->busy);
+        cast->dueNs = 0;
+        m.repairScreen(false); // A stationary source must still refresh.
+        m.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        assert(sent == 2 && cast->rejectH264);
+        m.stopVideo(screenKind);
+        auto restarted = m.d->prepare(screenKind);
+        assert(restarted && !restarted->rejectH264);
+    }
+
     static void video() {
         screen::VideoEncoder enc;
         screen::VideoDecoder dec;
@@ -163,10 +265,13 @@ struct MediaTest {
         assert(dec.decode(delta).size() == hd);
         // Lose one frame in transit. Never render a delta against a stale reference.
         assert(!enc.encode(source, 34, 0, false).isEmpty());
-        assert(dec.decode(enc.encode(source, 51, 0, false)).isNull());
+        const auto gap = enc.encode(source, 51, 0, false);
+        assert(screen::isVp8(gap) && !screen::isKeyframe(gap) && dec.decode(gap).isNull());
         assert(dec.decode(delta).isNull());
         auto recovery = enc.encode(source, 68, 1, true);
         assert(screen::isKeyframe(recovery) && dec.decode(recovery).size() == hd);
+        repairViewer(key, delta, gap, recovery);
+        repairHost();
         auto bad = key;
         bad[5] = 0;
         assert(dec.decode(bad).isNull());

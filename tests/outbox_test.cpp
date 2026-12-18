@@ -68,45 +68,45 @@ void limits() {
 void predictedFrames() {
     using F = VideoQueue::Frame;
     VideoQueue q;
-    q.push(1, 2, packet('K'), F::VP8Key);
-    q.push(1, 2, packet('a'), F::VP8Delta);
+    q.push(1, 2, packet('K'), F::Key);
+    q.push(1, 2, packet('a'), F::Delta);
     q.push(1, 1, packet('A'));
-    q.push(2, 2, packet('L'), F::VP8Key);
-    q.push(1, 2, packet('b'), F::VP8Delta);
-    q.push(2, 2, packet('c'), F::VP8Delta);
+    q.push(2, 2, packet('L'), F::Key);
+    q.push(1, 2, packet('b'), F::Delta);
+    q.push(2, 2, packet('c'), F::Delta);
     // Alternate streams while keeping the dependency order of each one.
     for (char marker : std::string("KALacb"))
         expect(q, marker);
     require(q.empty(), "VP8 stream not drained");
 
-    q.push(1, 2, packet('K'), F::VP8Key);
+    q.push(1, 2, packet('K'), F::Key);
     for (char i = 'a'; i <= 'j'; ++i)
-        q.push(1, 2, packet(i), F::VP8Delta);
+        q.push(1, 2, packet(i), F::Delta);
     for (char i = 'c'; i <= 'j'; ++i)
         expect(q, i);
     require(q.empty(), "VP8 queue exceeded eight frames");
 
-    q.push(1, 2, packet('a'), F::VP8Delta);
+    q.push(1, 2, packet('a'), F::Delta);
     q.push(1, 1, packet('A'));
-    q.push(1, 2, packet('b'), F::VP8Delta);
-    q.push(1, 2, packet('K'), F::VP8Key);
-    q.push(1, 2, packet('c'), F::VP8Delta);
+    q.push(1, 2, packet('b'), F::Delta);
+    q.push(1, 2, packet('K'), F::Key);
+    q.push(1, 2, packet('c'), F::Delta);
     expect(q, 'K');
     expect(q, 'A');
     expect(q, 'c');
-    q.push(1, 2, packet('d'), F::VP8Delta);
+    q.push(1, 2, packet('d'), F::Delta);
     q.push(1, 2, packet('J'));
     expect(q, 'J');
     require(q.empty(), "stale VP8 data after JPEG fallback");
 
     VideoQueue small(24);
-    small.push(1, 2, packet('K'), F::VP8Key);
-    small.push(1, 2, packet('a'), F::VP8Delta);
+    small.push(1, 2, packet('K'), F::Key);
+    small.push(1, 2, packet('a'), F::Delta);
     small.push(2, 2, packet('J'));
-    small.push(1, 2, packet('b'), F::VP8Delta);
+    small.push(1, 2, packet('b'), F::Delta);
     expect(small, 'a');
     small.discard(1, 2);
-    small.push(2, 2, packet('Z', 24), F::VP8Key);
+    small.push(2, 2, packet('Z', 24), F::Key);
     expect(small, 'Z');
     require(small.empty(), "VP8 cleanup or budget accounting failed");
 }

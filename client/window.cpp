@@ -3,6 +3,7 @@
 #include "version.hpp"
 #include <QtEndian>
 #include "media.hpp"
+#include "screen_h264.hpp"
 #include "messages.hpp"
 #include "transport.hpp"
 #include <QtWidgets>
@@ -239,6 +240,7 @@ class Tile : public QWidget {
     QElapsedTimer stats;
     int count = 0, displayedRate = -1;
     bool newImage = false;
+    QString streamInfo;
 
   public:
     explicit Tile(QString title) : title(title) {
@@ -251,11 +253,25 @@ class Tile : public QWidget {
         if (big)
             big->close();
     }
+    void setStreamInfo(const QString& info) {
+        streamInfo = info;
+        if (big)
+            big->setStreamInfo(info);
+        if (stats.isValid() && stats.elapsed() >= 2000 && !newImage) {
+            displayedRate = count = 0;
+            stats.restart();
+            update();
+        }
+        const auto hint = isWindow() ? "Нажмите на видео или Esc для выхода" : "Нажмите, чтобы развернуть";
+        setToolTip(info + "\nОтрисовка " + QString::number(qMax(0, displayedRate)) + " к/с\n" + hint);
+    }
     void setImage(QImage image) {
         frame = image;
         newImage = true;
-        if (big)
+        if (big && big->isVisible()) {
             big->setImage(image);
+            return;
+        }
         update();
     }
     void paintEvent(QPaintEvent*) override {
@@ -301,9 +317,16 @@ class Tile : public QWidget {
         if (!big) {
             big = new Tile(title);
             big->setAttribute(Qt::WA_DeleteOnClose);
+            connect(big, &QObject::destroyed, this, [this] {
+                stats.invalidate();
+                count = 0;
+                update();
+            });
             big->setImage(frame);
             big->setWindowTitle(title);
             big->setToolTip("Нажмите на видео или Esc для выхода");
+            if (!streamInfo.isEmpty())
+                big->setStreamInfo(streamInfo);
             new QShortcut(QKeySequence(Qt::Key_Escape), big.data(), [w = big.data()] { w->close(); });
         }
         big->showFullScreen();
@@ -334,7 +357,7 @@ class Window : public QWidget {
     QWidget *watchBar, *privateWatch;
     QLabel *watchTitle, *audience;
     int watching = 0;
-    bool screenWatch = false, screenAudio = false;
+    bool screenWatch = false, screenAudio = false, screenRepair = false;
     QCheckBox* sendSound;
     QToolButton* streamMute;
     QSlider* streamVolume;
@@ -1117,6 +1140,7 @@ class Window : public QWidget {
     // Stop painting immediately, even if a packet or decoder job is still in flight.
     void resetWatch() {
         watchNonce.clear();
+        watchTitle->setToolTip({});
         watchTimer.stop();
         media.setStreamSource(0);
         watchBar->hide();
@@ -1341,6 +1365,7 @@ class Window : public QWidget {
             const auto self = user(me);
             bool hd = self["room"].toInt() == room && self["screenHD"].toBool();
             bool vp8 = self["screenVP8"].toBool();
+            bool h264 = self["screenH264"].toBool();
             bool newViewer = false;
             const auto viewers = self["screenViewers"].toArray();
             const auto before = find(old, me)["screenViewers"].toArray();
@@ -1352,12 +1377,13 @@ class Window : public QWidget {
                     continue;
                 hd = hd && peer["screenHD"].toBool();
                 vp8 = vp8 && peer["screenVP8"].toBool();
+                h264 = h264 && peer["screenH264"].toBool();
                 if (screenWatch ? !before.contains(peer["id"])
                                 : find(old, peer["id"].toInt())["room"].toInt() != room)
                     newViewer = true;
             }
             const bool confirmed = self["room"].toInt() == room && self["screen"].toBool();
-            media.setScreenPeers(hd, confirmed, newViewer, vp8, !screenWatch || !viewers.isEmpty());
+            media.setScreenPeers(hd, confirmed, newViewer, vp8, !screenWatch || !viewers.isEmpty(), h264);
             media.shareAudio(confirmed && screenAudio && videoOn[2] && sendSound->isChecked() &&
                              self["screenAudio"].toBool() && !deaf && !viewers.isEmpty());
             if (confirmed && screenWatch) {
@@ -1421,7 +1447,13 @@ class Window : public QWidget {
     }
     void receive(Object event) {
         const QString type = event["type"].toString();
+        if (type == "screenRepair") {
+            if (screenRepair && room && videoOn[2])
+                media.repairScreen(event["h264Failed"].toBool());
+            return;
+        }
         if (type == "hello") {
+            screenRepair = event["screenRepair"].toBool();
             online = true;
             if (!pane)
                 buildChat();
@@ -1544,6 +1576,7 @@ class Window : public QWidget {
                            {"camera", videoOn[1]},
                            {"screenHD", true},
                            {"screenVP8", true},
+                           {"screenH264", screen::canDecodeH264()},
                            {"screenAudio", screenAudio && videoOn[2] && sendSound->isChecked() && !deaf},
                            {"screen", videoOn[2]}})) {
                 leave();
@@ -1711,12 +1744,21 @@ class Window : public QWidget {
         connect(&media, &Media::screenSize, this, [this](QSize size) {
             screenStatus->setText(QString("В эфире · %1 × %2").arg(size.width()).arg(size.height()));
         });
-        connect(&media, &Media::screenRate, this, [this](QSize size, int fps, bool vp8) {
-            screenStatus->setText(QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
-            screenStatus->setToolTip(
-                vp8 ? "VP8 · Full HD. Частота кодирования за последнюю секунду."
-                    : "JPEG · совместимый режим. Для Full HD 60 обновите сервер и всех участников звонка.");
-        });
+        connect(&media, &Media::screenRate, this,
+                [this](QSize size, int fps, QString codec, int sourceFps, int encodeMs, bool congested) {
+                    screenStatus->setText(
+                        QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
+                    auto info = QString("%1\nЗахват %2 к/с · Кодирование %3 к/с · %4 мс/кадр")
+                                    .arg(codec)
+                                    .arg(sourceFps)
+                                    .arg(fps)
+                                    .arg(encodeMs);
+                    if (congested)
+                        info += "\nОчередь отправки заполнена. Проверьте скорость отдачи.";
+                    if (codec == "JPEG")
+                        info += "\nДля 60 к/с выберите Full HD в настройках звука и видео.";
+                    screenStatus->setToolTip(info);
+                });
         connect(&net, &Transport::audioIn, this, [this](const QByteArray& data) {
             if (room && data.size() >= 4) {
                 const int id = qFromLittleEndian<qint32>(data.constData());
@@ -1761,6 +1803,22 @@ class Window : public QWidget {
                 removeTile(me, kind);
             syncVoice();
         });
+        connect(&media, &Media::needKeyframe, this, [this](int sender, bool h264Failed) {
+            if (screenRepair && room && watching == sender)
+                net.send({{"type", "screenRepair"}, {"id", sender}, {"h264Failed", h264Failed}});
+        });
+        connect(&media, &Media::viewerRate, this,
+                [this](int sender, int received, int decoded, QString codec) {
+                    if (watching != sender)
+                        return;
+                    const auto info = QString("%1 · Получено %2 к/с · Декодировано %3 к/с")
+                                          .arg(codec)
+                                          .arg(received)
+                                          .arg(decoded);
+                    watchTitle->setToolTip(info);
+                    if (auto* tile = tiles.value(qint64(sender) * 3 + 2))
+                        tile->setStreamInfo(info);
+                });
         connect(&media, &Media::frame, this, &Window::display);
         connect(&media, &Media::speaking, this, [this](int id, bool on) {
             if (!id)

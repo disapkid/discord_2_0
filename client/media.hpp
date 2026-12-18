@@ -24,8 +24,10 @@ class Media final : public QObject {
     void receiveAudio(const QByteArray& data);
     void receiveVideo(const QByteArray& data);
     void removePeer(int id, int kind = 0);
-    void setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8 = false, bool hasViewers = true);
+    void setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8 = false, bool hasViewers = true,
+                        bool h264 = false);
     void videoCongested();
+    void repairScreen(bool h264Failed);
     void shareAudio(bool on);
     void setStreamSource(int id);
     void setStreamVolume(int percent);
@@ -45,8 +47,10 @@ class Media final : public QObject {
     void stopped();
     void videoState(int kind, bool active);
     void screenSize(QSize resolution);
+    void needKeyframe(int sender, bool h264Failed);
+    void viewerRate(int sender, int received, int decoded, QString codec);
     void shareAudioFailed(QString message);
-    void screenRate(QSize resolution, int fps, bool vp8);
+    void screenRate(QSize resolution, int fps, QString codec, int sourceFps, int encodeMs, bool congested);
 
   private:
     friend struct MediaTest;
