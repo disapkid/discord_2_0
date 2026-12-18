@@ -140,6 +140,14 @@ void Window::drawCall() {
     const bool counted = sharing && screenWatch && self["screen"].toBool();
     audience->setVisible(counted);
     screenStatus->setVisible(sharing && (!counted || !self["screenViewers"].toArray().isEmpty()));
+    broadcastInfo->setVisible(sharing);
+    screenPreview->setVisible(sharing && showPreview);
+    if (!sharing)
+        screenPreview->clear();
+    const auto previewHint = showPreview ? QString("Скрыть предпросмотр") : QString("Показать предпросмотр");
+    previewToggle->setIcon(icon(showPreview ? "eye-off" : "eye", weak, 15));
+    previewToggle->setToolTip(previewHint);
+    previewToggle->setAccessibleName(previewHint);
     if (!room && !pending)
         return;
     voiceTitle->setText(pending ? "Подключение…" : "На связи");

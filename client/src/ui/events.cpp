@@ -318,6 +318,11 @@ void Window::connectSignals() {
             tile->setStreamInfo(info);
     });
     connect(&media, &Media::frame, this, &Window::display);
+    connect(&media, &Media::screenPreview, this, [this](QImage image) {
+        // Ignore a preview job that finished after the show was stopped or hidden.
+        if (room && videoOn[2] && showPreview)
+            screenPreview->setImage(std::move(image));
+    });
     connect(&media, &Media::speaking, this, [this](int id, bool on) {
         if (!id)
             id = me;

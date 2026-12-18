@@ -302,4 +302,41 @@ void Tile::mousePressEvent(QMouseEvent*) {
     big->raise();
 }
 
+Preview::Preview() {
+    setFixedHeight(122);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAccessibleName("Предпросмотр вашего показа");
+    setToolTip("Уменьшенная копия того, что вы показываете. Зрители получают изображение в выбранном качестве.");
+}
+
+void Preview::setImage(QImage image) {
+    frame = std::move(image);
+    update();
+}
+
+void Preview::clear() {
+    if (frame.isNull())
+        return;
+    frame = {};
+    update();
+}
+
+void Preview::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(rect()), 7, 7);
+    p.setClipPath(clip);
+    p.fillRect(rect(), QColor("#101116"));
+    if (frame.isNull()) {
+        p.setPen(QColor(weak));
+        p.drawText(rect(), Qt::AlignCenter, "Ожидаем изображение…");
+        return;
+    }
+    QRect target(QPoint(), frame.size().scaled(size(), Qt::KeepAspectRatio));
+    target.moveCenter(rect().center());
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.drawImage(target, frame);
+}
+
 } // namespace ui

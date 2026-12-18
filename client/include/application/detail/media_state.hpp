@@ -156,6 +156,8 @@ struct Broadcast {
     qint64 lastEncoded = -1000;
     int failed = 0;
     bool busy = false, announced = false, rejectH264 = false;
+    qint64 previewAt = 0;
+    bool previewBusy = false;
 };
 
 struct Viewer {
@@ -182,7 +184,7 @@ struct Media::Impl {
          screenHasViewers = false;
     int profile = screen::Auto, pressure = 0;
     qint64 lastCongestion = -5000, pressureChanged = -5000;
-    bool joining = false, running = false, muted = false, deaf = false;
+    bool joining = false, running = false, muted = false, deaf = false, preview = false;
     QAudioSource* source = nullptr;
     QAudioSink* sink = nullptr;
     QPointer<QIODevice> microphone, speakers;
@@ -251,6 +253,8 @@ struct Media::Impl {
 
     bool liveMode() const;
     bool screenReady() const;
+    // Viewers or the local preview need fresh frames from the source.
+    bool sourceNeeded() const;
 
     void refreshScreen(const std::shared_ptr<Broadcast>& cast);
 
@@ -262,6 +266,8 @@ struct Media::Impl {
                       qint64 elapsed);
 
     void capture(int kind, const std::shared_ptr<Broadcast>& cast, qint64 now);
+
+    void previewScreen(const std::shared_ptr<Broadcast>& cast, qint64 now);
 
     void decode(int id, int kind, const std::shared_ptr<Viewer>& viewer);
 };
