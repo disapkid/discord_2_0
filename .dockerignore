@@ -7,12 +7,15 @@ vendor/*
 !vendor/httplib.h
 !vendor/nlohmann/
 !vendor/nlohmann/**
+!vendor/monocypher/
+!vendor/monocypher/**
 !tests/
 tests/*
 !tests/store_test.cpp
 !tests/domain_test.cpp
 !tests/hub_test.cpp
 !tests/outbox_test.cpp
+!tests/udp_domain_test.cpp
 !tests/start_test.cpp
 !tests/support/
 !tests/support/process.hpp
