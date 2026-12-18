@@ -115,9 +115,9 @@ class MemoryOutbox final : public Outbox {
     std::vector<std::string> texts;
     std::vector<std::string> videos;
 
-    void push(std::string data, ChatQueue::Kind kind) override {
+    void push(const std::string& data, ChatQueue::Kind kind = ChatQueue::Kind::Text) override {
         if (kind == ChatQueue::Kind::Text)
-            texts.push_back(std::move(data));
+            texts.push_back(data);
     }
     void pushVideo(int, int, const VideoQueue::Packet& packet, VideoQueue::Frame) override {
         if (packet)
@@ -126,7 +126,7 @@ class MemoryOutbox final : public Outbox {
     void discardVideo(int, int) override {}
     void discardScreenAudio() override {}
     void stop() override { stopped = true; }
-    bool done() const override { return stopped; }
+    bool done() override { return stopped; }
 };
 
 TEST(HubUdpVideo, ActiveUdpPreservesSubscriptionAcrossFallbackSocketDropAndReconnect) {
