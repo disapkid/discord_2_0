@@ -1,0 +1,13 @@
+/build*/
+/.env
+*.sqlite*
+*.db*
+*.invite
+*.files/
+*.user
+.DS_Store
+__pycache__/
+
+/packaging/arch/pkg/
+/packaging/arch/src/
+*.pkg.tar.zst
