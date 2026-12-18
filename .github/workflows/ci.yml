@@ -1,0 +1,146 @@
+name: Доскорд
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 3
+  CTEST_OUTPUT_ON_FAILURE: '1'
+
+jobs:
+  server:
+    name: Сервер и Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Установка зависимостей
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libsqlite3-dev libssl-dev libgtest-dev
+      - name: Сервер без Qt
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=OFF -DKRUG_SERVER=ON -DBUILD_TESTING=ON
+          cmake --build build
+          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+          python3 tests/sign_update_test.py
+      - name: Сборка и запуск контейнера
+        run: |
+          docker build -t doscord:test .
+          id=$(docker run --rm -d -p 127.0.0.1::8787 -e KRUG_BIND=0.0.0.0 -e KRUG_ORIGIN=https://chat.example.org doscord:test)
+          trap 'docker stop "$id" >/dev/null' EXIT
+          address=$(docker port "$id" 8787/tcp)
+          curl -fsS --retry 6 --retry-connrefused --retry-delay 1 -D headers "http://$address/health"
+          grep -i '^X-Krug: 1' headers
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: server-junit
+          path: build/results.xml
+          retention-days: 7
+
+  linux:
+    name: Arch Linux · Qt, H.264 и E2E
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - name: Установка зависимостей
+        run: |
+          pacman -Syu --noconfirm --needed git cmake ninja python gtest sqlite openssl \
+            qt6-base qt6-svg qt6-websockets qt6-multimedia-ffmpeg qt6-wayland ttf-dejavu \
+            ffmpeg libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Клиент и сервер с FFmpeg
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON
+          cmake --build build
+          cmake --build build --target chat_e2e_test watch_test transport_test h264_test
+          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: linux-junit
+          path: build/results.xml
+          retention-days: 7
+
+  macos:
+    name: macOS · Qt, VP8 и E2E
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Установка зависимостей
+        working-directory: ${{ runner.temp }}
+        run: |
+          brew install ninja googletest openssl@3 libvpx qtbase qtsvg qtwebsockets qtmultimedia
+          curl --fail --location --retry 3 -o noise.tar.gz https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
+          echo '90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37  noise.tar.gz' | shasum -a 256 -c -
+          tar -xzf noise.tar.gz
+          (cd rnnoise-0.2 && ./configure --disable-shared --prefix="$RUNNER_TEMP/deps" && make -j3 && make install)
+          git init yuv
+          git -C yuv fetch --depth=1 https://chromium.googlesource.com/libyuv/libyuv 21e4fed99f7985967d2f41349e6492a20ef7eef0
+          git -C yuv checkout --detach FETCH_HEAD
+          cmake -S yuv -B yuv-build -G Ninja -DLIBYUV_DISABLE_JPEG=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build yuv-build --target yuv
+          cp yuv-build/libyuv.a deps/lib/
+          cp -R yuv/include/. deps/include/
+      - name: Клиент и сервер без FFmpeg
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/deps;$(brew --prefix)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake --build build
+          cmake --build build --target chat_e2e_test watch_test transport_test
+          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-junit
+          path: build/results.xml
+          retention-days: 7
+
+  windows:
+    name: Windows · клиент Qt
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@f84a36b4009b96413f91c01441130855db9392e5 # v2.9.0
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p cmake:p ninja:p gtest:p libvpx:p libyuv:p rnnoise:p ffmpeg:p
+            qt6-base:p qt6-multimedia:p qt6-svg:p qt6-websockets:p
+      - name: Клиент без сервера
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=OFF -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON
+          cmake --build build
+          cmake --build build --target messages_test h264_test
+          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-junit
+          path: build/results.xml
+          retention-days: 7
