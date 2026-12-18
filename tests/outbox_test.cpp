@@ -128,6 +128,43 @@ void cleanup() {
     require(a.empty(), "room switch retained frames");
     require(b.pop() == shared, "one slow client affected another");
 }
+
+void screenAudio() {
+    using K = ChatQueue::Kind;
+    ChatQueue q;
+    const auto stereo = [](int i) { return std::string(3848, char(i)); };
+    const auto voice = [](int i) { return std::string(964, char(i)); };
+    const auto expectFrame = [&](const std::string& data, K kind) {
+        require(!q.empty(), "missing chat or audio frame");
+        auto item = q.pop();
+        require(item.kind == kind && item.data == data, "wrong chat or audio frame");
+    };
+    q.push("start", K::Text);
+    for (int i = 0; i < 24; ++i) {
+        q.push(stereo(i), K::ScreenAudio);
+        q.push(voice(i), K::Voice);
+    }
+    q.push(voice(24), K::Voice); // microphone queue is already full
+    expectFrame("start", K::Text);
+    for (int i = 0; i < 24; ++i) {
+        if (i >= 18)
+            expectFrame(stereo(i), K::ScreenAudio);
+        if (i < 23) // one of the original 24 slots held the text frame
+            expectFrame(voice(i), K::Voice);
+    }
+    require(q.empty(), "audio queue limits failed");
+    q.push(stereo(0), K::ScreenAudio);
+    q.push(voice(0), K::Voice);
+    q.push(stereo(1), K::ScreenAudio);
+    q.push("users", K::Text);
+    q.discardScreenAudio();
+    q.discardScreenAudio();
+    q.push(stereo(2), K::ScreenAudio);
+    expectFrame(voice(0), K::Voice);
+    expectFrame("users", K::Text);
+    expectFrame(stereo(2), K::ScreenAudio);
+    require(q.empty(), "screen audio retained after unsubscribe");
+}
 } // namespace
 
 int main() {
@@ -135,5 +172,6 @@ int main() {
     limits();
     predictedFrames();
     cleanup();
-    std::cout << "OK: JPEG replacement, ordered VP8, fairness, limits, room cleanup\n";
+    screenAudio();
+    std::cout << "OK: JPEG replacement, ordered VP8, screen audio, fairness, limits, room cleanup\n";
 }

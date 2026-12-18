@@ -18,6 +18,7 @@ class MessagePane : public QWidget {
 
   signals:
     void request(QJsonObject obj);
+    void banRequested();
     void download(QString id, QString path);
     void upload(int channel, QString path, QString body, QString nonce, int reply);
     void notice(QString text);

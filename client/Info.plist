@@ -7,10 +7,11 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Krug.icns</string>
 <key>CFBundleIdentifier</key><string>chat.krug.desktop</string>
-<key>CFBundleShortVersionString</key><string>1.1.0</string>
-<key>CFBundleVersion</key><string>1.1.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.1</string>
+<key>CFBundleVersion</key><string>1.1.1</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAudioCaptureUsageDescription</key><string>Чтобы зрители слышали системный звук, когда вы включаете его в демонстрации.</string>
 <key>NSMicrophoneUsageDescription</key><string>Чтобы собеседники слышали вас в голосовом канале.</string>
 <key>NSCameraUsageDescription</key><string>Чтобы передавать видео в звонке, когда вы включаете камеру.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Чтобы показать выбранный экран или окно участникам звонка.</string>

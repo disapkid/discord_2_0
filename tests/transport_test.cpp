@@ -25,7 +25,7 @@ struct MediaTest {
         sender.d->profile = screen::FullHD60;
         auto cast = sender.d->prepare(screenKind);
         sender.d->createSession(cast);
-        sender.setScreenPeers(true, false, false, true);
+        sender.setScreenPeers(true, false, false, true, false);
         return cast->sink;
     }
     static void watch(Media& receiver) { receiver.d->running = true; }
@@ -39,8 +39,8 @@ void require(bool ok, const char* reason) {
 
 struct Peer {
     Transport client;
-    int id = 0, channel = 0, hellos = 0, losses = 0;
-    bool ready = false, uploaded = false, signedOut = false;
+    int id = 0, channel = 0, hellos = 0, losses = 0, screenPackets = 0;
+    bool ready = false, uploaded = false, signedOut = false, screenWatch = false;
     QString error, invite, downloaded;
     QJsonObject message;
     QJsonArray users;
@@ -53,7 +53,11 @@ struct Peer {
         QObject::connect(&client, &Transport::mediaReady, &client, [this](bool on) { ready = on; });
         QObject::connect(&client, &Transport::invitation, &client, [this](QString url) { invite = url; });
         QObject::connect(&client, &Transport::audioIn, &client, [this](QByteArray data) { audio = data; });
-        QObject::connect(&client, &Transport::videoIn, &client, [this](QByteArray data) { video = data; });
+        QObject::connect(&client, &Transport::videoIn, &client, [this](QByteArray data) {
+            video = data;
+            if (data.size() > 4 && data.at(4) == screenKind)
+                ++screenPackets;
+        });
         QObject::connect(&client, &Transport::uploaded, &client,
                          [this](QString nonce, bool ok) { uploaded = ok && nonce == "qt-file"; });
         QObject::connect(&client, &Transport::downloaded, &client,
@@ -62,6 +66,7 @@ struct Peer {
             const auto type = event.value("type").toString();
             if (type == "hello") {
                 id = event.value("me").toInt();
+                screenWatch = event.value("screenWatch").toBool();
                 const auto channels = event.value("channels").toArray();
                 if (!channels.isEmpty())
                     channel = channels.first().toObject().value("id").toInt();
@@ -76,14 +81,17 @@ struct Peer {
         });
     }
 
-    bool inVoice(int user) const {
+    QJsonObject member(int user) const {
         for (const auto& value : users) {
             const auto u = value.toObject();
             if (u.value("id").toInt() == user)
-                return u.value("voice").toBool();
+                return u;
         }
-        return false;
+        return {};
     }
+
+    bool inVoice(int user) const { return member(user).value("voice").toBool(); }
+    bool watch(int host) { return client.send({{"type", "watch"}, {"id", host}}); }
 };
 
 void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
@@ -122,6 +130,7 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
     b.client.login(address, "Женя", password, invite, true);
     wait("Second registration / media handshake", [&] { return b.id && b.ready; });
     require(a.id != b.id && a.channel == b.channel, "Wrong user or channel");
+    require(a.screenWatch && b.screenWatch, "Screen subscriptions not advertised");
 
     const QString text = "Проверка из Qt 🎧";
     require(
@@ -156,6 +165,33 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
     wait("Audio and video delivery", [&] { return !b.audio.isEmpty() && !b.video.isEmpty(); });
     require(b.audio == sender + audio && b.video == sender + video, "Media payload changed");
 
+    auto present = join;
+    present.insert("screen", true);
+    require(a.client.send(present), "Screen start not queued");
+    wait("Screen announced",
+         [&] { return a.member(a.id).value("screen").toBool() && b.member(a.id).value("screen").toBool(); });
+    require(a.member(a.id).value("screenViewers") == QJsonArray{}, "Unexpected initial viewers");
+    const auto desktop = QByteArray(1, screenKind) + "synthetic screen";
+    auto checkPrivate = [&](char marker) {
+        // A camera packet on the same ordered video socket acts as a barrier.
+        const auto camera = QByteArray(1, cameraKind) + "camera" + marker;
+        const auto before = b.screenPackets;
+        a.client.sendVideo(desktop);
+        a.client.sendVideo(camera);
+        wait("Camera blocked without subscription", [&] { return b.video == sender + camera; });
+        require(b.screenPackets == before, "Screen delivered without subscription");
+    };
+    checkPrivate('1');
+    require(b.watch(a.id), "Watch not queued");
+    wait("Viewer joined", [&] { return a.member(a.id).value("screenViewers") == QJsonArray{b.id}; });
+    a.client.sendVideo(desktop);
+    wait("Subscribed screen delivery", [&] { return b.video == sender + desktop; });
+    require(b.watch(0), "Unwatch not queued");
+    wait("Viewer left", [&] { return a.member(a.id).value("screenViewers") == QJsonArray{}; });
+    checkPrivate('2');
+    require(a.client.send(join), "Screen stop not queued");
+    wait("Screen stopped", [&] { return !b.member(a.id).value("screen").toBool(); });
+
     if (qEnvironmentVariableIsSet("KRUG_STREAM_TEST")) {
         // Opt-in paced benchmark. Report throughput, don't impose one machine's speed on CI.
         // These simulated guests use their own settings, just like separate devices.
@@ -165,6 +201,7 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         for (auto* p : {&c, &d}) {
             p->client.login(address, p == &c ? "Коля" : "Лера", password, invite);
             wait("Extra viewer", [&] { return p->id && p->ready; });
+            require(p->screenWatch, "Guest cannot subscribe");
         }
         QCoreApplication::setApplicationName(originalName);
         QJsonObject stream = join;
@@ -193,8 +230,10 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         int captured = 0, sent = 0, bad = 0;
         qint64 bytes = 0;
         QElapsedTimer clock;
-        std::array<int, 3> decoded{};
+        std::array<int, 3> warmup{}, decoded{};
         std::array<qint64, 3> last{}, worst{};
+        std::array<Peer*, 3> peers{&b, &c, &d};
+        QJsonArray subscribers;
         std::array<Media, 3> viewers;
         Media tx;
         QVideoSink* sink = MediaTest::source(tx);
@@ -206,21 +245,24 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         QObject::connect(&a.client, &Transport::eventReceived, &tx, [&](QJsonObject e) {
             if (e["type"] != "users")
                 return;
-            for (const auto& item : a.users) {
-                auto peer = item.toObject();
-                if (peer["id"].toInt() == a.id)
-                    tx.setScreenPeers(true, peer["screen"].toBool(), false, peer["screenVP8"].toBool());
-            }
+            const auto self = a.member(a.id);
+            const auto current = self["screenViewers"].toArray();
+            const bool added = std::any_of(current.begin(), current.end(),
+                                           [&](const QJsonValue& id) { return !subscribers.contains(id); });
+            subscribers = current;
+            tx.setScreenPeers(self["screenHD"].toBool(), self["screen"].toBool(), added,
+                              self["screenVP8"].toBool(), !subscribers.isEmpty());
         });
         QObject::connect(&tx, &Media::videoOut, &tx, [&](QByteArray data) {
-            if (!screen::isVp8(data))
+            if (subscribers.isEmpty() || !screen::isVp8(data))
                 ++bad;
-            ++sent;
-            bytes += data.size();
+            if (clock.isValid()) {
+                ++sent;
+                bytes += data.size();
+            }
             a.client.sendVideo(data);
         });
         QObject::connect(&a.client, &Transport::videoCongested, &tx, &Media::videoCongested);
-        std::array<Peer*, 3> peers{&b, &c, &d};
         for (int i = 0; i < 3; ++i) {
             MediaTest::watch(viewers[i]);
             QObject::connect(&peers[i]->client, &Transport::videoIn, &viewers[i], &Media::receiveVideo);
@@ -228,23 +270,48 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
                 &viewers[i], &Media::frame, &viewers[i], [&, i](int sender, int kind, const QImage& image) {
                     if (sender != a.id || kind != screenKind || image.size() != QSize(1920, 1080))
                         ++bad;
+                    if (!clock.isValid()) {
+                        ++warmup[i];
+                        return;
+                    }
                     const auto now = clock.nsecsElapsed();
                     if (decoded[i]++)
                         worst[i] = std::max(worst[i], now - last[i]);
                     last[i] = now;
                 });
         }
+        // Each join requests a fresh keyframe. Let every current viewer decode it
+        // before adding the next, so no handshake or warmup enters the sample.
+        sink->setVideoFrame(QVideoFrame(canvas.copy(0, 0, 1920, 1080)));
+        wait("Screen visible to guests", [&] {
+            return std::all_of(peers.begin(), peers.end(),
+                               [&](Peer* p) { return p->member(a.id).value("screen").toBool(); });
+        });
+        for (int i = 0; i < 3; ++i) {
+            const auto before = warmup;
+            require(peers[i]->watch(a.id), "Guest subscription not queued");
+            wait("VP8 subscription and keyframe", [&] {
+                if (subscribers.size() != i + 1)
+                    return false;
+                for (int j = 0; j <= i; ++j)
+                    if (!subscribers.contains(peers[j]->id) || warmup[j] <= before[j])
+                        return false;
+                return true;
+            });
+        }
         QTimer pace;
         pace.setTimerType(Qt::PreciseTimer);
         QEventLoop loop;
+        int lastDue = -1;
         QObject::connect(&pace, &QTimer::timeout, &loop, [&] {
             const int due = int(clock.nsecsElapsed() * 60 / 1000000000);
             if (due >= target) {
                 loop.quit();
                 return;
             }
-            if (due < captured)
+            if (due <= lastDue)
                 return;
+            lastDue = due;
             const int offset = 320 - std::abs(320 - (due % 640));
             sink->setVideoFrame(QVideoFrame(canvas.copy(2 * offset, offset, 1920, 1080)));
             ++captured;
@@ -253,15 +320,16 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
         pace.start(1);
         loop.exec();
         pace.stop();
+        const double elapsed = clock.nsecsElapsed() / 1e9;
         std::cout << "1080p60 " << seconds << " s, source " << captured << ", VP8 " << sent << ", Mbps "
-                  << bytes * 8.0 / seconds / 1e6 << std::endl;
+                  << bytes * 8.0 / elapsed / 1e6 << std::endl;
         for (int i = 0; i < 3; ++i) {
             std::cout << "viewer " << i + 1 << ": " << decoded[i] << " frames, "
-                      << double(decoded[i]) / seconds << " fps, longest gap " << worst[i] / 1e6 << " ms"
+                      << double(decoded[i]) / elapsed << " fps, longest gap " << worst[i] / 1e6 << " ms"
                       << std::endl;
             require(decoded[i] >= 2, "Stream not decoded");
         }
-        require(!bad, "Unexpected format or sender");
+        require(!bad, "Unexpected video format, sender or audience");
         tx.stop();
         c.client.logout();
         d.client.logout();
@@ -302,7 +370,8 @@ int main(int argc, char** argv) {
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, dir.path());
         test(address, app.arguments()[2], dir);
-        std::cout << "OK: two Qt clients, chat, attachment, audio/video relay, reconnect, resume, logout\n";
+        std::cout << "OK: Qt chat, attachment, audio/video relay, screen subscriptions, reconnect, resume, "
+                     "logout\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

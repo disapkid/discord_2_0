@@ -350,7 +350,8 @@ bool Transport::send(QJsonObject obj) {
 }
 
 void Transport::sendAudio(QByteArray data) {
-    if (chatReady_ && chat_->bytesToWrite() < 5 * 960)
+    // Give voice priority if a stream packet is already queued.
+    if (chatReady_ && chat_->bytesToWrite() < (data.size() == 960 ? 9 : 5) * 960)
         chat_->sendBinaryMessage(data);
 }
 

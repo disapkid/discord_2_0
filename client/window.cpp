@@ -310,6 +310,7 @@ class Tile : public QWidget {
 };
 
 class Window : public QWidget {
+    friend struct WatchTest;
     Transport net;
     Media media;
     QStackedLayout* pages;
@@ -327,9 +328,19 @@ class Window : public QWidget {
     QMap<int, QLabel*> voiceFaces;
     QSet<int> speaking;
     QSet<int> unread;
-    QTimer toastTimer, ringTimer;
+    QTimer toastTimer, ringTimer, watchTimer;
+    QWidget *watchBar, *privateWatch;
+    QLabel *watchTitle, *audience;
+    int watching = 0;
+    bool screenWatch = false, screenAudio = false;
+    QCheckBox* sendSound;
+    QToolButton* streamMute;
+    QSlider* streamVolume;
+    int previousVolume = 80;
+    QString watchNonce;
     QSystemTrayIcon tray;
-    Array users, channels;
+    Array users, channels, voiceRooms;
+    bool channelManagement = false;
     int me = 0, current = 0, room = 0, pending = 0, ring = 0;
     bool registration = false, online = false, muted = false, deaf = false, mediaReady = false,
          notices = true;
@@ -344,7 +355,31 @@ class Window : public QWidget {
     Object user(int id) const { return find(users, id); }
     Object channel(int id) const { return find(channels, id); }
     QString roomName(int id) const {
-        return id == -1 ? "Гостиная" : id == -2 ? "В игре" : channel(id)["name"].toString();
+        return (id < 0 ? find(voiceRooms, id) : channel(id))["name"].toString();
+    }
+    int firstPublic(int skip = 0) const {
+        for (auto v : channels) {
+            const auto c = v.toObject();
+            const int id = c["id"].toInt();
+            if (id > 0 && id != skip && !c.contains("peer"))
+                return id;
+        }
+        return 0;
+    }
+    void readChannels(const Object& event) {
+        channels = event["channels"].toArray();
+        // An empty array means all rooms were deleted. Only legacy servers omit the field.
+        channelManagement = event["voiceRooms"].isArray();
+        voiceRooms = channelManagement ? event["voiceRooms"].toArray()
+                                       : Array{Object{{"id", -1}, {"name", "Гостиная"}},
+                                               Object{{"id", -2}, {"name", "В игре"}}};
+        const int call = room ? room : pending;
+        if (call < 0 && find(voiceRooms, call).isEmpty()) {
+            leave();
+            notice("Голосовой канал удалён. Звонок завершён.");
+        } else if (call) {
+            drawCall();
+        }
     }
     bool admin() const { return user(me)["role"] == "owner" || user(me)["role"] == "admin"; }
     QString readKey(int id) const {
@@ -502,11 +537,29 @@ class Window : public QWidget {
         v->addWidget(state);
         voiceSubtitle = label("", 13, weak);
         v->addWidget(voiceSubtitle);
+        privateWatch = box();
+        col(privateWatch);
+        privateWatch->hide();
+        v->addWidget(privateWatch);
+        audience = label("", 12, green, 600);
+        audience->hide();
+        v->addWidget(audience);
         screenStatus = label("Вы показываете экран", 12, green, 600);
         screenStatus->setToolTip("Качество можно изменить в настройках «Звук и видео». Чтобы завершить "
                                  "показ, нажмите на значок монитора.");
         screenStatus->hide();
         v->addWidget(screenStatus);
+        sendSound = new QCheckBox("Звук всех приложений");
+        sendSound->setObjectName("systemSound");
+        sendSound->setToolTip("Зрители услышат звук других приложений, включая уведомления, даже если вы "
+                              "показываете одно окно. Звук самого Круга исключён.");
+        sendSound->hide();
+        v->addWidget(sendSound);
+        connect(sendSound, &QCheckBox::toggled, this, [this](bool on) {
+            if (!on)
+                media.shareAudio(false);
+            syncVoice();
+        });
         auto tools = box();
         auto controls = row(tools, 0, 0, 7);
         mic = tool("mic", "Микрофон", weak, 42);
@@ -635,6 +688,46 @@ class Window : public QWidget {
         toast->hide();
         toastTimer.setSingleShot(true);
         connect(&toastTimer, &QTimer::timeout, toast, &QWidget::hide);
+        watchBar = box("watchBar");
+        auto watch = row(watchBar, 14, 6, 8);
+        auto live = label("В ЭФИРЕ", 10, "#ffffff", 700);
+        live->setStyleSheet("font-size:10px; font-weight:700; color:white; background:#b33855;"
+                            "border-radius:5px; padding:3px 6px;");
+        watch->addWidget(live);
+        watchTitle = label("", 13, "#eae8fa", 600);
+        watchTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        watch->addWidget(watchTitle, 1);
+        streamMute = tool("volume-2", "Звук демонстрации", weak, 28, 17);
+        watch->addWidget(streamMute);
+        streamVolume = new QSlider(Qt::Horizontal);
+        streamVolume->setObjectName("streamVolume");
+        streamVolume->setRange(0, 100);
+        streamVolume->setFixedWidth(84);
+        streamVolume->setAccessibleName("Громкость демонстрации");
+        watch->addWidget(streamVolume);
+        connect(streamVolume, &QSlider::valueChanged, this, [this](int value) {
+            media.setStreamVolume(value);
+            QSettings().setValue("devices/streamVolume", value);
+            if (value > 0)
+                previousVolume = value;
+            updateStreamSound();
+        });
+        connect(streamMute, &QToolButton::clicked, this,
+                [this] { streamVolume->setValue(streamVolume->value() ? 0 : previousVolume); });
+        streamVolume->setValue(QSettings().value("devices/streamVolume", 80).toInt());
+        media.setStreamVolume(streamVolume->value());
+        auto close = action("Выйти из просмотра", "stopWatching");
+        close->setIcon(icon("x", "#ebebf4", 15));
+        close->setFixedHeight(29);
+        watch->addWidget(close);
+        connect(close, &QPushButton::clicked, this, [this] { watchScreen(0); });
+        watchTimer.setSingleShot(true);
+        connect(&watchTimer, &QTimer::timeout, this, [this] {
+            watchScreen(0);
+            notice("Нет кадров с экрана. Попробуйте открыть показ ещё раз.");
+        });
+        center->addWidget(watchBar);
+        watchBar->hide();
         videoBox = box("video");
         videos = buildLayout<QGridLayout>(videoBox, 6, 6, 5);
         center->addWidget(videoBox, 5);
@@ -667,9 +760,86 @@ class Window : public QWidget {
             notice("Соединение прервано. Повторите после подключения.");
         });
         connect(pane, &MessagePane::notice, this, [this](QString s) { notice(s); });
+        connect(pane, &MessagePane::banRequested, this, &Window::chooseBan);
         connect(pane, &MessagePane::download, &net, &Transport::download);
         connect(pane, &MessagePane::upload, &net, &Transport::upload);
         connect(&net, &Transport::uploaded, pane, &MessagePane::uploaded);
+    }
+    void chooseBan() {
+        if (!online || !admin())
+            return;
+        if (!channelManagement)
+            return notice("Для блокировки участников обновите сервер.");
+        auto dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setObjectName("banPicker");
+        dialog->setWindowTitle("Керсер · Модерация");
+        dialog->setFixedWidth(410);
+        dialog->setStyleSheet(R"(
+            #banPicker {background:#202127;}
+            #banPicker QListWidget {background:#18191f; border:1px solid #363640; border-radius:9px; padding:4px;}
+            #banPicker QListWidget::item {padding:6px; border-radius:6px;}
+            #banPicker QListWidget::item:hover {background:#2c2d37;}
+            #banPicker QListWidget::item:selected {background:#403856; color:white;}
+            #banConfirm {background:#b43451; color:white; border:0; border-radius:8px; padding:0 16px; font-weight:600;}
+            #banConfirm:disabled {background:#42343f; color:#aa939c;}
+            #banConfirm:hover:enabled {background:#c73b5a;}
+        )");
+        auto layout = col(dialog, 20, 20, 12);
+        auto heading = box();
+        auto title = row(heading, 0, 0, 8);
+        auto mark = label("");
+        mark->setPixmap(icon("shield", accent, 22).pixmap(22, 22));
+        title->addWidget(mark);
+        title->addWidget(label("Керсер", 16, accent, 700), 1);
+        layout->addWidget(heading);
+        layout->addWidget(label("Кого заблокировать?", 21, "#ffffff", 700));
+        layout->addWidget(label("Выберите участника сервера", 13, weak));
+        auto list = new QListWidget;
+        list->setIconSize(QSize(30, 30));
+        for (auto v : users) {
+            const auto u = v.toObject();
+            const auto id = u["id"].toInt();
+            if (!canBan(id) || u["banned"].toBool())
+                continue;
+            auto item =
+                new QListWidgetItem(QIcon(avatar(u, 30)), u["name"].toString() + "  ·  " + roleName(u), list);
+            item->setData(Qt::UserRole, id);
+            item->setSizeHint(QSize(300, 47));
+        }
+        list->setFixedHeight(12 + 47 * std::clamp(list->count(), 1, 6));
+        layout->addWidget(list);
+        if (!list->count()) {
+            list->hide();
+            layout->addWidget(label("Нет доступных участников", 14, weak));
+        }
+        auto bottom = box();
+        auto buttons = row(bottom, 0, 0, 16);
+        auto cancel = action("Отмена", "link");
+        auto next = action("Продолжить", "banConfirm");
+        next->setEnabled(false);
+        next->setAutoDefault(false);
+        cancel->setDefault(true);
+        buttons->addStretch();
+        buttons->addWidget(cancel);
+        buttons->addWidget(next);
+        layout->addWidget(bottom);
+        connect(list, &QListWidget::itemSelectionChanged, dialog,
+                [list, next] { next->setEnabled(!list->selectedItems().isEmpty()); });
+        connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+        connect(&net, &Transport::signedOut, dialog, &QDialog::reject);
+        connect(&net, &Transport::disconnected, dialog, &QDialog::reject);
+        connect(next, &QPushButton::clicked, dialog, [this, dialog, list] {
+            if (list->selectedItems().isEmpty())
+                return;
+            const int id = list->selectedItems().first()->data(Qt::UserRole).toInt();
+            dialog->accept();
+            if (online && canBan(id) && !user(id)["banned"].toBool())
+                changeBan(id, true);
+            else
+                notice("Участник больше недоступен для блокировки.");
+        });
+        dialog->open();
     }
     void resizeMembers() {
         if (!members)
@@ -682,42 +852,98 @@ class Window : public QWidget {
         QWidget::resizeEvent(e);
         resizeMembers();
     }
+    bool confirmRemoval(QString title, QString text, QString verb) {
+        QMessageBox dialog(this);
+        dialog.setWindowTitle(title);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.setText(text);
+        auto cancel = dialog.addButton("Отмена", QMessageBox::RejectRole);
+        auto accept = dialog.addButton(verb, QMessageBox::DestructiveRole);
+        dialog.setDefaultButton(cancel);
+        dialog.setEscapeButton(cancel);
+        const auto origin = net.origin();
+        const int account = me;
+        dialog.exec();
+        return dialog.clickedButton() == accept && online && me == account && net.origin() == origin;
+    }
+    bool canBan(int id) const {
+        const auto other = user(id);
+        return channelManagement && id != me && !other.isEmpty() &&
+               (user(me)["role"] == "owner" || (user(me)["role"] == "admin" && other["role"] == "member"));
+    }
+    void changeBan(int id, bool ban) {
+        const auto other = user(id);
+        if (!canBan(id) || other["banned"].toBool() == ban)
+            return;
+        if (ban && !confirmRemoval("Заблокировать участника?",
+                                   QString("«%1» потеряет доступ к серверу. Вы сможете снять блокировку "
+                                           "в списке участников.")
+                                       .arg(other["name"].toString()),
+                                   "Заблокировать"))
+            return;
+        if (canBan(id) && user(id)["banned"].toBool() != ban &&
+            !net.send({{"type", "ban"}, {"id", id}, {"banned", ban}}))
+            notice("Нет связи с сервером. Повторите после подключения.");
+    }
     void profileMenu(int id, QPoint pos) {
-        Object other = user(id);
+        const auto other = user(id);
+        if (other.isEmpty())
+            return;
+        const bool banned = other["banned"].toBool();
+        const bool promote = other["role"] != "admin";
+        const auto origin = net.origin();
+        const int account = me;
         QMenu menu(this);
-        auto info = menu.addAction(roleName(other));
-        info->setEnabled(false);
-        if (id != me) {
-            auto dm = menu.addAction(icon("message-circle"), "Написать лично");
-            connect(dm, &QAction::triggered, this, [this, id] { net.send({{"type", "dm"}, {"id", id}}); });
+        menu.addAction(roleName(other))->setEnabled(false);
+        QAction *dm = nullptr, *role = nullptr, *block = nullptr;
+        if (id != me && !banned) {
+            dm = menu.addAction(icon("message-circle"), "Написать лично");
             if (user(me)["role"] == "owner") {
                 menu.addSeparator();
-                const bool promote = other["role"] != "admin";
-                auto opt = menu.addAction(icon("shield"), promote ? "Назначить администратором"
-                                                                  : "Снять роль администратора");
-                connect(opt, &QAction::triggered, this, [this, id, promote] {
-                    net.send({{"type", "role"}, {"id", id}, {"role", promote ? "admin" : "member"}});
-                });
+                role = menu.addAction(icon("shield"),
+                                      promote ? "Назначить администратором" : "Снять роль администратора");
             }
         }
-        menu.exec(pos);
+        if (canBan(id)) {
+            menu.addSeparator();
+            block = menu.addAction(icon(banned ? "shield-check" : "lock", banned ? green : red),
+                                   banned ? "Разблокировать" : "Заблокировать на сервере");
+        }
+        auto picked = menu.exec(pos);
+        if (!picked || !online || me != account || net.origin() != origin || user(id).isEmpty())
+            return;
+        if (picked == block)
+            changeBan(id, !banned);
+        else if (picked == dm && !user(id)["banned"].toBool())
+            net.send({{"type", "dm"}, {"id", id}});
+        else if (picked == role && user(me)["role"] == "owner" && !user(id)["banned"].toBool() &&
+                 user(id)["role"] == other["role"])
+            net.send({{"type", "role"}, {"id", id}, {"role", promote ? "admin" : "member"}});
     }
     void drawMembers() {
         clear(memberList);
-        int count = 0;
-        for (auto v : users)
-            if (v.toObject()["online"].toBool())
-                count++;
-        memberCount->setText(QString("В сети  %1 из %2").arg(count).arg(users.size()));
-        for (bool active : {true, false}) {
-            if (!active && count < users.size()) {
-                memberList->addSpacing(13);
-                memberList->addWidget(label("   НЕ В СЕТИ", 11, weak, 600));
+        Array present, absent, blocked;
+        for (auto v : users) {
+            const auto u = v.toObject();
+            if (u["banned"].toBool()) {
+                if (admin())
+                    blocked.append(u);
+            } else {
+                (u["online"].toBool() ? present : absent).append(u);
             }
-            for (auto v : users) {
+        }
+        memberCount->setText(
+            QString("В сети  %1 из %2").arg(present.size()).arg(present.size() + absent.size()));
+        for (auto group : {&present, &absent, &blocked}) {
+            if (group->isEmpty())
+                continue;
+            const bool active = group == &present, banned = group == &blocked;
+            if (!active) {
+                memberList->addSpacing(13);
+                memberList->addWidget(label(banned ? "   ЗАБЛОКИРОВАНЫ" : "   НЕ В СЕТИ", 11, weak, 600));
+            }
+            for (auto v : *group) {
                 auto u = v.toObject();
-                if (u["online"].toBool() != active)
-                    continue;
                 int id = u["id"].toInt();
                 auto b = new QPushButton;
                 b->setObjectName("person");
@@ -730,10 +956,11 @@ class Window : public QWidget {
                 auto name = label("", 14, active ? "#f2f1f8" : "#9395a5", 550);
                 truncate(name, u["name"].toString(), 117);
                 stack->addWidget(name);
-                auto what = u["screen"].toBool()  ? "Показывает экран"
-                            : u["voice"].toBool() ? "В разговоре"
-                                                  : roleName(u);
-                stack->addWidget(label(what, 11, u["voice"].toBool() ? green : weak));
+                auto what = banned                 ? "Заблокирован"
+                            : u["screen"].toBool() ? "Показывает экран"
+                            : u["voice"].toBool()  ? "В разговоре"
+                                                   : roleName(u);
+                stack->addWidget(label(what, 11, banned ? red : u["voice"].toBool() ? green : weak));
                 l->addWidget(text, 1);
                 if (u["role"] != "member") {
                     auto badge = label("");
@@ -745,9 +972,11 @@ class Window : public QWidget {
                 for (auto child : b->findChildren<QWidget*>())
                     child->setAttribute(Qt::WA_TransparentForMouseEvents);
                 b->setAccessibleName(u["name"].toString());
-                b->setToolTip(id == me ? "Ваш профиль" : "Написать лично · Правая кнопка для меню");
+                b->setToolTip(banned     ? "Открыть меню участника"
+                              : id == me ? "Ваш профиль"
+                                         : "Написать лично · Правая кнопка для меню");
                 connect(b, &QPushButton::clicked, this, [this, b, id] {
-                    if (id == me)
+                    if (id == me || user(id)["banned"].toBool())
                         profileMenu(id, b->mapToGlobal(QPoint(0, 35)));
                     else
                         net.send({{"type", "dm"}, {"id", id}});
@@ -759,6 +988,75 @@ class Window : public QWidget {
             }
         }
         memberList->addStretch();
+    }
+    bool editableChannel(int id) const {
+        if (!channelManagement || !admin() || !id)
+            return false;
+        const auto c = id < 0 ? find(voiceRooms, id) : channel(id);
+        return !c.isEmpty() && !c.contains("peer");
+    }
+    bool deletableChannel(int id) const { return editableChannel(id) && (id < 0 || firstPublic(id)); }
+    void channelEditor(bool voice, int id = 0) {
+        const auto origin = net.origin();
+        const int account = me;
+        const QString before = id ? roomName(id) : QString();
+        QInputDialog dialog(this);
+        dialog.setInputMode(QInputDialog::TextInput);
+        dialog.setWindowTitle(id      ? "Переименовать канал"
+                              : voice ? "Новый голосовой канал"
+                                      : "Новый текстовый канал");
+        dialog.setLabelText("Название канала · до 24 символов");
+        dialog.setTextValue(before);
+        dialog.setOkButtonText(id ? "Сохранить" : "Создать");
+        dialog.setCancelButtonText("Отмена");
+        dialog.setMinimumWidth(330);
+        while (dialog.exec() == QDialog::Accepted) {
+            if (!online || me != account || net.origin() != origin || !admin() ||
+                (voice && !channelManagement) || (id && (!editableChannel(id) || roomName(id) != before)))
+                return notice("Канал или права доступа изменились. Откройте меню заново.");
+            const auto title = dialog.textValue().trimmed();
+            if (title.isEmpty() || title.toUcs4().size() > 24) {
+                dialog.setLabelText("Введите название от 1 до 24 символов.");
+                continue;
+            }
+            if (title == before)
+                return;
+            Object cmd{{"type", id ? "renameChannel" : voice ? "createVoice" : "create"}, {"name", title}};
+            if (id)
+                cmd["id"] = id;
+            if (!net.send(cmd))
+                notice("Нет связи с сервером. Повторите после подключения.");
+            return;
+        }
+    }
+    void channelMenu(QPushButton* button, int id) {
+        if (!editableChannel(id))
+            return;
+        button->setToolTip(button->toolTip() + "\nПравая кнопка для управления каналом");
+        button->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(button, &QWidget::customContextMenuRequested, this, [this, button, id](QPoint point) {
+            const auto origin = net.origin();
+            const int account = me;
+            const auto name = roomName(id);
+            QMenu menu(this);
+            auto rename = menu.addAction(icon("pencil"), "Переименовать канал");
+            auto remove = menu.addAction(icon("trash-2", red), "Удалить канал");
+            remove->setEnabled(deletableChannel(id));
+            auto picked = menu.exec(button->mapToGlobal(point));
+            if (!picked || !online || me != account || origin != net.origin() || !editableChannel(id))
+                return;
+            if (picked == rename)
+                return channelEditor(id < 0, id);
+            if (!deletableChannel(id) || roomName(id) != name)
+                return;
+            const auto prompt =
+                id < 0 ? QString("Удалить голосовой канал «%1»? Звонок завершится для всех участников.")
+                       : QString("Удалить канал «%1» вместе со всеми сообщениями и вложениями? "
+                                 "Восстановить их не получится.");
+            if (confirmRemoval("Удалить канал?", prompt.arg(name), "Удалить") && deletableChannel(id) &&
+                roomName(id) == name && !net.send({{"type", "deleteChannel"}, {"id", id}}))
+                notice("Нет связи с сервером. Повторите после подключения.");
+        });
     }
     void section(QString title, QWidget* extra = nullptr) {
         auto w = box();
@@ -788,19 +1086,96 @@ class Window : public QWidget {
         }
         return b;
     }
+    bool activeScreen(int id) const {
+        const auto peer = user(id);
+        return room && id > 0 && id != me && peer["room"].toInt() == room && peer["screen"].toBool();
+    }
+
+    void updateStreamSound() {
+        const bool available = watching && user(watching)["screenAudio"].toBool() && !deaf;
+        media.setStreamSource(available ? watching : 0);
+        const int volume = streamVolume->value();
+        const auto hint = !available ? (deaf ? QString("Звук звонка отключён") : QString("Показ без звука"))
+                          : volume   ? QString("Отключить звук демонстрации · %1%").arg(volume)
+                                     : QString("Включить звук демонстрации");
+        streamMute->setToolTip(hint);
+        streamMute->setAccessibleName(hint);
+        streamMute->setIcon(icon(available && volume ? "volume-2" : "headphone-off", weak, 17));
+        streamMute->setEnabled(available);
+        streamVolume->setVisible(available);
+        streamVolume->setToolTip(QString("Громкость демонстрации · %1%").arg(volume));
+    }
+    // Stop painting immediately, even if a packet or decoder job is still in flight.
+    void resetWatch() {
+        watchNonce.clear();
+        watchTimer.stop();
+        media.setStreamSource(0);
+        watchBar->hide();
+        if (const int old = std::exchange(watching, 0)) {
+            media.removePeer(old, 2);
+            removeTile(old, 2);
+        }
+    }
+
+    void watchScreen(int id) {
+        if (id == watching || (id && (!mediaReady || !activeScreen(id))))
+            return;
+        // An older server still pushes every stream. Filter those frames locally.
+        const auto nonce = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (screenWatch && !net.send({{"type", "watch"}, {"id", id}, {"nonce", nonce}})) {
+            if (id)
+                return notice("Не удалось открыть показ. Проверьте соединение.");
+            notice("Просмотр закрыт. Сервер не получил команду остановки.");
+        }
+        resetWatch();
+        watching = id;
+        watchNonce = nonce;
+        if (id) {
+            watchTitle->setText("Подключаемся · " + user(id)["name"].toString());
+            updateStreamSound();
+            watchBar->show();
+            watchTimer.start(12000);
+        }
+        drawChannels();
+    }
+
+    QPushButton* watchAction(const Object& peer, bool direct = false) {
+        const int id = peer["id"].toInt();
+        const bool selected = watching == id;
+        auto button = action(selected ? "Закрыть"
+                             : direct ? "Смотреть экран"
+                                      : "Смотреть",
+                             selected ? "leaveStream" : "watchStream");
+        button->setFixedHeight(direct ? 30 : 24);
+        button->setIcon(icon(selected ? "x" : "eye", selected ? "#d7d2ef" : "#ffffff", 14));
+        button->setIconSize(QSize(14, 14));
+        button->setEnabled(mediaReady);
+        const auto title =
+            (selected ? "Выйти из просмотра · " : "Смотреть экран · ") + peer["name"].toString();
+        button->setAccessibleName(title);
+        button->setToolTip(title.toHtmlEscaped());
+        connect(button, &QPushButton::clicked, this, [this, id, selected] {
+            if (selected == (watching == id))
+                watchScreen(selected ? 0 : id);
+        });
+        return button;
+    }
+
     void drawChannels() {
+        clear(privateWatch->layout());
+        privateWatch->hide();
+        if (room > 0) {
+            const int uid = channel(room)["peer"].toInt();
+            if (activeScreen(uid)) {
+                privateWatch->layout()->addWidget(watchAction(user(uid), true));
+                privateWatch->show();
+            }
+        }
         clear(channelList);
         voiceFaces.clear();
         addButton = tool("plus", "Создать текстовый канал", weak, 26, 17);
         addButton->setVisible(admin());
-        connect(addButton, &QToolButton::clicked, this, [this] {
-            bool ok = false;
-            auto title =
-                QInputDialog::getText(this, "Новый канал", "Название канала", QLineEdit::Normal, {}, &ok)
-                    .trimmed();
-            if (ok && online && !title.isEmpty())
-                net.send({{"type", "create"}, {"name", title}});
-        });
+        connect(addButton, &QToolButton::clicked, this, [this] { channelEditor(false); });
         section("ТЕКСТОВЫЕ КАНАЛЫ", addButton);
         for (auto v : channels) {
             auto ch = v.toObject();
@@ -809,12 +1184,24 @@ class Window : public QWidget {
             int id = ch["id"].toInt();
             auto b = nav(ch["name"].toString(), icon("hash", current == id ? accent : weak), current == id,
                          unread.contains(id));
+            channelMenu(b, id);
             connect(b, &QPushButton::clicked, this, [this, id] { select(id); });
         }
         channelList->addSpacing(13);
-        section("ГОЛОСОВЫЕ КАНАЛЫ");
-        for (int id : {-1, -2}) {
+        QToolButton* addVoice = nullptr;
+        if (channelManagement && admin()) {
+            addVoice = tool("plus", "Создать голосовой канал", weak, 26, 17);
+            connect(addVoice, &QToolButton::clicked, this, [this] { channelEditor(true); });
+        }
+        section("ГОЛОСОВЫЕ КАНАЛЫ", addVoice);
+        if (voiceRooms.isEmpty())
+            channelList->addWidget(label("   Пока нет каналов", 13, "#848798"));
+        for (auto v : voiceRooms) {
+            const int id = v.toObject()["id"].toInt();
+            if (id >= 0)
+                continue;
             auto b = nav(roomName(id), icon("volume-2", room == id ? green : weak), room == id);
+            channelMenu(b, id);
             connect(b, &QPushButton::clicked, this, [this, id] { join(id); });
             for (auto v : users) {
                 auto u = v.toObject();
@@ -822,25 +1209,38 @@ class Window : public QWidget {
                     continue;
                 int uid = u["id"].toInt();
                 auto item = box();
-                auto r = row(item, 6, 1, 7);
-                r->addSpacing(22);
+                item->setContextMenuPolicy(Qt::CustomContextMenu);
+                connect(item, &QWidget::customContextMenuRequested, this,
+                        [this, item, uid](QPoint p) { profileMenu(uid, item->mapToGlobal(p)); });
+                const bool live = u["screen"].toBool();
+                auto r = row(item, 6, 1, live ? 5 : 7);
+                r->addSpacing(live ? 9 : 22);
                 auto pic = face(u, 25, speaking.contains(uid), false);
                 voiceFaces[uid] = pic;
                 r->addWidget(pic);
                 auto name = label("", 13, "#d4d5e0");
                 truncate(name, u["name"].toString(), 98);
+                name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
                 r->addWidget(name, 1);
-                for (auto key : {"screen", "camera", "muted"})
+                for (auto key : {"camera", "muted"})
                     if (u[key].toBool()) {
                         auto i = label("");
                         auto type = QString(key);
-                        i->setPixmap(icon(type == "screen"   ? "monitor"
-                                          : type == "camera" ? "video"
-                                                             : "mic-off",
-                                          type == "muted" ? red : accent, 14)
-                                         .pixmap(14, 14));
+                        i->setPixmap(
+                            icon(type == "camera" ? "video" : "mic-off", type == "muted" ? red : accent, 14)
+                                .pixmap(14, 14));
                         r->addWidget(i);
                     }
+                if (live) {
+                    if (activeScreen(uid)) {
+                        r->addWidget(watchAction(u));
+                    } else {
+                        auto badge = label("В ЭФИРЕ", 10, "#ff879c", 700);
+                        badge->setToolTip(uid == me ? "Вы показываете экран"
+                                                    : "Войдите в голосовой канал, чтобы посмотреть экран");
+                        r->addWidget(badge);
+                    }
+                }
                 channelList->addWidget(item);
             }
         }
@@ -851,7 +1251,7 @@ class Window : public QWidget {
             for (auto v : users) {
                 auto u = v.toObject();
                 int id = u["id"].toInt();
-                if (id == me)
+                if (id == me || u["banned"].toBool())
                     continue;
                 auto a = menu.addAction(QIcon(avatar(u)), u["name"].toString().replace("&", "&&"));
                 connect(a, &QAction::triggered, this, [this, id] { net.send({{"type", "dm"}, {"id", id}}); });
@@ -877,6 +1277,31 @@ class Window : public QWidget {
             hint->setMinimumHeight(28);
             channelList->addWidget(hint);
         }
+        // The member panel is hidden on narrow windows. Keep unbanning reachable there too.
+        QList<int> blocked;
+        for (auto v : users) {
+            const auto u = v.toObject();
+            if (u["banned"].toBool() && canBan(u["id"].toInt()))
+                blocked.append(u["id"].toInt());
+        }
+        if (!blocked.isEmpty()) {
+            channelList->addSpacing(13);
+            auto b = nav(QString("Заблокированы · %1").arg(blocked.size()), icon("lock", weak), false);
+            connect(b, &QPushButton::clicked, this, [this, b, blocked] {
+                QMenu menu(this);
+                menu.addAction("Снять блокировку")->setEnabled(false);
+                for (int id : blocked) {
+                    const auto u = user(id);
+                    auto item = menu.addAction(QIcon(avatar(u)), u["name"].toString().replace("&", "&&"));
+                    item->setData(id);
+                }
+                const auto origin = net.origin();
+                const int account = me;
+                auto picked = menu.exec(b->mapToGlobal(QPoint(0, b->height())));
+                if (picked && online && net.origin() == origin && me == account)
+                    changeBan(picked->data().toInt(), false);
+            });
+        }
         channelList->addStretch();
     }
     void select(int id) {
@@ -898,22 +1323,45 @@ class Window : public QWidget {
     void updatePeople(Array all) {
         const auto old = users;
         users = all;
-        // An older server omits screenHD, so it and mixed rooms stay at 720p.
+        // A host can stop during a switch. Cancel the previous server subscription
+        // too, even if the updated roster arrives before the failed watch reply.
+        if (watching && !activeScreen(watching))
+            watchScreen(0);
+        // Only actual viewers participate in codec negotiation on a watch-aware server.
         if (room) {
             const auto self = user(me);
             bool hd = self["room"].toInt() == room && self["screenHD"].toBool();
             bool vp8 = self["screenVP8"].toBool();
             bool newViewer = false;
+            const auto viewers = self["screenViewers"].toArray();
+            const auto before = find(old, me)["screenViewers"].toArray();
             for (const auto& item : users) {
                 const auto peer = item.toObject();
                 if (peer["room"].toInt() != room || peer["id"].toInt() == me)
                     continue;
+                if (screenWatch && !viewers.contains(peer["id"]))
+                    continue;
                 hd = hd && peer["screenHD"].toBool();
                 vp8 = vp8 && peer["screenVP8"].toBool();
-                if (find(old, peer["id"].toInt())["room"].toInt() != room)
+                if (screenWatch ? !before.contains(peer["id"])
+                                : find(old, peer["id"].toInt())["room"].toInt() != room)
                     newViewer = true;
             }
-            media.setScreenPeers(hd, self["room"].toInt() == room && self["screen"].toBool(), newViewer, vp8);
+            const bool confirmed = self["room"].toInt() == room && self["screen"].toBool();
+            media.setScreenPeers(hd, confirmed, newViewer, vp8, !screenWatch || !viewers.isEmpty());
+            media.shareAudio(confirmed && screenAudio && videoOn[2] && sendSound->isChecked() &&
+                             self["screenAudio"].toBool() && !deaf && !viewers.isEmpty());
+            if (confirmed && screenWatch) {
+                audience->setText(viewers.isEmpty() ? "В эфире · Нет зрителей"
+                                                    : QString("В эфире · Смотрят %1").arg(viewers.size()));
+                QStringList names;
+                for (const auto& id : viewers)
+                    names << user(id.toInt())["name"].toString();
+                audience->setToolTip(names.join(", ").toHtmlEscaped());
+                if (newViewer && before.isEmpty())
+                    screenStatus->setText("Начинаем передачу…");
+            }
+            drawCall();
         }
         bool changed = old.size() != users.size();
         for (auto v : old) {
@@ -969,6 +1417,8 @@ class Window : public QWidget {
             if (!pane)
                 buildChat();
             me = event["me"].toInt();
+            screenWatch = event["screenWatch"].toBool();
+            screenAudio = event["screenAudio"].toBool();
             serverName = event["name"].toString();
             truncate(serverTitle, serverName, 124);
             QSettings().setValue("lastServer", net.origin());
@@ -981,7 +1431,7 @@ class Window : public QWidget {
             status->setText("В сети");
             toast->hide();
             submit->setEnabled(true);
-            channels = event["channels"].toArray();
+            readChannels(event);
             unread.clear();
             for (auto v : channels) {
                 auto c = v.toObject();
@@ -990,13 +1440,20 @@ class Window : public QWidget {
                     unread.insert(id);
             }
             updatePeople(event["users"].toArray());
-            select(!channel(current).isEmpty() ? current : channels.first().toObject()["id"].toInt());
+            select(!channel(current).isEmpty() ? current : firstPublic());
         } else if (type == "users")
             updatePeople(event["users"].toArray());
         else if (type == "channels") {
-            channels = event["channels"].toArray();
-            if (event["open"].toInt())
-                select(event["open"].toInt());
+            const auto before = channel(current);
+            readChannels(event);
+            unread.removeIf([this](int id) { return channel(id).isEmpty(); });
+            const int open = event["open"].toInt();
+            if (open > 0 && !channel(open).isEmpty())
+                select(open);
+            else if (channel(current).isEmpty())
+                select(firstPublic());
+            else if (before["name"] != channel(current)["name"])
+                select(current);
             else
                 drawChannels();
         } else if (type == "message") {
@@ -1027,6 +1484,13 @@ class Window : public QWidget {
         } else if (type == "error") {
             if (event["op"] == "voice")
                 leave();
+            if (event["op"] == "watch") {
+                if (watchNonce.isEmpty() || event["nonce"].toString() != watchNonce)
+                    return;
+                // A failed switch can leave the previous subscription on the server.
+                if (watching)
+                    watchScreen(0);
+            }
             notice(event["error"].toString());
         }
         if (pane)
@@ -1042,6 +1506,7 @@ class Window : public QWidget {
         media.start();
     }
     void leave() {
+        resetWatch();
         bool wasInCall = room != 0;
         room = pending = 0;
         muted = deaf = false;
@@ -1070,6 +1535,7 @@ class Window : public QWidget {
                            {"camera", videoOn[1]},
                            {"screenHD", true},
                            {"screenVP8", true},
+                           {"screenAudio", screenAudio && videoOn[2] && sendSound->isChecked() && !deaf},
                            {"screen", videoOn[2]}})) {
                 leave();
                 notice("Не удалось подключиться к звонку.");
@@ -1079,7 +1545,15 @@ class Window : public QWidget {
     }
     void drawCall() {
         voicePanel->setVisible(room || pending);
-        screenStatus->setVisible(room && videoOn[2]);
+        const bool sharing = room && videoOn[2];
+        sendSound->setVisible(sharing && screenAudio);
+        sendSound->setEnabled(!deaf);
+        if (watching)
+            updateStreamSound();
+        const auto self = user(me);
+        const bool counted = sharing && screenWatch && self["screen"].toBool();
+        audience->setVisible(counted);
+        screenStatus->setVisible(sharing && (!counted || !self["screenViewers"].toArray().isEmpty()));
         if (!room && !pending)
             return;
         voiceTitle->setText(pending ? "Подключение…" : "На связи");
@@ -1141,6 +1615,8 @@ class Window : public QWidget {
     void display(int id, int kind, QImage image) {
         if (!room)
             return;
+        if (kind == 2 && (!watching || id != watching))
+            return;
         id = id ? id : me;
         // Voice state and video use different sockets. Ignore a late image after a stop event.
         const auto peer = user(id);
@@ -1149,6 +1625,10 @@ class Window : public QWidget {
             return;
         auto& tile = tiles[qint64(id) * 3 + kind];
         if (!tile) {
+            if (kind == 2) {
+                watchTimer.stop();
+                watchTitle->setText("Экран · " + peer["name"].toString());
+            }
             tile = new Tile(user(id)["name"].toString() + (kind == 2 ? " · Экран" : ""));
             arrange();
         }
@@ -1195,6 +1675,7 @@ class Window : public QWidget {
         connect(&net, &Transport::mediaReady, this, [this](bool on) {
             mediaReady = on;
             if (!on && room) {
+                resetWatch();
                 media.clearViewers();
                 media.stopVideo(1);
                 media.stopVideo(2);
@@ -1207,6 +1688,12 @@ class Window : public QWidget {
                 notice("Видео отключено. Восстанавливаем соединение…");
             }
             drawCall();
+            if (room)
+                drawChannels();
+        });
+        connect(&media, &Media::shareAudioFailed, this, [this](const QString& issue) {
+            sendSound->setChecked(false);
+            notice(issue);
         });
         connect(&media, &Media::audioOut, &net, &Transport::sendAudio);
         media.setVideoBacklog([this] { return net.videoBacklog(); });
@@ -1232,6 +1719,8 @@ class Window : public QWidget {
             if (!room || !mediaReady || data.size() < 5)
                 return;
             const int id = qFromLittleEndian<qint32>(data.constData());
+            if (data.at(4) == 2 && id != watching)
+                return;
             const auto peer = user(id);
             if (id > 0 && id != me && peer["room"].toInt() == room &&
                 peer[data.at(4) == 1 ? "camera" : "screen"].toBool())
@@ -1253,8 +1742,12 @@ class Window : public QWidget {
         connect(&media, &Media::videoState, this, [this](int kind, bool on) {
             waiting[kind] = false;
             videoOn[kind] = on;
-            if (kind == 2 && on)
-                screenStatus->setText("Вы показываете экран");
+            if (kind == 2) {
+                QSignalBlocker block(sendSound);
+                sendSound->setChecked(false);
+                if (on)
+                    screenStatus->setText("Вы показываете экран");
+            }
             if (!on)
                 removeTile(me, kind);
             syncVoice();
@@ -1321,6 +1814,18 @@ class Window : public QWidget {
             #side {background:#191a20;} #self {background:#15161c;}
             #head {border-bottom:1px solid #32333d;} #center {background:#202127;}
             #voice,#ring {background:#1e2c2d;} #video {background:#13141a;}
+            #watchBar {background:#191920;}
+            #systemSound {font-size:12px; color:#d5e8e5; spacing:6px; padding:3px 0;}
+            #systemSound:disabled {color:#839490;}
+            #streamVolume::groove:horizontal {height:4px; background:#494855; border-radius:2px;}
+            #streamVolume::sub-page:horizontal {background:#ad9bff; border-radius:2px;}
+            #streamVolume::handle:horizontal {background:#e2dbff; width:12px; margin:-4px 0; border-radius:6px;}
+            #watchStream,#leaveStream,#stopWatching {border:none; border-radius:7px; padding:0 7px; font-weight:600; font-size:12px;}
+            #watchStream {background:#ab3453; color:white;}
+            #watchStream:hover {background:#c43b5f;}
+            #watchStream:disabled {background:#49323d; color:#b5a3ab;}
+            #leaveStream,#stopWatching {color:#ebebf4; background:#393748;}
+            #leaveStream:hover,#stopWatching:hover {background:#544c65;}
             #tool {border:none; border-radius:8px; background:transparent;}
             #tool:hover {background:#393a46;}
             #voice #tool {background:#29393a;} #voice #tool:hover {background:#3c494b;}

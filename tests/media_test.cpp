@@ -10,6 +10,144 @@
 #include "media.cpp"
 
 struct MediaTest {
+    static void screenSound() {
+        // No physical audio device. Feed the exact format used by the native callbacks.
+        DesktopAudio input;
+        QByteArray pcm(DesktopAudio::pcmBytes, Qt::Uninitialized);
+        for (int i = 0; i < pcm.size(); i += 4) {
+            qToLittleEndian<qint16>(12345, pcm.data() + i);
+            qToLittleEndian<qint16>(-8140, pcm.data() + i + 2);
+        }
+        input.push(pcm.constData(), 140);
+        assert(input.takePacket().isEmpty());
+        input.push(pcm.constData() + 140, int(pcm.size()) - 140);
+        const QByteArray packet = input.takePacket();
+        assert(packet == "KSA1" + pcm && input.takePacket().isEmpty());
+        for (int i = 0; i < 15; ++i)
+            input.push(pcm.constData(), int(pcm.size()));
+        assert(input.pending.size() == 5 * DesktopAudio::pcmBytes);
+        input.fail("test");
+        assert(input.takePacket().isEmpty() && input.takeError() == "test");
+        Media m;
+        auto& d = *m.d;
+        d.running = true;
+        d.outputFormat.setSampleRate(48000);
+        d.outputFormat.setChannelCount(2);
+        d.outputFormat.setSampleFormat(QAudioFormat::Int16);
+        const auto data = QByteArray("\x05\0\0\0", 4) + packet;
+        m.receiveAudio(data);
+        m.setStreamSource(6);
+        m.receiveAudio(data);
+        m.setStreamSource(5);
+        auto invalid = data;
+        invalid[4] = '?';
+        m.receiveAudio(invalid);
+        assert(d.stream.queue.isEmpty());
+        m.setStreamVolume(50);
+        for (int i = 0; i < 3; i++)
+            m.receiveAudio(data);
+        assert(d.talkers.isEmpty() && !d.stream.queue.isEmpty());
+        d.mix();
+        assert(d.pending.size() == 1920 && d.speakingUntil.isEmpty());
+        for (int i = 0; i < d.pending.size(); i += 4) {
+            assert(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i) - 6172) <= 1);
+            assert(std::abs(qFromLittleEndian<qint16>(d.pending.constData() + i + 2) + 4070) <= 1);
+        }
+        m.setStreamVolume(0);
+        m.receiveAudio(data);
+        assert(d.stream.queue.isEmpty());
+        m.setStreamVolume(100);
+        m.receiveAudio(data);
+        m.setDeaf(true);
+        m.receiveAudio(data);
+        assert(d.stream.queue.isEmpty());
+        m.setDeaf(false);
+        m.receiveAudio(data);
+        assert(!d.stream.queue.isEmpty());
+        m.setStreamSource(0);
+        assert(d.stream.queue.isEmpty());
+        puts("System audio isolation, PCM packet boundaries, stereo levels, mute and stop OK");
+    }
+    static void screenAudience(bool vp8) {
+        Media m;
+        m.d->running = true;
+        m.d->profile = vp8 ? screen::FullHD60 : screen::Auto;
+        m.setScreenPeers(true, false, false, vp8, false);
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        int announced = 0, sent = 0;
+        QImage shown;
+        QObject::connect(&m, &Media::videoState, [&](int kind, bool active) {
+            if (kind == screenKind && active)
+                ++announced;
+        });
+        QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            ++sent;
+            if (vp8) {
+                assert(screen::isKeyframe(packet));
+                shown = screen::VideoDecoder().decode(packet);
+            } else {
+                shown = readJpeg(packet.mid(1), screenKind);
+            }
+            assert(!shown.isNull());
+        });
+        auto pump = [&] {
+            if (vp8)
+                m.d->pumpScreen();
+            else
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        };
+        auto finish = [&] {
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        QImage source(640, 360, QImage::Format_RGB32);
+        source.fill(Qt::red);
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        pump();
+        assert(announced == 1 && !cast->busy);
+        // Even a waiting viewer must not receive frames until the server confirms.
+        m.setScreenPeers(true, false, true, vp8, true);
+        pump();
+        assert(!cast->busy);
+        m.setScreenPeers(true, true, false, vp8, false);
+        pump();
+        finish();
+        assert(announced == 1 && sent == 0 && !cast->busy && cast->lastEncoded < 0 && cast->dueNs == 0);
+
+        // The source is stationary. Joining must schedule a frame without a capture notification.
+        m.setScreenPeers(true, true, true, vp8, true);
+        assert(cast->busy);
+        finish();
+        assert(sent == 1 && qRed(shown.pixel(10, 10)) > 200);
+        m.setScreenPeers(true, true, false, vp8, false);
+        pump();
+        assert(!cast->busy);
+        m.setScreenPeers(true, true, false, vp8, true);
+        assert(cast->busy);
+        finish();
+        assert(sent == 2 && !cast->busy);
+
+        // Leave and rejoin before the queued encoder result is delivered.
+        m.setScreenPeers(true, true, true, vp8, true);
+        assert(cast->busy);
+        m.d->pool.waitForDone();
+        m.setScreenPeers(true, true, false, vp8, false);
+        source.fill(Qt::blue);
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        m.setScreenPeers(true, true, true, vp8, true);
+        QCoreApplication::processEvents();
+        finish();
+        assert(sent == 3 && qBlue(shown.pixel(10, 10)) > 200);
+        m.setScreenPeers(true, true, true, vp8, true);
+        assert(cast->busy);
+        m.setScreenPeers(true, true, false, vp8, false);
+        finish();
+        pump();
+        assert(sent == 3 && announced == 1 && !cast->busy && !m.d->screenWake.isActive());
+        m.stop();
+    }
+
     static void video() {
         screen::VideoEncoder enc;
         screen::VideoDecoder dec;
@@ -281,6 +419,10 @@ struct MediaTest {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     MediaTest::run();
+    MediaTest::screenSound();
     MediaTest::screenShare();
     MediaTest::video();
+    MediaTest::screenAudience(false);
+    MediaTest::screenAudience(true);
+    puts("Screen: no viewers, immediate join, static rejoin and stale frame cancellation OK");
 }

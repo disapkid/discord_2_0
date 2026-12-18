@@ -25,6 +25,8 @@ class Store {
     Json users();
     int addUser(const std::string& name, const std::string& hash);
     void setRole(int user, const std::string& role);
+    void setBanned(int user, bool banned);
+    bool isBanned(int user);
     std::pair<int, std::string> credentials(const std::string& name);
     void saveSession(int user, const std::string& digest, std::int64_t expires);
     int lookupSession(const std::string& digest, std::int64_t now);
@@ -33,6 +35,10 @@ class Store {
     Json channels();
     Json channelsFor(int user);
     Json addChannel(const std::string& name);
+    Json voiceRooms();
+    Json addVoiceRoom(const std::string& name);
+    void renameChannel(int id, const std::string& name);
+    Json deleteChannel(int id);
     Json openDM(int user, int peer);
     bool canRead(int user, int channel);
     bool isDM(int channel);

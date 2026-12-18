@@ -1,4 +1,4 @@
-Third-party components in Krug 1.1.0
+Third-party components in Krug 1.1.1
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,
@@ -25,3 +25,9 @@ See libvpx-LICENSE.txt, libvpx-PATENTS.txt, libyuv-LICENSE.txt and
 libyuv-PATENTS.txt. Upstream sources are available at
 https://github.com/webmproject/libvpx/tree/v1.17.0
 https://chromium.googlesource.com/libyuv/libyuv/+/21e4fed99f7985967d2f41349e6492a20ef7eef0
+
+Microphone noise suppression uses RNNoise 0.2. The Windows and macOS
+distributions include RNNoise and its default model. See RNNoise.txt.
+Source https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
+SHA-256 90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37
+Arch uses distribution packages for RNNoise and the PulseAudio client library.

@@ -108,6 +108,23 @@ int main(int argc, char** argv) {
     CHECK(sb->value() == sb->maximum());
     const auto input = pane.findChild<QPlainTextEdit*>("messageInput");
     CHECK(input);
+    int commands = 0;
+    QObject::connect(&pane, &MessagePane::banRequested, &pane, [&] { ++commands; });
+    for (auto phrase : {"Керсер, забань нахуй этого долбаеба", "КЕРСЕР,   забань нахуй этого долбаёба!"}) {
+        input->setPlainText(phrase);
+        command = {};
+        QTest::keyClick(input, Qt::Key_Return);
+        CHECK(command.isEmpty() && input->toPlainText().isEmpty());
+    }
+    CHECK(commands == 2);
+    pane.setUsers(1, QJsonArray{QJsonObject{{"id", 1}, {"name", "Михаил"}, {"role", "member"}},
+                                QJsonObject{{"id", 2}, {"name", "Лиза"}, {"role", "member"}}});
+    input->setPlainText("Керсер, забань нахуй этого долбаеба");
+    command = {};
+    QTest::keyClick(input, Qt::Key_Return);
+    CHECK(commands == 2 && command.isEmpty() && input->toPlainText().isEmpty());
+    pane.setUsers(1, QJsonArray{QJsonObject{{"id", 1}, {"name", "Михаил"}, {"role", "owner"}},
+                                QJsonObject{{"id", 2}, {"name", "Лиза"}, {"role", "member"}}});
     input->insertPlainText("привет");
     QTest::keyClick(input, Qt::Key_Return, Qt::ShiftModifier);
     input->insertPlainText("друг");

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Optional v1.1.0 installers for the local Caddy download directory.
+# Optional v1.1.1 installers for the local Caddy download directory.
 set -eu
 CDPATH= cd "$(dirname "$0")"
-base=https://github.com/disapkid/discord_2_0/releases/download/v1.1.0
+base=https://github.com/disapkid/discord_2_0/releases/download/v1.1.1
 [ ! -L download ] || { echo 'Папка download не должна быть ссылкой.' >&2; exit 1; }
 mkdir -p download
 chmod 755 download
@@ -39,7 +39,7 @@ fetch() {
     tmp=
 }
 
-fetch Krug-Windows-Setup.exe 8e64f87881534b047af93a770645dd97b117d3b4d5444247f3f5b376df533eae
-fetch Krug-macOS.pkg e0288fc62cd0f9d63dde7e5ebbb8e136e8076d08acf9c4220eb177d4a3daf970
-fetch Krug-Arch-Setup.tar.gz 6bb28971db4f48feb7c0daaa916fb63dcc41fa235136deff9f6647ee58bf86bf
+fetch Krug-Windows-Setup.exe 9ef386a476e32afb5683a6640f41e961349fb9b9d6222a9df0271b466d05ed4b
+fetch Krug-macOS.pkg e14f5ed1376e4c571bf4ee84db09c3daca08fa96b6271a808fdf03ad5670ce68
+fetch Krug-Arch-Setup.tar.gz 02cf9656e68197c1cea2b24bdadbc4d96253af7d058d892eb93b8ebe853e1060
 echo 'Три установщика проверены и готовы в download/.'

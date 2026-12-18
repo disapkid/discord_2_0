@@ -49,7 +49,7 @@ static int number(const Json& o, const char* key, int fallback = 0) {
     if (!o.contains(key))
         return fallback;
     const auto& n = o.at(key);
-    if (!n.is_number_integer() || n < -100 || n > 2147483647)
+    if (!n.is_number_integer() || n < -2147483647 || n > 2147483647)
         throw UserError("Неверный номер.");
     return n.get<int>();
 }
@@ -76,11 +76,15 @@ struct Peer {
     int id;
     string videoKey = identity::token();
     Outbox* video = nullptr;
+    // Both endpoints are connections, not accounts. Cleared under the hub
+    // lock before either peer leaves a room or its sockets are destroyed.
+    Peer* watching = nullptr;
     int room = 0;
     bool muted = false, deaf = false, camera = false, screen = false;
-    bool screenHD = false, screenVP8 = false;
-    Rate chat{}, audio{}, cameraFrames{}, screenFrames{};
+    bool screenHD = false, screenVP8 = false, screenAudio = false;
+    Rate chat{}, audio{}, screenAudioFrames{}, cameraFrames{}, screenFrames{};
     void send(const Json& json) { out.push(json.dump()); }
+    bool videoReady() const { return video && !video->done() && !out.done(); }
 };
 
 class Krug {
@@ -104,7 +108,7 @@ class Krug {
             throw UserError("Нет доступа к каналу.");
     }
 
-    Json presence(int viewer) {
+    Json presence(const Peer& viewer) {
         auto users = db.users();
         for (auto& u : users) {
             Peer* active = nullptr;
@@ -112,7 +116,7 @@ class Krug {
             for (auto p : peers)
                 if (p->id == u["id"] && !p->out.done()) {
                     online = true;
-                    if (p->room < 0 || (p->room > 0 && db.canRead(viewer, p->room)))
+                    if (p->room < 0 || (p->room > 0 && db.canRead(viewer.id, p->room)))
                         active = p;
                 }
             u["online"] = online;
@@ -122,21 +126,31 @@ class Krug {
             u["deaf"] = active && active->deaf;
             u["camera"] = active && active->camera;
             u["screen"] = active && active->screen;
+            u["screenAudio"] = active && active->screenAudio;
             u["screenHD"] = active && active->screenHD;
             u["screenVP8"] = active && active->screenVP8;
+            if (active == &viewer) {
+                std::set<int> audience;
+                for (auto* p : peers)
+                    if (p->watching == active && p->videoReady())
+                        audience.insert(p->id);
+                u["screenViewers"] = audience;
+            }
         }
         return users;
     }
 
     void usersChanged() {
         for (auto* p : peers)
-            p->send({{"type", "users"}, {"users", presence(p->id)}});
+            p->send({{"type", "users"}, {"users", presence(*p)}});
     }
-    void channelsChanged(int channel, Peer* initiator = nullptr) {
+    void channelsChanged(int channel = 0, Peer* initiator = nullptr) {
+        const auto rooms = db.voiceRooms();
         for (auto* p : peers)
-            if (db.canRead(p->id, channel))
+            if (!p->out.done() && (!channel || db.canRead(p->id, channel)))
                 p->send({{"type", "channels"},
                          {"channels", db.channelsFor(p->id)},
+                         {"voiceRooms", rooms},
                          {"open", p == initiator ? channel : 0}});
     }
     void broadcast(int channel, const Json& event, Peer* skip = nullptr) {
@@ -155,27 +169,162 @@ class Krug {
                 target->video->discardVideo(sender.id, kind);
     }
 
+    void stopScreenAudio(Peer& sender) {
+        if (!sender.screenAudio)
+            return;
+        sender.screenAudio = false;
+        for (auto* p : peers)
+            if (p->watching == &sender)
+                p->out.discardScreenAudio();
+    }
+
+    void clearAudience(Peer& sender) {
+        stopScreenAudio(sender);
+        for (auto* p : peers)
+            if (p->watching == &sender)
+                p->watching = nullptr;
+        discardSentVideo(sender, 2);
+    }
+
+    void leaveVideoRoom(Peer& p) {
+        p.out.discardScreenAudio();
+        p.watching = nullptr;
+        clearAudience(p);
+        discardSentVideo(p, 1);
+        if (p.video)
+            p.video->discardVideo();
+        p.camera = p.screen = false;
+    }
+
+    void disconnectVideo(Peer& p) {
+        leaveVideoRoom(p);
+        if (p.video) {
+            p.video->stop();
+            p.video = nullptr;
+        }
+    }
+
+    void disconnectPeer(Peer& p) {
+        p.out.stop();
+        disconnectVideo(p);
+        p.room = 0;
+    }
+
+    void setBanned(const Peer& actor, int id, bool banned) {
+        const auto actorRole = role(actor.id), targetRole = role(id);
+        if (actor.id == id || targetRole == "owner" ||
+            (actorRole != "owner" && !(actorRole == "admin" && targetRole == "member")))
+            throw UserError("Нет прав на блокировку или разблокировку этого участника.");
+        db.setBanned(id, banned);
+        if (banned)
+            for (auto* p : peers)
+                if (p->id == id)
+                    disconnectPeer(*p);
+        usersChanged();
+    }
+
+    void removeAttachment(const string& id) {
+        if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != string::npos)
+            return;
+        std::error_code ec;
+        fs::remove(directory + "/" + id, ec);
+        if (ec)
+            std::cerr << "Attachment removal failed: " << ec.message() << '\n';
+    }
+
+    void manageChannel(Peer& p, const string& type, int id, const Json& cmd) {
+        const auto actor = role(p.id);
+        if (actor != "owner" && actor != "admin")
+            throw UserError("Управлять каналами могут только администраторы.");
+        if (type == "create") {
+            channelsChanged(db.addChannel(text(cmd, "name")).at("id"), &p);
+            return;
+        }
+        if (type == "createVoice") {
+            db.addVoiceRoom(text(cmd, "name"));
+            return channelsChanged();
+        }
+        if (!id || (id > 0 && (!db.canRead(p.id, id) || db.isDM(id))))
+            throw UserError("Канал недоступен.");
+        if (type == "renameChannel") {
+            db.renameChannel(id, text(cmd, "name"));
+            return channelsChanged();
+        }
+
+        const auto files = db.deleteChannel(id);
+        for (const auto& file : files)
+            removeAttachment(file.get<string>());
+        bool ended = false;
+        if (id < 0)
+            for (auto* peer : peers)
+                if (peer->room == id) {
+                    leaveVideoRoom(*peer);
+                    peer->room = 0;
+                    peer->muted = peer->deaf = peer->screenHD = peer->screenVP8 = false;
+                    ended = true;
+                }
+        channelsChanged();
+        if (ended)
+            usersChanged();
+    }
+
+    void watch(Peer& p, int id) {
+        Peer* next = nullptr;
+        if (id) {
+            if (!p.room || !p.videoReady())
+                throw UserError("Для просмотра подключитесь к звонку и дождитесь подключения видео.");
+            for (auto* other : peers)
+                if (other->id == id && id != p.id && other->room == p.room && other->screen &&
+                    other->videoReady()) {
+                    next = other;
+                    break;
+                }
+            if (!next)
+                throw UserError("Эта демонстрация недоступна в вашем звонке.");
+        }
+        // Validate the replacement before changing the old subscription.
+        if (p.watching == next)
+            return;
+        if (p.video)
+            p.video->discardVideo(0, 2);
+        p.out.discardScreenAudio();
+        p.watching = next;
+        usersChanged();
+    }
+
     void changeVoice(Peer& p, const Json& cmd) {
-        int room = cmd.at("active").get<bool>() ? number(cmd, "room", -1) : 0;
-        if (room < -2 || (room > 0 && !db.isDM(room)))
-            throw UserError("Нет такой комнаты.");
-        if (room > 0)
+        const bool active = cmd.at("active").get<bool>();
+        const int room = active ? number(cmd, "room", -1) : 0;
+        if (room > 0) {
             check(p.id, room);
+            if (!db.isDM(room))
+                throw UserError("Нет такой комнаты.");
+        } else if (active) {
+            const auto rooms = db.voiceRooms();
+            if (std::none_of(rooms.begin(), rooms.end(),
+                             [&](const Json& item) { return item.at("id") == room; }))
+                throw UserError("Нет такой комнаты.");
+        }
         for (auto* other : peers)
             if (room && other != &p && other->id == p.id && other->room && !other->out.done())
                 throw UserError("Вы уже в звонке на другом устройстве.");
         bool muted = cmd.value("muted", false), deaf = cmd.value("deaf", false);
         bool camera = cmd.value("camera", false), screen = cmd.value("screen", false);
         bool screenHD = cmd.value("screenHD", false), screenVP8 = cmd.value("screenVP8", false);
+        const bool screenAudio = cmd.value("screenAudio", false) && room && screen && !deaf && p.videoReady();
         const bool ring = room > 0 && p.room != room;
         if (p.room != room) {
-            discardSentVideo(p);
-            if (p.video)
-                p.video->discardVideo();
+            leaveVideoRoom(p);
         } else {
+            if (!screenAudio)
+                stopScreenAudio(p);
+            if (deaf && !p.deaf)
+                p.out.discardScreenAudio();
             if (p.camera && !camera)
                 discardSentVideo(p, 1);
-            if (p.screen && (!screen || (p.screenVP8 && !screenVP8)))
+            if (p.screen && !screen)
+                clearAudience(p);
+            else if (p.screen && p.screenVP8 && !screenVP8)
                 discardSentVideo(p, 2);
             if (p.video && p.screenVP8 && !screenVP8)
                 p.video->discardVideo(0, 2);
@@ -185,6 +334,7 @@ class Krug {
         p.muted = room && (muted || deaf);
         p.camera = room && p.video && camera;
         p.screen = room && p.video && screen;
+        p.screenAudio = screenAudio;
         p.screenHD = room && screenHD;
         p.screenVP8 = room && screenVP8;
         usersChanged();
@@ -200,15 +350,23 @@ class Krug {
         int ch = number(cmd, "channel"), id = number(cmd, "id");
         if (type == "voice")
             return changeVoice(p, cmd);
-        if (type == "role") {
+        if (type == "watch") {
+            if (!cmd.contains("id") || id < 0)
+                throw UserError("Укажите участника для просмотра.");
+            return watch(p, id);
+        }
+        if (type == "ban") {
+            setBanned(p, id, cmd.at("banned").get<bool>());
+        } else if (type == "role") {
             if (role(p.id) != "owner")
                 throw UserError("Только владелец назначает роли.");
+            if (db.isBanned(id))
+                throw UserError("Сначала разблокируйте участника.");
             db.setRole(id, text(cmd, "role"));
             usersChanged();
-        } else if (type == "create") {
-            if (role(p.id) == "member")
-                throw UserError("Только администраторы создают каналы.");
-            channelsChanged(db.addChannel(text(cmd, "name")).at("id"), &p);
+        } else if (type == "create" || type == "createVoice" || type == "renameChannel" ||
+                   type == "deleteChannel") {
+            manageChannel(p, type, id, cmd);
         } else if (type == "dm") {
             channelsChanged(db.openDM(p.id, id).at("id"), &p);
         } else if (type == "history" || type == "search" || type == "pins") {
@@ -233,12 +391,8 @@ class Krug {
                 message(db.edit(p.id, id, text(cmd, "body")));
             else if (type == "delete") {
                 auto result = db.erase(p.id, id);
-                if (result["file"].is_object()) {
-                    std::error_code ec;
-                    fs::remove(directory + "/" + text(result["file"], "id"), ec);
-                    if (ec)
-                        std::cerr << "Attachment removal failed: " << ec.message() << '\n';
-                }
+                if (result["file"].is_object())
+                    removeAttachment(text(result["file"], "id"));
                 broadcast(ch, {{"type", "deleted"}, {"channel", ch}, {"id", id}});
             } else if (type == "react") {
                 static const std::set<string> emoji = {"👍", "❤️",  "😂", "🔥", "🎉",
@@ -281,6 +435,8 @@ class Krug {
         using Frame = VideoQueue::Frame;
         Frame encoding = Frame::Jpeg;
         int kind = 0;
+        // 20 ms of 48 kHz stereo s16le, separate from 960-byte microphone PCM.
+        const bool screenAudio = !video && frame.size() == 3844 && frame.compare(0, 4, "KSA1") == 0;
         if (video) {
             if (frame.size() < 4 || frame.size() > 1024 * 1024)
                 return;
@@ -301,6 +457,10 @@ class Krug {
             } else {
                 return;
             }
+        } else if (screenAudio) {
+            if (!sender.screenAudio || !sender.screen || sender.deaf || !sender.videoReady() ||
+                !sender.screenAudioFrames.allow(75))
+                return;
         } else if (sender.muted || frame.size() != 960 || !sender.audio.allow(85))
             return;
         frame.insert(0, 4, '\0');
@@ -311,10 +471,15 @@ class Krug {
         for (auto* target : peers)
             if (target->room == sender.room && target != &sender) {
                 if (video) {
-                    if (target->video && (encoding == Frame::Jpeg || target->screenVP8))
+                    if (target->video && (kind != 2 || target->watching == &sender) &&
+                        (encoding == Frame::Jpeg || target->screenVP8))
                         target->video->pushVideo(sender.id, kind, packet, encoding);
-                } else if (!target->deaf)
-                    target->out.push(frame, true);
+                } else if (!target->deaf) {
+                    if (!screenAudio)
+                        target->out.push(frame, ChatQueue::Kind::Voice);
+                    else if (target->watching == &sender && target->videoReady())
+                        target->out.push(frame, ChatQueue::Kind::ScreenAudio);
+                }
             }
     }
 
@@ -331,9 +496,12 @@ class Krug {
                 peers.insert(&p);
                 p.send({{"type", "hello"},
                         {"me", p.id},
-                        {"users", presence(p.id)},
+                        {"users", presence(p)},
+                        {"screenWatch", true},
+                        {"screenAudio", true},
                         {"name", name},
                         {"channels", db.channelsFor(p.id)},
+                        {"voiceRooms", db.voiceRooms()},
                         {"videoKey", p.videoKey}});
                 usersChanged();
             }
@@ -360,10 +528,8 @@ class Krug {
             std::cerr << "Chat: " << e.what() << '\n';
         }
         Guard lock(mutex);
-        discardSentVideo(p);
+        disconnectVideo(p);
         peers.erase(&p);
-        if (p.video)
-            p.video->stop();
         usersChanged();
     }
 
@@ -387,8 +553,10 @@ class Krug {
             auto* p = lookup();
             if (!p || p->out.done())
                 return;
-            if (p->video)
-                p->video->stop();
+            if (p->video) {
+                disconnectVideo(*p);
+                usersChanged();
+            }
             out.push("ready");
             p->video = &out;
         }
@@ -412,12 +580,8 @@ class Krug {
         Guard lock(mutex);
         auto* p = lookup();
         if (p && p->video == &out) {
-            p->video = nullptr;
-            if (p->camera || p->screen) {
-                discardSentVideo(*p);
-                p->camera = p->screen = false;
-                usersChanged();
-            }
+            disconnectVideo(*p);
+            usersChanged();
         }
     }
 
@@ -454,6 +618,9 @@ class Krug {
         // Another registration could have created the owner during PBKDF2.
         if (create && registrationClosed())
             return fail(res, 403, "Регистрация на сервере закрыта.");
+        // A ban may have been issued while checking the password outside the lock.
+        if (!create && db.isBanned(credentials.first))
+            return fail(res, 403, "Вход на сервер заблокирован.");
         int uid = create ? db.addUser(user, hash) : credentials.first;
         db.saveSession(uid, identity::digest(token), now() + expiry);
         if (create)
@@ -611,12 +778,14 @@ class Krug {
             Guard lock(mutex);
             auto sid = session(req);
             db.revokeSession(sid);
+            bool changed = false;
             for (auto* p : peers)
                 if (p->sessionId == sid) {
-                    p->out.stop();
-                    if (p->video)
-                        p->video->stop();
+                    disconnectPeer(*p);
+                    changed = true;
                 }
+            if (changed)
+                usersChanged();
             res.set_header("Set-Cookie", "krug_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
             answer(res, {{"ok", true}});
         });

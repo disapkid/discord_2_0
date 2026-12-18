@@ -24,8 +24,11 @@ class Media final : public QObject {
     void receiveAudio(const QByteArray& data);
     void receiveVideo(const QByteArray& data);
     void removePeer(int id, int kind = 0);
-    void setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8 = false);
+    void setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8 = false, bool hasViewers = true);
     void videoCongested();
+    void shareAudio(bool on);
+    void setStreamSource(int id);
+    void setStreamVolume(int percent);
     void setVideoBacklog(std::function<qint64()> queuedBytes);
     void clearViewers();
     void startCamera();
@@ -42,6 +45,7 @@ class Media final : public QObject {
     void stopped();
     void videoState(int kind, bool active);
     void screenSize(QSize resolution);
+    void shareAudioFailed(QString message);
     void screenRate(QSize resolution, int fps, bool vp8);
 
   private:

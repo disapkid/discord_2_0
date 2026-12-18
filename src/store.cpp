@@ -220,8 +220,10 @@ Store::Store(const std::string& path) {
                     OR (first_user IS NOT NULL AND second_user IS NOT NULL AND
                         first_user < second_user AND name IS NULL AND name_key IS NULL))
             );
-            INSERT OR IGNORE INTO channels(name, name_key)
-                VALUES ('общий','общий'), ('игры','игры'), ('музыка','музыка');
+            CREATE TABLE IF NOT EXISTS voice_rooms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 2147483647),
+                name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE
+            );
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id),
@@ -238,6 +240,8 @@ Store::Store(const std::string& path) {
             );
             CREATE INDEX IF NOT EXISTS channel_history ON messages(channel_id, id)
                 WHERE body IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS message_replies ON messages(reply)
+                WHERE reply IS NOT NULL;
             CREATE TABLE IF NOT EXISTS reactions (
                 message_id INTEGER NOT NULL REFERENCES messages(id),
                 emoji TEXT NOT NULL,
@@ -248,9 +252,46 @@ Store::Store(const std::string& path) {
               WHEN NEW.body IS NULL BEGIN
                 DELETE FROM reactions WHERE message_id=NEW.id;
             END;
-            COMMIT;
         )",
                                 nullptr, nullptr, nullptr));
+        if (!Statement(db_, "SELECT 1 FROM pragma_table_info('users') WHERE name='banned'").next())
+            Statement(db_,
+                      "ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0 CHECK(banned IN (0,1))")
+                .next();
+        // Versions through 1.1.0 used plain INTEGER PRIMARY KEYs. Persist the
+        // high-water marks without rebuilding the chat history or its foreign keys.
+        check(db_, sqlite3_exec(db_, R"(
+            CREATE TABLE IF NOT EXISTS sequences (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                channel INTEGER NOT NULL CHECK(channel BETWEEN 0 AND 2147483647),
+                message INTEGER NOT NULL CHECK(message BETWEEN 0 AND 2147483647)
+            );
+            CREATE TRIGGER IF NOT EXISTS advance_channel AFTER INSERT ON channels BEGIN
+                UPDATE sequences SET channel=MAX(channel,NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS advance_message AFTER INSERT ON messages BEGIN
+                UPDATE sequences SET message=MAX(message,NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS revoke_on_ban AFTER UPDATE OF banned ON users
+              WHEN NEW.banned=1 BEGIN
+                DELETE FROM sessions WHERE user_id=NEW.id;
+            END;
+            INSERT OR IGNORE INTO sequences VALUES (
+                1, COALESCE((SELECT MAX(id) FROM channels),0), COALESCE((SELECT MAX(id) FROM messages),0)
+            );
+        )",
+                                nullptr, nullptr, nullptr));
+        // Seed both kinds of channels only on the first migration, including an
+        // upgrade from 1.1.0 where the three text channels are already present.
+        if (sqlite3_changes(db_))
+            check(db_, sqlite3_exec(db_, R"(
+                INSERT OR IGNORE INTO channels(name, name_key)
+                    VALUES ('общий','общий'), ('игры','игры'), ('музыка','музыка');
+                INSERT INTO voice_rooms(name, name_key)
+                    VALUES ('Гостиная','гостиная'), ('В игре','в игре');
+            )",
+                                    nullptr, nullptr, nullptr));
+        Statement(db_, "COMMIT").next();
     } catch (...) {
         sqlite3_close(db_);
         throw;
@@ -263,9 +304,12 @@ Store::~Store() {
 
 Json Store::users() {
     Json result = Json::array();
-    Statement query(db_, "SELECT id, name, role FROM users ORDER BY id");
+    Statement query(db_, "SELECT id, name, role, banned FROM users ORDER BY id");
     while (query.next())
-        result.push_back({{"id", query.number(0)}, {"name", query.text(1)}, {"role", query.text(2)}});
+        result.push_back({{"id", query.number(0)},
+                          {"name", query.text(1)},
+                          {"role", query.text(2)},
+                          {"banned", query.number(3) != 0}});
     return result;
 }
 
@@ -287,9 +331,19 @@ int Store::addUser(const std::string& name, const std::string& hash) {
 void Store::setRole(int user, const std::string& role) {
     if (role != "admin" && role != "member")
         throw UserError("Недопустимая роль");
-    Statement(db_, "UPDATE users SET role=? WHERE id=? AND role<>'owner'", role, user).next();
+    Statement(db_, "UPDATE users SET role=? WHERE id=? AND role<>'owner' AND banned=0", role, user).next();
     if (!sqlite3_changes(db_))
         throw UserError("Изменить роль этого участника нельзя");
+}
+
+void Store::setBanned(int user, bool banned) {
+    Statement(db_, "UPDATE users SET banned=? WHERE id=? AND role<>'owner'", banned, user).next();
+    if (!sqlite3_changes(db_))
+        throw UserError("Изменить блокировку этого участника нельзя");
+}
+
+bool Store::isBanned(int user) {
+    return Statement(db_, "SELECT 1 FROM users WHERE id=? AND banned=1", user).next();
 }
 
 std::pair<int, std::string> Store::credentials(const std::string& name) {
@@ -300,12 +354,20 @@ std::pair<int, std::string> Store::credentials(const std::string& name) {
 }
 
 void Store::saveSession(int user, const std::string& digest, std::int64_t expires) {
-    Statement(db_, "INSERT INTO sessions(user_id, digest, expires) VALUES(?,?,?)", user, digest, expires)
+    Statement(
+        db_,
+        "INSERT INTO sessions(user_id, digest, expires) SELECT id,?,? FROM users WHERE id=? AND banned=0",
+        digest, expires, user)
         .next();
+    if (!sqlite3_changes(db_))
+        throw UserError("Доступ к серверу заблокирован");
 }
 
 int Store::lookupSession(const std::string& digest, std::int64_t now) {
-    Statement query(db_, "SELECT user_id FROM sessions WHERE digest=? AND expires>?", digest, now);
+    Statement query(db_,
+                    "SELECT user_id FROM sessions JOIN users ON users.id=user_id WHERE digest=? AND "
+                    "expires>? AND banned=0",
+                    digest, now);
     return query.next() ? query.number(0) : 0;
 }
 
@@ -345,15 +407,82 @@ Json Store::addChannel(const std::string& name) {
         throw UserError("Такой канал уже есть");
     if (Statement(db_, "SELECT 1 FROM channels WHERE first_user IS NULL LIMIT 1 OFFSET 23").next())
         throw UserError("На сервере уже 24 канала");
-    Statement(db_, "INSERT INTO channels(name, name_key) VALUES(?,?)", name, key).next();
+    Statement(db_, "INSERT INTO channels(id,name,name_key) SELECT channel+1,?,? FROM sequences", name, key)
+        .next();
     return {{"id", sqlite3_last_insert_rowid(db_)}, {"name", name}, {"last", 0}};
+}
+
+Json Store::voiceRooms() {
+    Json rooms = Json::array();
+    Statement query(db_, "SELECT -id,name FROM voice_rooms ORDER BY voice_rooms.id");
+    while (query.next())
+        rooms.push_back({{"id", query.number(0)}, {"name", query.text(1)}});
+    return rooms;
+}
+
+Json Store::addVoiceRoom(const std::string& name) {
+    const auto key = nameKey(name);
+    if (Statement(db_, "SELECT 1 FROM voice_rooms WHERE name_key=?", key).next())
+        throw UserError("Такой голосовой канал уже есть");
+    if (Statement(db_, "SELECT 1 FROM voice_rooms LIMIT 1 OFFSET 23").next())
+        throw UserError("На сервере уже 24 голосовых канала");
+    Statement(db_, "INSERT INTO voice_rooms(name,name_key) VALUES(?,?)", name, key).next();
+    return {{"id", -sqlite3_last_insert_rowid(db_)}, {"name", name}};
+}
+
+void Store::renameChannel(int id, const std::string& name) {
+    const auto key = nameKey(name);
+    const auto duplicate = id < 0 ? "SELECT 1 FROM voice_rooms WHERE name_key=? AND id<>-?"
+                                  : "SELECT 1 FROM channels WHERE name_key=? AND id<>?";
+    if (Statement(db_, duplicate, key, id).next())
+        throw UserError("Такой канал уже есть");
+    const auto update = id < 0 ? "UPDATE voice_rooms SET name=?,name_key=? WHERE id=-?"
+                               : "UPDATE channels SET name=?,name_key=? WHERE id=? AND first_user IS NULL";
+    Statement(db_, update, name, key, id).next();
+    if (!sqlite3_changes(db_))
+        throw UserError("Канал не найден");
+}
+
+Json Store::deleteChannel(int id) {
+    Json files = Json::array();
+    if (id < 0) {
+        Statement(db_, "DELETE FROM voice_rooms WHERE id=-?", id).next();
+        if (!sqlite3_changes(db_))
+            throw UserError("Канал не найден");
+        return files;
+    }
+
+    Statement(db_, "BEGIN IMMEDIATE").next();
+    try {
+        if (isDM(id))
+            throw UserError("Личную переписку нельзя удалить как канал");
+        if (!Statement(db_, "SELECT 1 FROM channels WHERE first_user IS NULL AND id<>?", id).next())
+            throw UserError("Нужен хотя бы один текстовый канал");
+        Statement query(
+            db_, "SELECT file_id FROM messages WHERE channel_id=? AND file_id IS NOT NULL ORDER BY id", id);
+        while (query.next())
+            files.push_back(query.text(0));
+        Statement(
+            db_, "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE channel_id=?)", id)
+            .next();
+        Statement(db_, "DELETE FROM messages WHERE channel_id=?", id).next();
+        Statement(db_, "DELETE FROM channels WHERE id=?", id).next();
+        Statement(db_, "COMMIT").next();
+    } catch (...) {
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+    return files;
 }
 
 Json Store::openDM(int user, int peer) {
     if (!Statement(db_, "SELECT 1 FROM users WHERE id IN (?,?) LIMIT 1 OFFSET 1", user, peer).next())
         throw UserError("Выберите другого участника");
     const auto [low, high] = std::minmax(user, peer);
-    Statement(db_, "INSERT OR IGNORE INTO channels(first_user, second_user) VALUES(?,?)", low, high).next();
+    Statement(db_,
+              "INSERT OR IGNORE INTO channels(id,first_user,second_user) SELECT channel+1,?,? FROM sequences",
+              low, high)
+        .next();
     for (const auto& channel : channelsFor(user)) {
         if (channel.value("peer", 0) == peer)
             return channel;
@@ -363,7 +492,7 @@ Json Store::openDM(int user, int peer) {
 
 bool Store::canRead(int user, int channel) {
     return Statement(db_, R"(
-        SELECT 1 FROM channels WHERE id=?1 AND EXISTS(SELECT 1 FROM users WHERE id=?2)
+        SELECT 1 FROM channels WHERE id=?1 AND EXISTS(SELECT 1 FROM users WHERE id=?2 AND banned=0)
             AND (first_user IS NULL OR ?2 IN (first_user, second_user))
     )",
                      channel, user)
@@ -448,8 +577,8 @@ Json Store::post(int user, int channel, const std::string& body, const std::stri
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
     Statement(db_, R"(
-        INSERT INTO messages(user_id, channel_id, body, nonce, reply, created_ms, file_id, file_json)
-        VALUES(?,?,?,?,NULLIF(?,0),?,NULLIF(?,''),NULLIF(?,''))
+        INSERT INTO messages(id, user_id, channel_id, body, nonce, reply, created_ms, file_id, file_json)
+        SELECT message+1,?,?,?,?,NULLIF(?,0),?,NULLIF(?,''),NULLIF(?,'') FROM sequences
     )",
               user, channel, body, nonce, reply, ms, fileId, file.is_null() ? "" : file.dump())
         .next();

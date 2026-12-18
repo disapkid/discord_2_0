@@ -2,7 +2,7 @@
 # Launch only as the current user. Elevation applies to pacman alone.
 set -u
 cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
-package='krug-desktop-1.1.0-1-x86_64.pkg.tar.zst'
+package='krug-desktop-1.1.1-1-x86_64.pkg.tar.zst'
 client='portable/krug-desktop'
 
 finish() {
@@ -50,7 +50,7 @@ case "$choice" in
         "./$client" && exit 0
         printf '\nКлиент завершился с ошибкой. Проверьте вывод выше.\n'
         printf 'Недостающие зависимости по данным pacman (если есть)\n'
-        pacman -T 'qt6-base>=6.12' qt6-svg qt6-websockets qt6-multimedia qt6-multimedia-ffmpeg qt6-wayland libvpx libyuv pipewire xdg-desktop-portal || true
+        pacman -T 'qt6-base>=6.12' qt6-svg qt6-websockets qt6-multimedia qt6-multimedia-ffmpeg qt6-wayland libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal || true
         finish 1 "Для установки с зависимостями выберите пункт 1 или выполните sudo pacman -U ./$package"
         ;;
     *) exit 0 ;;

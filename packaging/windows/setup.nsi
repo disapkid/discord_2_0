@@ -12,10 +12,10 @@ InstallDir "$LOCALAPPDATA\Programs\Krug"
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 ShowInstDetails nevershow
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.1.1.0"
 VIAddVersionKey "ProductName" "Круг"
-VIAddVersionKey "ProductVersion" "1.1.0"
-VIAddVersionKey "FileVersion" "1.1.0.0"
+VIAddVersionKey "ProductVersion" "1.1.1"
+VIAddVersionKey "FileVersion" "1.1.1.0"
 VIAddVersionKey "FileDescription" "Установка приложения «Круг»"
 VIAddVersionKey "LegalCopyright" "Круг"
 
@@ -51,7 +51,7 @@ Section
   CreateShortcut "$SMPROGRAMS\Круг.lnk" "$INSTDIR\Krug.exe"
   CreateShortcut "$DESKTOP\Круг.lnk" "$INSTDIR\Krug.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Круг"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "1.1.0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "1.1.1"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\Krug.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

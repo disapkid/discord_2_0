@@ -1089,6 +1089,20 @@ void MessagePane::State::submit() {
         return;
     auto& d = draft();
     const auto body = (d.edit ? d.editBody : d.body).trimmed();
+    // Only local submissions can invoke moderation. Never parse received messages.
+    static const QRegularExpression banCommand(
+        QStringLiteral(R"(^керсер\s*,?\s+забань нахуй этого долб[ао][её]ба[.!?]*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!d.edit && banCommand.match(body.simplified()).hasMatch()) {
+        d.body.clear();
+        d.nonce.clear();
+        updateComposer(true);
+        if (moderator)
+            emit pane->banRequested();
+        else
+            emit pane->notice("Эта команда доступна владельцу и администраторам.");
+        return;
+    }
     if (body.toUcs4().size() > 2000) {
         emit pane->notice("В сообщении может быть до 2000 символов.");
         return;

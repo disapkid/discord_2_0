@@ -1,4 +1,6 @@
 #include "media.hpp"
+#include "desktop_audio.hpp"
+#include "noise_filter.hpp"
 #include "screen_encoder.hpp"
 #include "vp8.hpp"
 #include <deque>
@@ -111,11 +113,8 @@ struct Resampler {
     }
 };
 
-void appendSample(QByteArray& out, const QAudioFormat& format, float x) {
-    auto append = [&](auto value) {
-        for (int i = 0; i < format.channelCount(); ++i)
-            out.append(reinterpret_cast<const char*>(&value), sizeof(value));
-    };
+void appendComponent(QByteArray& out, const QAudioFormat& format, float x) {
+    auto append = [&](auto value) { out.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
     x = std::clamp(x, -1.0f, 1.0f);
     switch (format.sampleFormat()) {
     case QAudioFormat::UInt8:
@@ -134,6 +133,46 @@ void appendSample(QByteArray& out, const QAudioFormat& format, float x) {
         break;
     }
 }
+
+void appendSample(QByteArray& out, const QAudioFormat& format, float x) {
+    for (int i = 0; i < format.channelCount(); ++i)
+        appendComponent(out, format, x);
+}
+
+// The watched stream has its own short jitter buffer. It must not be fed to
+// speech detection or the microphone filter, even if the host also speaks.
+struct StreamAudio {
+    static constexpr int half = DesktopAudio::pcmBytes / 2;
+    int source = 0;
+    float gain = .8f;
+    QByteArray queue;
+    bool started = false;
+    qint64 playAt = 0;
+
+    void clear() {
+        started = false;
+        queue.clear();
+    }
+    void accept(const QByteArray& data, qint64 now) {
+        if (!source || gain == 0 || data.size() != DesktopAudio::pcmBytes + 8 ||
+            qFromLittleEndian<qint32>(data.constData()) != source ||
+            QByteArrayView(data).sliced(4, 4) != "KSA1")
+            return;
+        if (queue.isEmpty())
+            playAt = now + 40;
+        if (queue.size() >= 10 * half)
+            queue = queue.right(4 * half);
+        queue.append(data.constData() + 8, DesktopAudio::pcmBytes);
+    }
+    QByteArray take(qint64 now) {
+        if (queue.size() < half || (!started && now < playAt && queue.size() < 6 * half))
+            return {};
+        auto block = queue.left(half);
+        queue.remove(0, half);
+        started = !queue.isEmpty();
+        return block;
+    }
+};
 
 struct Talker {
     QByteArray queue;
@@ -201,10 +240,11 @@ struct Broadcast {
     screen::Encoder encoder;
     screen::VideoEncoder video;
     qint64 dueNs = 0, statsSince = -1;
+    quint64 audienceVersion = 0;
     int sentFrames = 0;
     bool forceKey = true, draining = false;
     std::atomic_bool wakePosted{false};
-    std::atomic_bool fresh{true};
+    std::atomic_bool fresh{false};
     QSize resolution;
     bool refresh = true, repeatFirst = false;
     qint64 lastEncoded = -1000;
@@ -231,7 +271,7 @@ struct Media::Impl {
     QThreadPool pool;
     quint64 generation = 0;
     bool listenOnly = false;
-    bool screenHD = false, screenConfirmed = false, screenVP8 = false;
+    bool screenHD = false, screenConfirmed = false, screenVP8 = false, screenHasViewers = false;
     int profile = screen::Auto, pressure = 0;
     qint64 lastCongestion = -5000, pressureChanged = -5000;
     bool joining = false, running = false, muted = false, deaf = false;
@@ -239,7 +279,10 @@ struct Media::Impl {
     QAudioSink* sink = nullptr;
     QPointer<QIODevice> microphone, speakers;
     QAudioFormat inputFormat, outputFormat;
-    Resampler down, up;
+    Resampler down, up, toFilter;
+    NoiseFilter noise;
+    StreamAudio stream;
+    std::unique_ptr<DesktopAudio> desktop;
     QByteArray raw, packet, pending;
     QHash<int, Talker> talkers;
     QHash<int, qint64> speakingUntil;
@@ -292,6 +335,8 @@ struct Media::Impl {
             fail("Устройства не поддерживают передачу звука.");
             return;
         }
+        if (!noise.enable(!listenOnly && QSettings().value("devices/noise", true).toBool()))
+            emit q->error("Не удалось включить шумоподавление.");
         if (!listenOnly)
             source = new QAudioSource(mic, inputFormat, q);
         sink = new QAudioSink(output, outputFormat, q);
@@ -321,7 +366,8 @@ struct Media::Impl {
     void resetMic() {
         raw.clear();
         packet.clear();
-        down = {};
+        down = toFilter = {};
+        noise.reset();
         if (microphone)
             microphone->readAll();
         silence(0);
@@ -342,7 +388,7 @@ struct Media::Impl {
             value /= inputFormat.channelCount();
             if (!std::isfinite(value))
                 value = 0;
-            down.push(value, inputFormat.sampleRate(), rate, [this](float sample) {
+            auto transmit = [this](float sample) {
                 const auto pcm = qToLittleEndian(qint16(std::clamp(sample, -1.0f, 1.0f) * 32767));
                 packet.append(reinterpret_cast<const char*>(&pcm), 2);
                 if (packet.size() != packetSize)
@@ -355,7 +401,14 @@ struct Media::Impl {
                 if (power > (packetSize / 2) * 600 * 600)
                     mark(0);
                 emit q->audioOut(std::exchange(packet, {}));
-            });
+            };
+            if (noise.enabled()) {
+                toFilter.push(value, inputFormat.sampleRate(), 48000, [&](float s) {
+                    noise.push(s, [&](float filtered) { down.push(filtered, 48000, rate, transmit); });
+                });
+            } else {
+                down.push(value, inputFormat.sampleRate(), rate, transmit);
+            }
             if (!running || muted || deaf)
                 return;
         }
@@ -372,9 +425,23 @@ struct Media::Impl {
         for (int id : loud)
             mark(id);
         pending.reserve(outputFormat.bytesForDuration(11000));
+        const auto audio = stream.take(now);
+        int index = 0;
         for (int value : samples) {
-            up.push(std::clamp(value / 32768.0f, -1.0f, 1.0f), rate, outputFormat.sampleRate(),
-                    [this](float x) { appendSample(pending, outputFormat, x); });
+            up.push(std::clamp(value / 32768.0f, -1.0f, 1.0f), rate, outputFormat.sampleRate(), [&](float x) {
+                if (audio.isEmpty())
+                    return appendSample(pending, outputFormat, x);
+                const int at = std::min(479, index++ * 48000 / outputFormat.sampleRate());
+                const auto* pair = audio.constData() + at * 4;
+                const float l = stream.gain * qFromLittleEndian<qint16>(pair) / 32768.f;
+                const float r = stream.gain * qFromLittleEndian<qint16>(pair + 2) / 32768.f;
+                if (outputFormat.channelCount() == 1)
+                    appendSample(pending, outputFormat, x + (l + r) * .5f);
+                else {
+                    appendComponent(pending, outputFormat, x + l);
+                    appendComponent(pending, outputFormat, x + r);
+                }
+            });
         }
     }
 
@@ -409,6 +476,19 @@ struct Media::Impl {
             collect();
         if (!running)
             return;
+        if (desktop) {
+            const auto issue = desktop->takeError();
+            if (!issue.isEmpty()) {
+                desktop.reset();
+                emit q->shareAudioFailed(issue);
+            } else if (screenReady() && !deaf) {
+                auto audio = desktop->takePacket();
+                if (!audio.isEmpty())
+                    emit q->audioOut(audio);
+            }
+        }
+        if (!running)
+            return;
         play();
         const auto now = clock.elapsed();
         for (int id : speakingUntil.keys())
@@ -441,8 +521,8 @@ struct Media::Impl {
             connect(
                 cast->sink, &QVideoSink::videoFrameChanged, cast->sink,
                 [this, owner = q, cast] {
-                    cast->fresh.store(true);
-                    if (cast->wakePosted.exchange(true))
+                    // While nobody watches, the sink keeps only its newest frame.
+                    if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
                         return;
                     QMetaObject::invokeMethod(
                         owner,
@@ -514,6 +594,16 @@ struct Media::Impl {
     }
 
     bool liveMode() const { return profile == screen::FullHD60 && screenHD && screenVP8; }
+    bool screenReady() const { return screenConfirmed && screenHasViewers; }
+
+    void refreshScreen(const std::shared_ptr<Broadcast>& cast) {
+        if (!running || !screenReady() || !cast->sink || cast->busy)
+            return;
+        if (liveMode())
+            pumpScreen();
+        else
+            capture(screenKind, cast, clock.elapsed());
+    }
 
     void notePressure(qint64 now) {
         if (now - pressureChanged >= 350) {
@@ -528,7 +618,7 @@ struct Media::Impl {
         if (!running || !liveMode() || !cast || !cast->sink || cast->busy)
             return;
         const auto now = clock.elapsed();
-        if (cast->announced && !screenConfirmed)
+        if (cast->announced && !screenReady())
             return;
         if (!cast->refresh && !cast->fresh.load() && now - cast->lastSent < 1000)
             return;
@@ -572,16 +662,17 @@ struct Media::Impl {
         cast->busy = true;
         const bool key = cast->refresh || cast->forceKey || now - cast->lastSent >= 1000;
         cast->refresh = cast->forceKey = false;
-        pool.start([this, cast, frame, now, key, load = pressure] {
+        pool.start([this, cast, frame, now, key, load = pressure, version = cast->audienceVersion] {
             auto packet = cast->video.encode(frame.toImage(), now, load, key);
             QMetaObject::invokeMethod(
                 q,
-                [this, cast, packet = std::move(packet), now] {
+                [this, cast, packet = std::move(packet), now, version] {
                     if (broadcasts.value(screenKind) != cast)
                         return;
                     cast->busy = false;
-                    if (!liveMode() || !screenConfirmed) {
-                        cast->forceKey = true;
+                    if (version != cast->audienceVersion || !liveMode() || !screenReady()) {
+                        cast->refresh = cast->forceKey = true;
+                        refreshScreen(cast);
                         return;
                     }
                     if (packet.isEmpty()) {
@@ -598,7 +689,8 @@ struct Media::Impl {
                     cast->deadline = now + 10000;
                     cast->lastSent = now;
                     reportScreen(cast, now, QSize(1920, 1080), true);
-                    if (broadcasts.value(screenKind) == cast)
+                    if (broadcasts.value(screenKind) == cast && version == cast->audienceVersion &&
+                        screenReady())
                         emit q->videoOut(packet);
                     pumpScreen();
                 },
@@ -625,6 +717,8 @@ struct Media::Impl {
     }
 
     void capture(int kind, const std::shared_ptr<Broadcast>& cast, qint64 now) {
+        if (cast->busy || (kind == screenKind && cast->announced && !screenReady()))
+            return;
         const auto frame = cast->sink->videoFrame();
         if (!frame.isValid()) {
             if (now >= cast->deadline)
@@ -632,6 +726,12 @@ struct Media::Impl {
             return;
         }
         if (kind == screenKind) {
+            // A valid source must be discoverable before anyone can subscribe.
+            if (!cast->announced) {
+                cast->announced = true;
+                emit q->videoState(kind, true);
+                return;
+            }
             if (pressure && now - lastCongestion > 2500) {
                 --pressure;
                 lastCongestion = now;
@@ -644,7 +744,8 @@ struct Media::Impl {
         cast->lastEncoded = now;
         cast->busy = true;
         // A single worker owns this source's encoder. Never enqueue stale frames.
-        pool.start([this, kind, cast, frame, now, preset = profile, hd = screenHD, load = pressure] {
+        const auto version = cast->audienceVersion;
+        pool.start([this, kind, cast, frame, now, version, preset = profile, hd = screenHD, load = pressure] {
             auto image = frame.toImage();
             screen::Result encoded;
             if (kind == screenKind) {
@@ -658,13 +759,15 @@ struct Media::Impl {
             }
             QMetaObject::invokeMethod(
                 q,
-                [this, kind, cast, image, encoded, now, hd, preset] {
+                [this, kind, cast, image, encoded, now, hd, preset, version] {
                     if (broadcasts.value(kind) != cast)
                         return;
                     cast->busy = false;
-                    if (kind == screenKind && (screenHD != hd || preset != profile || liveMode())) {
+                    if (kind == screenKind && (version != cast->audienceVersion || !screenReady() ||
+                                               screenHD != hd || preset != profile || liveMode())) {
                         cast->refresh = true;
                         cast->next = 0;
+                        refreshScreen(cast);
                         return;
                     }
                     if (encoded.packet.isEmpty()) {
@@ -679,17 +782,13 @@ struct Media::Impl {
                     if (now - cast->next >= timer.interval())
                         cast->next = now;
                     cast->next += encoded.interval;
-                    if (!cast->announced) {
+                    if (kind == cameraKind && !cast->announced) {
                         cast->announced = true;
                         emit q->videoState(kind, true);
                     }
                     if (broadcasts.value(kind) != cast)
                         return;
                     if (kind == screenKind) {
-                        // Wait for the voice-state echo on /ws before sending on /video.
-                        // An early first frame would otherwise be discarded by the server.
-                        if (!screenConfirmed)
-                            return;
                         const int repeatDelay = cast->repeatFirst ? 280 : 1500;
                         if (encoded.duplicate && !cast->refresh && now - cast->lastSent < repeatDelay)
                             return;
@@ -702,7 +801,8 @@ struct Media::Impl {
                     } else {
                         emit q->frame(0, kind, image);
                     }
-                    if (broadcasts.value(kind) == cast)
+                    if (broadcasts.value(kind) == cast &&
+                        (kind != screenKind || (version == cast->audienceVersion && screenReady())))
                         emit q->videoOut(encoded.packet);
                 },
                 Qt::QueuedConnection);
@@ -781,6 +881,9 @@ void Media::stop() {
     stopVideo(cameraKind);
     stopVideo(screenKind);
     d->viewers.clear();
+    d->desktop.reset();
+    d->stream.clear();
+    d->stream.source = 0;
     d->pool.clear();
     if (auto mic = std::exchange(d->source, nullptr)) {
         mic->stop();
@@ -795,7 +898,7 @@ void Media::stop() {
     d->up = {};
     d->pending.clear();
     d->muted = d->deaf = false;
-    d->screenVP8 = d->screenHD = d->screenConfirmed = false;
+    d->screenVP8 = d->screenHD = d->screenConfirmed = d->screenHasViewers = false;
     d->talkers.clear();
     for (int id : d->speakingUntil.keys())
         d->silence(id);
@@ -814,6 +917,9 @@ void Media::setDeaf(bool deaf) {
     if (deaf == d->deaf)
         return;
     d->deaf = deaf;
+    d->stream.clear();
+    if (deaf)
+        d->desktop.reset();
     d->resetMic();
     d->talkers.clear();
     d->pending.clear();
@@ -823,11 +929,33 @@ void Media::setDeaf(bool deaf) {
 }
 
 void Media::receiveAudio(const QByteArray& data) {
-    if (!d->running || d->deaf || data.size() != packetSize + 4)
+    if (!d->running || d->deaf)
         return;
+    if (data.size() != packetSize + 4)
+        return d->stream.accept(data, d->clock.elapsed());
     const int id = qFromLittleEndian<qint32>(data.constData());
     if (id > 0 && (d->talkers.size() < 16 || d->talkers.contains(id)))
         d->talkers[id].accept(data.constData() + 4, d->clock.elapsed());
+}
+
+void Media::shareAudio(bool on) {
+    if (!on || !d->running || !d->screenReady() || d->deaf) {
+        d->desktop.reset();
+    } else if (!d->desktop) {
+        d->desktop = std::make_unique<DesktopAudio>();
+        d->desktop->start();
+    }
+}
+void Media::setStreamSource(int id) {
+    if (d->stream.source == id)
+        return;
+    d->stream.clear();
+    d->stream.source = id;
+}
+void Media::setStreamVolume(int percent) {
+    d->stream.gain = std::clamp(percent, 0, 100) / 100.f;
+    if (!d->stream.gain)
+        d->stream.clear();
 }
 
 void Media::receiveVideo(const QByteArray& data) {
@@ -888,21 +1016,33 @@ void Media::startCamera() {
     d->openCamera(cast);
 }
 
-void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8) {
+void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8, bool hasViewers) {
     auto cast = d->broadcasts.value(screenKind);
     confirmed = confirmed && cast && cast->announced;
-    if (cast &&
-        (hd != d->screenHD || vp8 != d->screenVP8 || newViewer || (confirmed && !d->screenConfirmed))) {
-        cast->forceKey = true;
-        cast->dueNs = 0;
-        cast->refresh = true;
-        cast->next = 0;
-    }
+    const bool refresh = hd != d->screenHD || vp8 != d->screenVP8 || newViewer ||
+                         confirmed != d->screenConfirmed || hasViewers != d->screenHasViewers;
     d->screenVP8 = vp8;
     d->screenHD = hd;
     d->screenConfirmed = confirmed;
-    if (confirmed && d->liveMode())
-        d->pumpScreen();
+    d->screenHasViewers = hasViewers;
+    if (!cast || !refresh)
+        return;
+    // A viewer can leave and rejoin while the worker is encoding a frame.
+    // Invalidate that result even if the new audience has identical capabilities.
+    ++cast->audienceVersion;
+    d->screenWake.stop();
+    cast->forceKey = cast->refresh = true;
+    cast->dueNs = cast->next = 0;
+    cast->draining = false;
+    if (!d->screenReady()) {
+        d->desktop.reset();
+        cast->statsSince = -1;
+        cast->sentFrames = 0;
+        cast->resolution = {};
+        return;
+    }
+    cast->deadline = d->clock.elapsed() + 10000;
+    d->refreshScreen(cast);
 }
 
 void Media::videoCongested() {
@@ -1022,8 +1162,11 @@ void Media::stopVideo(int kind) {
     auto cast = d->broadcasts.take(kind);
     if (!cast)
         return;
-    if (kind == screenKind)
+    if (kind == screenKind) {
+        d->screenWake.stop();
+        d->desktop.reset();
         d->screenConfirmed = false;
+    }
     if (cast->picker)
         cast->picker->reject();
     if (auto session = cast->session) {
@@ -1077,6 +1220,12 @@ void Media::settings(QWidget* parent) {
     guide->setWordWrap(true);
     guide->setStyleSheet("color:#a5a7b5");
     form.addRow(guide);
+    auto noise = new QCheckBox("Шумоподавление микрофона");
+    noise->setObjectName("noiseSuppression");
+    noise->setToolTip(
+        "RNNoise обрабатывает голос на вашем компьютере. Звук демонстрации передаётся отдельно.");
+    noise->setChecked(prefs.value("devices/noise", true).toBool());
+    form.addRow(noise);
     auto listen = new QCheckBox("Входить без микрофона");
     listen->setChecked(prefs.value("devices/listenOnly", false).toBool());
     mic->setDisabled(listen->isChecked());
@@ -1102,6 +1251,12 @@ void Media::settings(QWidget* parent) {
     prefs.setValue("devices/camera", camera->currentData());
     prefs.setValue("devices/listenOnly", listen->isChecked());
     prefs.setValue("devices/volume", volume->value());
+    prefs.setValue("devices/noise", noise->isChecked());
+    if (d->running && !d->listenOnly && noise->isChecked() != d->noise.enabled()) {
+        d->resetMic();
+        if (!d->noise.enable(noise->isChecked()))
+            emit error("Не удалось включить шумоподавление.");
+    }
     d->profile = quality->currentIndex();
     prefs.setValue("screen/profile", d->profile);
     if (auto cast = d->broadcasts.value(screenKind)) {

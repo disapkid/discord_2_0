@@ -1,0 +1,197 @@
+// Integration test against an empty loopback server. Substitute the devices only.
+#include "media.cpp"
+#include "window.cpp"
+#include <QTest>
+#include <iostream>
+#include <stdexcept>
+
+struct MediaTest {
+    static void enable(Media& m) {
+        m.d->running = true;
+        emit m.started();
+    }
+    static void share(Media& m, QColor color) {
+        m.d->profile = screen::FullHD60;
+        auto cast = m.d->prepare(screenKind);
+        if (!cast)
+            throw std::runtime_error("Screen not available");
+        m.d->createSession(cast);
+        QImage image(1920, 1080, QImage::Format_RGB32);
+        image.fill(color);
+        cast->sink->setVideoFrame(QVideoFrame(image));
+        m.d->pumpScreen();
+    }
+    static bool silent(Media& m) { return m.d->stream.queue.isEmpty(); }
+    static bool idle(Media& m) { return m.d->viewers.isEmpty() && silent(m) && !m.d->stream.source; }
+};
+
+namespace {
+void require(bool ok, const char* why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+template <class F> void until(F check, const char* why) {
+    require(QTest::qWaitFor(check, 8000), why);
+}
+
+struct WatchTest {
+    static void run(const QString& url, const QString& invite) {
+        Window w, first, second;
+        w.show();
+        auto login = [&](Window& win, QString name) {
+            win.net.login(url, name, QUuid::createUuid().toString(), invite);
+            until([&] { return win.me && win.mediaReady && win.screenWatch && win.screenAudio; },
+                  "Login / handshake");
+            win.pending = -1;
+            MediaTest::enable(win.media);
+            until([&] { return win.user(win.me)["room"].toInt() == -1; }, "Voice join");
+        };
+        login(w, "Иван");
+        login(first, "Катя");
+        login(second, "Миша");
+        auto click = [&](Window& host) {
+            QPushButton* button = nullptr;
+            until(
+                [&] {
+                    for (auto* b : w.findChildren<QPushButton*>("watchStream"))
+                        if (b->isVisible() && b->isEnabled() &&
+                            b->accessibleName().contains(w.user(host.me)["name"].toString())) {
+                            button = b;
+                            return true;
+                        }
+                    return false;
+                },
+                "No visible watch button");
+            button->click();
+        };
+        auto joined = [&](Window& host) {
+            return w.watching == host.me && w.tiles.size() == 1 &&
+                   w.tiles.contains(qint64(host.me) * 3 + 2) && w.watchBar->isVisible() &&
+                   !w.watchTimer.isActive();
+        };
+        auto screenshot = [&](QWidget* view, const QString& name) {
+            const auto directory = qEnvironmentVariable("KRUG_UI_TEST_DIR");
+            if (directory.isEmpty())
+                return;
+            QTest::qWait(100);
+            require(view->grab().save(QDir(directory).filePath(name + ".png")), "UI snapshot");
+        };
+        MediaTest::share(first.media, QColor("#254f7e"));
+        MediaTest::share(second.media, QColor("#4c346f"));
+        until([&] { return w.activeScreen(first.me) && w.activeScreen(second.me); }, "Discover live streams");
+        require(!w.watching && w.videoBox->isHidden() && w.watchBar->isHidden() && MediaTest::idle(w.media),
+                "Automatically opened screen");
+        screenshot(&w, "room");
+        click(first);
+        until([&] { return joined(first); }, "Watch first");
+        require(!first.sendSound->isChecked() && !w.streamVolume->isVisible(), "Audio must be opt-in");
+        // Mark a synthetic source as audible without opening a native loopback device.
+        require(first.net.send({{"type", "voice"},
+                                {"room", -1},
+                                {"active", true},
+                                {"screen", true},
+                                {"screenAudio", true},
+                                {"screenHD", true},
+                                {"screenVP8", true}}),
+                "Sound announcement");
+        until([&] { return w.streamVolume->isVisible(); }, "Sound controls");
+        first.net.sendAudio(QByteArray("KSA1") + QByteArray(DesktopAudio::pcmBytes, 'x'));
+        until([&] { return !MediaTest::silent(w.media); }, "Stream sound");
+        screenshot(&w, "view");
+        w.streamMute->click();
+        require(!w.streamVolume->value() && MediaTest::silent(w.media), "Stream mute");
+        w.streamMute->click();
+        click(second);
+        until([&] { return joined(second); }, "Switch stream");
+        require(!w.streamVolume->isVisible() && MediaTest::silent(w.media), "Old sound after switch");
+        w.findChild<QPushButton*>("stopWatching")->click();
+        until([&] { return second.user(second.me)["screenViewers"].toArray().isEmpty(); }, "Stop relay");
+        emit w.media.frame(second.me, 2, QImage(8, 8, QImage::Format_RGB32));
+        require(w.room == -1 && w.videoBox->isHidden() && w.watchBar->isHidden() && MediaTest::idle(w.media),
+                "Watch exit must release the stream and keep voice");
+        click(second);
+        until([&] { return joined(second); }, "Rewatch still screen");
+        second.media.stopVideo(2);
+        until([&] { return !w.watching && w.videoBox->isHidden(); }, "Host stopped");
+        MediaTest::share(second.media, Qt::black);
+        until([&] { return w.activeScreen(second.me); }, "Restart");
+        require(!w.watching && MediaTest::idle(w.media), "Restart must require consent");
+
+        auto input = w.pane->findChild<QPlainTextEdit*>("messageInput");
+        input->setPlainText("Керсер, забань нахуй этого долбаеба");
+        QTest::keyClick(input, Qt::Key_Return);
+        auto picker = w.findChild<QDialog*>("banPicker");
+        require(picker && picker->isVisible(), "Command did not open dialog");
+        auto next = picker->findChild<QPushButton*>("banConfirm");
+        auto list = picker->findChild<QListWidget*>();
+        require(!next->isEnabled() && list->count() == 2, "Missing permission filter");
+        list->setCurrentRow(0);
+        require(next->isEnabled(), "Explicit selection");
+        screenshot(picker, "picker");
+        QTimer::singleShot(0, picker->parentWidget(), [] {
+            if (auto dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                dialog->reject();
+        });
+        next->click();
+        const int target = first.me;
+        const int bystander = second.me;
+        until([&] { return !w.findChild<QDialog*>("banPicker"); }, "Dismiss picker");
+        require(!w.user(target)["banned"].toBool() && !w.user(bystander)["banned"].toBool(), "Cancelled ban");
+        input->setPlainText("Керсер, забань нахуй этого долбаеба");
+        QTest::keyClick(input, Qt::Key_Return);
+        picker = w.findChild<QDialog*>("banPicker");
+        require(picker && picker->isVisible(), "Reopen picker");
+        list = picker->findChild<QListWidget*>();
+        for (int i = 0; i < list->count(); ++i)
+            if (list->item(i)->data(Qt::UserRole).toInt() == target)
+                list->setCurrentRow(i);
+        bool confirmed = false;
+        QTimer::singleShot(0, &w, [&confirmed] {
+            auto dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            if (dialog->text().contains("Катя"))
+                for (auto button : dialog->buttons())
+                    if (dialog->buttonRole(button) == QMessageBox::DestructiveRole) {
+                        confirmed = true;
+                        button->click();
+                        return;
+                    }
+            dialog->reject();
+        });
+        picker->findChild<QPushButton*>("banConfirm")->click();
+        require(confirmed, "Confirm selected username");
+        until([&] { return w.user(target)["banned"].toBool() && !first.online; }, "Ban disconnect");
+        require(!w.user(bystander)["banned"].toBool() && second.online, "Bystander");
+        w.changeBan(target, false);
+        until([&] { return !w.user(target)["banned"].toBool(); }, "Unban");
+        w.leave();
+        first.leave();
+        second.leave();
+    }
+};
+} // namespace
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    app.setApplicationName("KrugWatchTest");
+    app.setOrganizationName("KrugTest");
+    app.setStyle(QStyleFactory::create("Fusion"));
+    auto font = app.font();
+    font.setPixelSize(14);
+    app.setFont(font);
+    QTemporaryDir tmp;
+    if (!tmp.isValid() || argc != 3 || QUrl(app.arguments()[1]).host() != "127.0.0.1")
+        return 2;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
+    QSettings().setValue("notices", false);
+    try {
+        WatchTest::run(app.arguments()[1], app.arguments()[2]);
+        std::cout << "Watch UI, switch, sound, exit, host restart and moderation dialog OK\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

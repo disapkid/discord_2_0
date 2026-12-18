@@ -104,18 +104,70 @@ class VideoQueue {
     }
 };
 
-// The hub only enqueues messages. A blocked receiver must never stall another call.
-class Outbox {
+// Preserve WebSocket order while keeping screen audio out of the microphone
+// and text budgets. Each receiver watches at most one screen at a time.
+class ChatQueue {
+  public:
+    enum class Kind { Text, Voice, ScreenAudio };
     struct Frame {
-        bool binary;
+        Kind kind;
         std::string data;
     };
+
+  private:
+    std::deque<Frame> queue;
+    std::size_t bytes = 0, screenPackets = 0;
+    static constexpr std::size_t maxScreenPackets = 6; // 120 ms of stereo PCM
+    static bool isScreenAudio(const Frame& frame) { return frame.kind == Kind::ScreenAudio; }
+
+  public:
+    bool empty() const { return queue.empty(); }
+
+    // False means the reliable queue overflowed. Audio alone may be dropped.
+    bool push(const std::string& data, Kind kind) {
+        if (kind == Kind::ScreenAudio) {
+            if (screenPackets == maxScreenPackets) {
+                queue.erase(std::find_if(queue.begin(), queue.end(), isScreenAudio));
+                --screenPackets;
+            }
+            ++screenPackets;
+        } else {
+            const auto count = queue.size() - screenPackets;
+            if (kind == Kind::Voice && (count >= 24 || bytes > 1024 * 1024))
+                return true;
+            if (count >= 256 || bytes > 4 * 1024 * 1024)
+                return false;
+            bytes += data.size();
+        }
+        queue.push_back({kind, data});
+        return true;
+    }
+
+    Frame pop() {
+        auto next = std::move(queue.front());
+        queue.pop_front();
+        if (isScreenAudio(next))
+            --screenPackets;
+        else
+            bytes -= next.data.size();
+        return next;
+    }
+
+    void discardScreenAudio() {
+        if (screenPackets) {
+            queue.erase(std::remove_if(queue.begin(), queue.end(), isScreenAudio), queue.end());
+            screenPackets = 0;
+        }
+    }
+};
+
+// The hub only enqueues messages. A blocked receiver must never stall another call.
+class Outbox {
     Socket& socket;
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<Frame> queue;
+    ChatQueue queue;
     VideoQueue videos;
-    size_t bytes = 0;
     bool stopped = false;
     std::thread writer;
 
@@ -125,18 +177,16 @@ class Outbox {
             changed.wait(lock, [&] { return stopped || !queue.empty() || !videos.empty(); });
             if (stopped)
                 return;
-            Frame next{};
+            ChatQueue::Frame next{};
             VideoQueue::Packet video;
-            if (!queue.empty()) {
-                next = std::move(queue.front());
-                bytes -= next.data.size();
-                queue.pop_front();
-            } else {
+            if (!queue.empty())
+                next = queue.pop();
+            else
                 video = videos.pop();
-            }
             lock.unlock();
             const auto& data = video ? *video : next.data;
-            if (!((video || next.binary) ? socket.send(data.data(), data.size()) : socket.send(data))) {
+            const bool binary = video || next.kind != ChatQueue::Kind::Text;
+            if (!(binary ? socket.send(data.data(), data.size()) : socket.send(data))) {
                 stop();
                 return;
             }
@@ -169,19 +219,16 @@ class Outbox {
         std::lock_guard lock(mutex);
         videos.discard(sender, kind);
     }
-    void push(const std::string& data, bool binary = false) {
+    void discardScreenAudio() {
+        std::lock_guard lock(mutex);
+        queue.discardScreenAudio();
+    }
+    void push(const std::string& data, ChatQueue::Kind kind = ChatQueue::Kind::Text) {
         std::lock_guard lock(mutex);
         if (stopped)
             return;
-        // Bound latency for media and memory for slow clients.
-        if (binary && (queue.size() >= 24 || bytes > 1024 * 1024))
-            return;
-        if (queue.size() >= 256 || bytes > 4 * 1024 * 1024) {
+        if (!queue.push(data, kind))
             stopped = true;
-        } else {
-            bytes += data.size();
-            queue.push_back({binary, data});
-        }
         changed.notify_one();
     }
 };
