@@ -528,7 +528,7 @@ struct UdpServer::Impl {
                 auto pkt = s.videoOut.pop();
                 if (!pkt || pkt->size() <= 4 || !s.videoEp.alive(nowMs)) {
                     if (!s.videoEp.alive(nowMs))
-                        s.videoOut.discard();
+                        s.videoOut.discard(0, 0);
                     continue;
                 }
                 const auto frags = fragmentCountFor(pkt->size());
