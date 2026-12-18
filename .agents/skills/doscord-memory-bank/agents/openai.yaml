@@ -1,0 +1,3 @@
+interface:
+  display_name: "Документация Доскорда"
+  short_description: "Проверка и обновление карты модулей и playbook"
