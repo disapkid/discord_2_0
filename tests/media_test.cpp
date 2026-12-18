@@ -88,32 +88,35 @@ struct MediaTest {
         cast->sink->setVideoFrame(QVideoFrame(source));
         // Disabled by the user: no local copies, even after the source is announced.
         m.d->capture(screenKind, cast, m.d->clock.elapsed());
-        assert(cast->announced);
+        ASSERT_TRUE(cast->announced);
         m.d->previewScreen(cast, m.d->clock.elapsed());
         finish();
-        assert(!previews);
+        EXPECT_EQ(previews, 0);
         // Without viewers the preview still updates, nothing is transmitted.
         m.setScreenPreview(true);
         m.d->previewScreen(cast, m.d->clock.elapsed());
-        assert(cast->previewBusy);
+        ASSERT_TRUE(cast->previewBusy);
         m.d->previewScreen(cast, m.d->clock.elapsed());
         finish();
-        assert(previews == 1 && sent == 0 && !cast->previewBusy);
-        assert(shown.size() == QSize(480, 270) && qGreen(shown.pixel(10, 10)) > 200);
+        ASSERT_EQ(previews, 1);
+        EXPECT_EQ(sent, 0);
+        EXPECT_FALSE(cast->previewBusy);
+        ASSERT_EQ(shown.size(), QSize(480, 270));
+        EXPECT_GT(qGreen(shown.pixel(10, 10)), 200);
         // The rate is limited independently of the encoder.
         m.d->previewScreen(cast, cast->previewAt - 1);
         finish();
-        assert(previews == 1);
+        EXPECT_EQ(previews, 1);
         m.d->previewScreen(cast, cast->previewAt);
         finish();
-        assert(previews == 2);
+        EXPECT_EQ(previews, 2);
         // A result that finishes after the show stops is discarded.
         m.d->previewScreen(cast, cast->previewAt);
         m.stopVideo(screenKind);
         finish();
-        assert(previews == 2);
+        EXPECT_EQ(previews, 2);
+        EXPECT_EQ(sent, 0);
         m.stop();
-        puts("Screen preview: opt-out, no viewers, reduced size, rate limit and stop OK");
     }
     static void screenAudience(bool vp8) {
         Media m;
@@ -580,6 +583,10 @@ TEST(MediaPipeline, ScreenAudio) {
 
 TEST(MediaPipeline, ScreenCapture) {
     MediaTest::screenShare();
+}
+
+TEST(MediaPipeline, ScreenPreviewWithoutViewersRespectsRateAndStop) {
+    MediaTest::screenPreview();
 }
 
 TEST(MediaPipeline, VideoAndRepair) {
