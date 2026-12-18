@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalSpy>
 #include <QStyleFactory>
 #include <QTest>
 #include <QTextBrowser>
@@ -29,6 +30,7 @@ QJsonObject item(int id, int user, QString text) {
 
 TEST(Messages, HistoryComposerAndRowActions) {
     MessagePane pane;
+    QSignalSpy sentEvents(&pane, &MessagePane::messageSent);
     pane.resize(640, 680);
     pane.show();
     QJsonObject command;
@@ -127,9 +129,13 @@ TEST(Messages, HistoryComposerAndRowActions) {
     ASSERT_TRUE(!input->isReadOnly() && !input->toPlainText().isEmpty());
     QTest::keyClick(input, Qt::Key_Return);
     ASSERT_TRUE(command["nonce"] == nonce);
+    EXPECT_TRUE(sentEvents.isEmpty());
     auto sent = item(57, 1, command["body"].toString());
     sent["nonce"] = nonce;
     pane.handle({{"type", "message"}, {"message", sent}});
+    pane.handle({{"type", "message"}, {"message", sent}});
+    ASSERT_EQ(sentEvents.size(), 1);
+    EXPECT_EQ(sentEvents.takeFirst().first().toInt(), 1);
     ASSERT_TRUE(!input->isReadOnly() && input->toPlainText().isEmpty());
     QImage snap(10, 10, QImage::Format_RGB32);
     snap.fill(Qt::red);
@@ -138,6 +144,9 @@ TEST(Messages, HistoryComposerAndRowActions) {
     QTest::keyClick(input, Qt::Key_Return);
     ASSERT_TRUE(!uploaded.isEmpty() && QFileInfo::exists(uploaded));
     pane.uploaded(uploadNonce, true);
+    pane.uploaded(uploadNonce, true);
+    ASSERT_EQ(sentEvents.size(), 1);
+    EXPECT_EQ(sentEvents.takeFirst().first().toInt(), 1);
     ASSERT_TRUE(!QFileInfo::exists(uploaded));
     auto longBody = item(58, 2, QString(900, 'a'));
     pane.handle({{"type", "message"}, {"message", longBody}});
@@ -200,6 +209,7 @@ TEST(Messages, HistoryComposerAndRowActions) {
     one["body"] = command["body"];
     one["edited"] = true;
     pane.handle({{"type", "message"}, {"message", one}});
+    EXPECT_TRUE(sentEvents.isEmpty());
     ASSERT_TRUE(input->toPlainText() == "мой черновик");
     enter(rows[1]);
     ASSERT_TRUE(!findCommand(rows[1], "Изменить"));
@@ -215,6 +225,7 @@ TEST(Messages, HistoryComposerAndRowActions) {
     auto msg = item(63, 1, "мой черновик");
     msg["nonce"] = command["nonce"];
     pane.handle({{"type", "message"}, {"message", msg}});
+    EXPECT_EQ(sentEvents.size(), 1);
     ASSERT_TRUE(input->toPlainText().isEmpty());
     auto react = findCommand(rows[1], "Реакция");
     ASSERT_TRUE(react && react->isVisible());

@@ -21,6 +21,7 @@ class MessagePane : public QWidget {
     void banRequested();
     void download(QString id, QString path);
     void upload(int channel, QString path, QString body, QString nonce, int reply);
+    void messageSent(int channel);
     void notice(QString text);
 
   private:
