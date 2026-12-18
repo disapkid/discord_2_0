@@ -58,7 +58,7 @@ KRUG_REQUIRE_GPU_DECODE=1 ctest --test-dir build -R '^h264$' --no-tests=error -V
 
 ## Обновления и релиз
 
-[GitHub Actions](../.github/workflows/ci.yml) запускается при pull request, push в `main`, push тега `v*` и вручную. На Ubuntu проверяются сервер без Qt, обе конфигурации Compose, сборка Docker из архива и ответ `/health`. В Arch Linux и macOS запускаются совместные проверки с Qt, в Windows собирается клиент без POSIX-сервера. Отчёты CTest в формате JUnit и архивы хранятся в Actions семь дней.
+Состав проверок перед созданием черновика описан в разделе [GitHub Actions](#github-actions).
 
 Скрипт `bash packaging/source-archives.sh build/archives` берёт исходники из HEAD, сверяет версии, проверяет имена файлов и собирает `Krug-source.zip` и `Krug-Server.tar.gz`. Для локальной проверки тега передай его вторым аргументом. В Arch после `makepkg` из корня репозитория запусти `bash packaging/arch/bundle.sh build/archives`. Скрипт извлекает переносимый клиент из пакета и проверяет зависимости.
 
@@ -72,6 +72,6 @@ KRUG_REQUIRE_GPU_DECODE=1 ctest --test-dir build -R '^h264$' --no-tests=error -V
 
 ## GitHub Actions
 
-[Проверки](../.github/workflows/ci.yml) запускаются для pull request, при отправке в `main`, по тегу `v*` и вручную. Linux проверяет отдельный сервер с Docker и совместную сборку с Qt и FFmpeg в Arch. На macOS проверяется совместная сборка без H.264, на Windows отдельный клиент. Проверка явных целей сборки не даёт пропустить E2E при отсутствии Qt Test. Отчёты JUnit хранятся в артефактах запуска семь дней.
+[Проверки](../.github/workflows/ci.yml) запускаются для pull request, при отправке в `main`, по тегу `v*` и вручную. Ubuntu проверяет сервер без Qt, обе конфигурации Compose, сборку Docker из архива и ответ `/health`. Arch Linux собирает сервер и клиент с FFmpeg. На macOS Intel проверяется совместная сборка без H.264 с [Qt 6.8.3 и зависимостями](../.github/scripts/macos-deps.sh), на Windows отдельный клиент. Проверка явных целей сборки не даёт пропустить E2E при отсутствии Qt Test. Отчёты JUnit и архивы хранятся в артефактах запуска семь дней.
 
 Перед отправкой изменений проверь синтаксис через `actionlint .github/workflows/ci.yml`. Локальный аналог прогона после сборки — `ctest --test-dir build --output-on-failure --no-tests=error --timeout 120`.
