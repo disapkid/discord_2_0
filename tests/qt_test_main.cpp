@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
         return 2;
 #ifdef QT_WIDGETS_LIB
     QSettings().setValue("notices", false);
+    QSettings().setValue("devices/eventSounds", false);
     QSettings().setValue("autoUpdate", false);
 #endif
 #endif

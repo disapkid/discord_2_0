@@ -99,6 +99,10 @@ void Window::mediaSettings() {
     volume->setRange(0, 100);
     volume->setValue(prefs.value("devices/volume", 100).toInt());
     form.addRow("Громкость", volume);
+    auto sounds = new QCheckBox("Звуки входа, выхода и отправки сообщений");
+    sounds->setObjectName("eventSounds");
+    sounds->setChecked(prefs.value("devices/eventSounds", true).toBool());
+    form.addRow(sounds);
     auto quality = profilePicker(prefs.value("screen/profile", int(screen::FullHD60)).toInt());
     form.addRow("Показ экрана", quality);
     auto guide = new QLabel("Для игр выберите Full HD. В Windows и Linux ускорение включается автоматически, "
@@ -138,6 +142,7 @@ void Window::mediaSettings() {
     prefs.setValue("devices/camera", camera->currentData());
     prefs.setValue("devices/listenOnly", listen->isChecked());
     prefs.setValue("devices/volume", volume->value());
+    prefs.setValue("devices/eventSounds", sounds->isChecked());
     prefs.setValue("devices/noise", noise->isChecked());
     media.applySettings(noise->isChecked(), quality->currentIndex(), volume->value());
 }

@@ -138,12 +138,48 @@ bool Talker::mix(std::array<int, block>& sum, qint64 now) {
     return power > block * 600 * 600;
 }
 
+static QAudioDevice playbackDevice() {
+    return preferred("devices/speakers", QMediaDevices::audioOutputs(), QMediaDevices::defaultAudioOutput());
+}
+
+static float playbackVolume() {
+    return qBound(0, QSettings().value("devices/volume", 100).toInt(), 100) / 100.f;
+}
+
+void Media::playCue(Cue cue) {
+    if (d->deaf || !QSettings().value("devices/eventSounds", true).toBool())
+        return;
+    const auto volume = playbackVolume();
+    if (volume == 0)
+        return;
+    const auto output = d->sink ? d->callOutput : playbackDevice();
+    if (output.isNull())
+        return;
+    auto& player = d->cues[cue];
+    if (!player) {
+        player = new QSoundEffect(output, this);
+        switch (cue) {
+        case Cue::Join:
+            player->setSource(QUrl("qrc:/sounds/join.wav"));
+            break;
+        case Cue::Leave:
+            player->setSource(QUrl("qrc:/sounds/leave.wav"));
+            break;
+        case Cue::Sent:
+            player->setSource(QUrl("qrc:/sounds/sent.wav"));
+            break;
+        }
+    } else if (player->audioDevice() != output)
+        player->setAudioDevice(output);
+    player->setVolume(volume);
+    player->play();
+}
+
 void Media::Impl::openAudio() {
     const auto mic = listenOnly ? QAudioDevice{}
                                 : preferred("devices/mic", QMediaDevices::audioInputs(),
                                             QMediaDevices::defaultAudioInput());
-    const auto output =
-        preferred("devices/speakers", QMediaDevices::audioOutputs(), QMediaDevices::defaultAudioOutput());
+    const auto output = playbackDevice();
     if ((!listenOnly && mic.isNull()) || output.isNull()) {
         fail("Проверьте аудиоустройства. В настройках можно выбрать вход без микрофона.");
         return;
@@ -159,13 +195,14 @@ void Media::Impl::openAudio() {
         emit q->error("Не удалось включить шумоподавление.");
     if (!listenOnly)
         source = new QAudioSource(mic, inputFormat, q);
+    callOutput = output;
     sink = new QAudioSink(output, outputFormat, q);
     if (source)
         source->setBufferSize(inputFormat.bytesForDuration(120000));
     sink->setBufferSize(outputFormat.bytesForDuration(160000));
     if (source)
         microphone = source->start();
-    sink->setVolume(qBound(0, QSettings().value("devices/volume", 100).toInt(), 100) / 100.f);
+    sink->setVolume(playbackVolume());
     speakers = sink->start();
     if (!audioOk()) {
         fail("Не удалось открыть аудиоустройства. Проверьте доступ к микрофону.");
