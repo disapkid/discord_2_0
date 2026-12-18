@@ -145,7 +145,7 @@ class Reassembler {
         std::vector<bool> present;
     };
 
-    std::map<std::uint32_t, Slot> slots;
+    std::map<std::uint32_t, Slot> inFlight;
     std::deque<std::uint32_t> completed;
     std::size_t totalBytes = 0;
     std::uint32_t newestId = 0;

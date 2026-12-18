@@ -326,7 +326,7 @@ void Reassembler::markCompleted(std::uint32_t id) {
 
 void Reassembler::dropSlot(std::map<std::uint32_t, Slot>::iterator it) {
     totalBytes -= it->second.storedBytes;
-    slots.erase(it);
+    inFlight.erase(it);
 }
 
 std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std::int64_t nowMs) {
@@ -343,7 +343,7 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
     if (h.count == 1) {
         markCompleted(h.msgId);
         if (h.flags & flagKey) {
-            for (auto cur = slots.begin(); cur != slots.end();) {
+            for (auto cur = inFlight.begin(); cur != inFlight.end();) {
                 if (cur->second.streamKind == h.streamKind && idNewer(h.msgId, cur->first))
                     dropSlot(cur++);
                 else
@@ -352,10 +352,10 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
         }
         return AssembledMessage{h.flags, h.streamKind, h.msgId, std::string(frag.data)};
     }
-    auto it = slots.find(h.msgId);
-    if (it == slots.end()) {
-        while (slots.size() >= maxSlots) {
-            auto oldest = std::min_element(slots.begin(), slots.end(), [](const auto& a, const auto& b) {
+    auto it = inFlight.find(h.msgId);
+    if (it == inFlight.end()) {
+        while (inFlight.size() >= maxSlots) {
+            auto oldest = std::min_element(inFlight.begin(), inFlight.end(), [](const auto& a, const auto& b) {
                 return a.second.firstMs < b.second.firstMs;
             });
             dropSlot(oldest);
@@ -367,22 +367,22 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
         slot.firstMs = slot.lastMs = nowMs;
         slot.chunks.resize(h.count);
         slot.present.resize(h.count, false);
-        it = slots.emplace(h.msgId, std::move(slot)).first;
+        it = inFlight.emplace(h.msgId, std::move(slot)).first;
     }
     auto& slot = it->second;
     if (slot.count != h.count || slot.flags != h.flags || slot.streamKind != h.streamKind)
         return std::nullopt;
     if (slot.present[h.index])
         return std::nullopt;
-    while (totalBytes + frag.data.size() > maxTotalBytes && slots.size() > 1) {
-        auto victim = slots.end();
-        for (auto cur = slots.begin(); cur != slots.end(); ++cur) {
+    while (totalBytes + frag.data.size() > maxTotalBytes && inFlight.size() > 1) {
+        auto victim = inFlight.end();
+        for (auto cur = inFlight.begin(); cur != inFlight.end(); ++cur) {
             if (cur == it)
                 continue;
-            if (victim == slots.end() || cur->second.firstMs < victim->second.firstMs)
+            if (victim == inFlight.end() || cur->second.firstMs < victim->second.firstMs)
                 victim = cur;
         }
-        if (victim == slots.end())
+        if (victim == inFlight.end())
             break;
         dropSlot(victim);
     }
@@ -412,7 +412,7 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
     dropSlot(it);
     markCompleted(h.msgId);
     if (flags & flagKey) {
-        for (auto cur = slots.begin(); cur != slots.end();) {
+        for (auto cur = inFlight.begin(); cur != inFlight.end();) {
             if (cur->second.streamKind == streamKind && idNewer(h.msgId, cur->first))
                 dropSlot(cur++);
             else
@@ -424,7 +424,7 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
 
 std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
     std::vector<NackPacket> requests;
-    for (auto it = slots.begin(); it != slots.end();) {
+    for (auto it = inFlight.begin(); it != inFlight.end();) {
         auto& slot = it->second;
         const std::int64_t ttl = (slot.flags & flagKey) ? 220 : 110;
         if (nowMs - slot.firstMs > ttl) {
@@ -463,7 +463,7 @@ std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
 }
 
 void Reassembler::clear() {
-    slots.clear();
+    inFlight.clear();
     completed.clear();
     totalBytes = 0;
     newestId = 0;

@@ -6,6 +6,7 @@
 #include <QNetworkDatagram>
 #include <QRandomGenerator>
 #include <QUdpSocket>
+#include <QVariant>
 #include <algorithm>
 #include <cstring>
 #include <utility>

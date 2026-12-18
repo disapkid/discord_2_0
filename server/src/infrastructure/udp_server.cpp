@@ -156,7 +156,7 @@ struct ControlItem {
     std::string plaintext;
 };
 
-struct Session {
+struct UdpSession {
     std::uint64_t id = 0;
     std::array<std::uint8_t, keySize> key{};
     Endpoint audioEp, videoEp;
@@ -170,10 +170,10 @@ struct Session {
     std::deque<ControlItem> controlOut;
     domain::Rate nackBudget;
 
-    Session() = default;
-    Session(const Session&) = delete;
-    Session& operator=(const Session&) = delete;
-    ~Session() { crypto_wipe(key.data(), key.size()); }
+    UdpSession() = default;
+    UdpSession(const UdpSession&) = delete;
+    UdpSession& operator=(const UdpSession&) = delete;
+    ~UdpSession() { crypto_wipe(key.data(), key.size()); }
 
     bool hasWork() const { return !controlOut.empty() || !audioOut.empty() || !videoOut.empty(); }
 
@@ -223,7 +223,7 @@ struct UdpServer::Impl {
     int wakePipe[2]{-1, -1};
     mutable std::mutex mutex;
     std::condition_variable txCv;
-    std::unordered_map<std::uint64_t, std::unique_ptr<Session>> sessions;
+    std::unordered_map<std::uint64_t, std::unique_ptr<UdpSession>> sessions;
     std::vector<std::uint64_t> order;
     std::size_t txCursor = 0;
     Hub* hub = nullptr;
@@ -625,7 +625,7 @@ std::vector<std::uint16_t> UdpServer::ports() const {
 void UdpServer::registerPeer(std::uint64_t udpId, const std::string& udpKeyHex) {
     if (!udpId || d->sockets.empty())
         return;
-    auto session = std::make_unique<Session>();
+    auto session = std::make_unique<UdpSession>();
     session->id = udpId;
     if (!decodeHex(udpKeyHex, session->key.data(), session->key.size()))
         return;
