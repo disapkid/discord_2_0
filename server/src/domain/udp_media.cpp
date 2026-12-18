@@ -242,14 +242,27 @@ std::optional<std::uint32_t> parseAck(std::string_view plaintext) {
     return token;
 }
 
-std::string buildAudioPacket(std::string_view audio) {
-    if (audio.empty() || audio.size() + 1 > maxPlaintext)
+std::string buildAudioPacket(std::uint32_t callId, std::string_view audio) {
+    if (!callId || audio.empty() || audio.size() + 5 > maxPlaintext)
         return {};
-    std::string out;
-    out.reserve(1 + audio.size());
-    out.push_back(static_cast<char>(PacketType::Audio));
-    out.append(audio.data(), audio.size());
+    std::string out(5 + audio.size(), '\0');
+    auto* p = reinterpret_cast<std::uint8_t*>(out.data());
+    p[0] = static_cast<std::uint8_t>(PacketType::Audio);
+    writeLe32(p + 1, callId);
+    std::memcpy(p + 5, audio.data(), audio.size());
     return out;
+}
+
+std::optional<AudioPacketView> parseAudioPacket(std::string_view plaintext) {
+    if (plaintext.size() <= 5 || plaintext.size() > maxPlaintext)
+        return std::nullopt;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(plaintext.data());
+    if (p[0] != static_cast<std::uint8_t>(PacketType::Audio))
+        return std::nullopt;
+    const auto callId = readLe32(p + 1);
+    if (!callId)
+        return std::nullopt;
+    return AudioPacketView{callId, plaintext.substr(5)};
 }
 
 std::uint16_t fragmentCountFor(std::size_t payloadSize) {
@@ -261,9 +274,10 @@ std::uint16_t fragmentCountFor(std::size_t payloadSize) {
     return static_cast<std::uint16_t>(count);
 }
 
-std::string buildFragment(std::uint32_t msgId, std::uint8_t flags, std::uint8_t streamKind,
-                          std::uint16_t index, std::uint16_t count, std::string_view fullPayload) {
-    if (!count || count > maxFragments || index >= count)
+std::string buildFragment(std::uint32_t callId, std::uint32_t msgId, std::uint8_t flags,
+                          std::uint8_t streamKind, std::uint16_t index, std::uint16_t count,
+                          std::string_view fullPayload) {
+    if (!callId || !count || count > maxFragments || index >= count)
         return {};
     const std::size_t offset = static_cast<std::size_t>(index) * maxChunkSize;
     if (offset >= fullPayload.size())
@@ -273,10 +287,11 @@ std::string buildFragment(std::uint32_t msgId, std::uint8_t flags, std::uint8_t 
     auto* p = reinterpret_cast<std::uint8_t*>(out.data());
     p[0] = static_cast<std::uint8_t>(PacketType::Fragment);
     p[1] = flags;
-    writeLe32(p + 2, msgId);
-    writeLe16(p + 6, index);
-    writeLe16(p + 8, count);
-    p[10] = streamKind;
+    writeLe32(p + 2, callId);
+    writeLe32(p + 6, msgId);
+    writeLe16(p + 10, index);
+    writeLe16(p + 12, count);
+    p[14] = streamKind;
     std::memcpy(p + fragmentHeaderSize, fullPayload.data() + offset, len);
     return out;
 }
@@ -289,11 +304,12 @@ std::optional<FragmentView> parseFragment(std::string_view plaintext) {
         return std::nullopt;
     FragmentHeader h;
     h.flags = p[1];
-    h.msgId = readLe32(p + 2);
-    h.index = readLe16(p + 6);
-    h.count = readLe16(p + 8);
-    h.streamKind = p[10];
-    if (!h.count || h.count > maxFragments || h.index >= h.count)
+    h.callId = readLe32(p + 2);
+    h.msgId = readLe32(p + 6);
+    h.index = readLe16(p + 10);
+    h.count = readLe16(p + 12);
+    h.streamKind = p[14];
+    if (!h.callId || !h.count || h.count > maxFragments || h.index >= h.count)
         return std::nullopt;
     const auto data = plaintext.substr(fragmentHeaderSize);
     if (data.empty() || data.size() > maxChunkSize)
@@ -391,9 +407,10 @@ void RetransmitCache::evictFront() {
     entries.pop_front();
 }
 
-void RetransmitCache::store(std::uint32_t msgId, std::uint8_t flags, std::uint8_t streamKind,
-                            std::shared_ptr<const std::string> payload, std::int64_t nowMs) {
-    if (!payload || payload->empty() || payload->size() > maxBytes)
+void RetransmitCache::store(std::uint32_t callId, std::uint32_t msgId, std::uint8_t flags,
+                            std::uint8_t streamKind, std::shared_ptr<const std::string> payload,
+                            std::int64_t nowMs) {
+    if (!callId || !payload || payload->empty() || payload->size() > maxBytes)
         return;
     const auto count = fragmentCountFor(payload->size());
     if (!count)
@@ -405,7 +422,7 @@ void RetransmitCache::store(std::uint32_t msgId, std::uint8_t flags, std::uint8_
         evictFront();
     }
     bytes += payload->size();
-    entries.push_back({msgId, flags, streamKind, count, nowMs, std::move(payload)});
+    entries.push_back({callId, msgId, flags, streamKind, count, nowMs, std::move(payload)});
 }
 
 std::optional<std::string> RetransmitCache::fragment(std::uint32_t msgId, std::uint16_t index,
@@ -415,7 +432,8 @@ std::optional<std::string> RetransmitCache::fragment(std::uint32_t msgId, std::u
             continue;
         if (nowMs - it->sentMs > maxAgeMs || index >= it->fragCount || !it->payload)
             return std::nullopt;
-        return buildFragment(it->msgId, it->flags, it->streamKind, index, it->fragCount, *it->payload);
+        return buildFragment(it->callId, it->msgId, it->flags, it->streamKind, index, it->fragCount,
+                             *it->payload);
     }
     return std::nullopt;
 }
@@ -430,14 +448,16 @@ void RetransmitCache::clear() {
     bytes = 0;
 }
 
-bool Reassembler::isCompleted(std::uint32_t id) const {
-    return std::find(completed.begin(), completed.end(), id) != completed.end();
+bool Reassembler::isCompleted(std::uint32_t callId, std::uint32_t id) const {
+    const auto key = (static_cast<std::uint64_t>(callId) << 32) | id;
+    return std::find(completed.begin(), completed.end(), key) != completed.end();
 }
 
-void Reassembler::markCompleted(std::uint32_t id) {
+void Reassembler::markCompleted(std::uint32_t callId, std::uint32_t id) {
+    const auto key = (static_cast<std::uint64_t>(callId) << 32) | id;
     if (completed.size() >= maxCompleted)
         completed.pop_front();
-    completed.push_back(id);
+    completed.push_back(key);
 }
 
 void Reassembler::dropSlot(std::map<std::uint32_t, Slot>::iterator it) {
@@ -447,28 +467,35 @@ void Reassembler::dropSlot(std::map<std::uint32_t, Slot>::iterator it) {
 
 std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std::int64_t nowMs) {
     const auto& h = frag.header;
-    if (!h.count || h.count > maxFragments || h.index >= h.count || frag.data.empty() ||
+    if (!h.callId || !h.count || h.count > maxFragments || h.index >= h.count || frag.data.empty() ||
         frag.data.size() > maxChunkSize)
         return std::nullopt;
-    if (isCompleted(h.msgId) || (hasNewest && idNewer(newestId, h.msgId) && (newestId - h.msgId) > 128))
+    if (isCompleted(h.callId, h.msgId) ||
+        (hasNewest && newestCallId == h.callId && idNewer(newestId, h.msgId) && (newestId - h.msgId) > 128))
         return std::nullopt;
-    if (!hasNewest || idNewer(h.msgId, newestId)) {
+    if (!hasNewest || newestCallId != h.callId || idNewer(h.msgId, newestId)) {
+        newestCallId = h.callId;
         newestId = h.msgId;
         hasNewest = true;
     }
     if (h.count == 1) {
-        markCompleted(h.msgId);
+        markCompleted(h.callId, h.msgId);
         if (h.flags & flagKey) {
             for (auto cur = slots.begin(); cur != slots.end();) {
-                if (cur->second.streamKind == h.streamKind && idNewer(h.msgId, cur->first))
+                if (cur->second.callId == h.callId && cur->second.streamKind == h.streamKind &&
+                    idNewer(h.msgId, cur->first))
                     dropSlot(cur++);
                 else
                     ++cur;
             }
         }
-        return AssembledMessage{h.flags, h.streamKind, h.msgId, std::string(frag.data)};
+        return AssembledMessage{h.flags, h.streamKind, h.callId, h.msgId, std::string(frag.data)};
     }
     auto it = slots.find(h.msgId);
+    if (it != slots.end() && it->second.callId != h.callId) {
+        dropSlot(it);
+        it = slots.end();
+    }
     if (it == slots.end()) {
         while (slots.size() >= maxSlots) {
             auto oldest = std::min_element(slots.begin(), slots.end(), [](const auto& a, const auto& b) {
@@ -479,6 +506,7 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
         Slot slot;
         slot.flags = h.flags;
         slot.streamKind = h.streamKind;
+        slot.callId = h.callId;
         slot.count = h.count;
         slot.firstMs = slot.lastMs = nowMs;
         slot.chunks.resize(h.count);
@@ -486,7 +514,8 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
         it = slots.emplace(h.msgId, std::move(slot)).first;
     }
     auto& slot = it->second;
-    if (slot.count != h.count || slot.flags != h.flags || slot.streamKind != h.streamKind)
+    if (slot.count != h.count || slot.flags != h.flags || slot.streamKind != h.streamKind ||
+        slot.callId != h.callId)
         return std::nullopt;
     if (slot.present[h.index])
         return std::nullopt;
@@ -525,18 +554,20 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
         joined.append(chunk);
     const auto flags = slot.flags;
     const auto streamKind = slot.streamKind;
+    const auto callId = slot.callId;
     dropSlot(it);
-    markCompleted(h.msgId);
+    markCompleted(callId, h.msgId);
     // If a keyframe completed, discard older incomplete frames for the same stream.
     if (flags & flagKey) {
         for (auto cur = slots.begin(); cur != slots.end();) {
-            if (cur->second.streamKind == streamKind && idNewer(h.msgId, cur->first))
+            if (cur->second.callId == callId && cur->second.streamKind == streamKind &&
+                idNewer(h.msgId, cur->first))
                 dropSlot(cur++);
             else
                 ++cur;
         }
     }
-    return AssembledMessage{flags, streamKind, h.msgId, std::move(joined)};
+    return AssembledMessage{flags, streamKind, callId, h.msgId, std::move(joined)};
 }
 
 std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
@@ -552,7 +583,7 @@ std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
             ++it;
             continue;
         }
-        const bool newerArrived = hasNewest && idNewer(newestId, it->first);
+        const bool newerArrived = hasNewest && newestCallId == slot.callId && idNewer(newestId, it->first);
         const bool quietTail = nowMs - slot.lastMs >= 12;
         const bool due = slot.nackRounds == 0 ? (newerArrived || quietTail || nowMs - slot.firstMs >= 6)
                                               : (nowMs - slot.lastNackMs >= 30);
@@ -583,6 +614,7 @@ void Reassembler::clear() {
     slots.clear();
     completed.clear();
     totalBytes = 0;
+    newestCallId = 0;
     newestId = 0;
     hasNewest = false;
 }

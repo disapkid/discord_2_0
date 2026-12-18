@@ -149,6 +149,8 @@ void UdpMediaClient::stop() {
     serverAddr_.clear();
     ports_.clear();
     udpId_ = 0;
+    callId_ = 0;
+    retiredCallIds_.clear();
     crypto_wipe(key_.data(), key_.size());
     audio_ = {};
     video_ = {};
@@ -159,6 +161,30 @@ void UdpMediaClient::stop() {
     nackRepliesInWindow_ = 0;
     if (wasReady)
         emit stateChanged();
+}
+
+void UdpMediaClient::setCallId(std::uint32_t callId) {
+    if (callId_ == callId)
+        return;
+    callId_ = callId;
+    videoTxQueue_.clear();
+    videoTxBytes_ = 0;
+    videoCache_.clear();
+    paceTimer_.stop();
+    audio_.reassembler.clear();
+    video_.reassembler.clear();
+}
+
+void UdpMediaClient::retireCallId(std::uint32_t callId) {
+    if (!callId || isRetiredCall(callId))
+        return;
+    if (retiredCallIds_.size() >= 32)
+        retiredCallIds_.pop_front();
+    retiredCallIds_.push_back(callId);
+}
+
+bool UdpMediaClient::isRetiredCall(std::uint32_t callId) const {
+    return std::find(retiredCallIds_.begin(), retiredCallIds_.end(), callId) != retiredCallIds_.end();
 }
 
 quint16 UdpMediaClient::audioPort() const {
@@ -289,11 +315,11 @@ void UdpMediaClient::nackTick() {
 }
 
 bool UdpMediaClient::sendAudio(const QByteArray& data) {
-    if (!configured_ || !audio_.ready || !audioSocket_ || data.isEmpty())
+    if (!configured_ || !audio_.ready || !audioSocket_ || !callId_ || data.isEmpty())
         return false;
     const std::string_view view(data.constData(), std::size_t(data.size()));
-    if (view.size() + 1 <= maxPlaintext) {
-        sendDatagram(Channel::Audio, buildAudioPacket(view));
+    if (view.size() + 5 <= maxPlaintext) {
+        sendDatagram(Channel::Audio, buildAudioPacket(callId_, view));
         return true;
     }
     const auto frags = fragmentCountFor(view.size());
@@ -301,12 +327,13 @@ bool UdpMediaClient::sendAudio(const QByteArray& data) {
         return false;
     const auto msgId = audio_.nextMsgId++;
     for (std::uint16_t i = 0; i < frags; ++i)
-        sendDatagram(Channel::Audio, buildFragment(msgId, flagScreenAudio, streamScreenAudio, i, frags, view));
+        sendDatagram(Channel::Audio,
+                     buildFragment(callId_, msgId, flagScreenAudio, streamScreenAudio, i, frags, view));
     return true;
 }
 
 bool UdpMediaClient::sendVideo(const QByteArray& data) {
-    if (!configured_ || !video_.ready || !videoSocket_ || data.isEmpty())
+    if (!configured_ || !video_.ready || !videoSocket_ || !callId_ || data.isEmpty())
         return false;
     const bool predicted = screen::isPredictedVideo(data);
     if (videoBacklog() >= (predicted ? 192 : 64) * 1024) {
@@ -337,16 +364,16 @@ bool UdpMediaClient::sendVideo(const QByteArray& data) {
     auto payload = std::make_shared<const std::string>(data.constData(), std::size_t(data.size()));
     const auto msgId = video_.nextMsgId++;
     if (flags & flagNackable)
-        videoCache_.store(msgId, flags, streamKind, payload, clock_.elapsed());
+        videoCache_.store(callId_, msgId, flags, streamKind, payload, clock_.elapsed());
 
     videoTxBytes_ += qint64(payload->size());
-    videoTxQueue_.push_back({msgId, flags, streamKind, frags, 0, payload->size(), std::move(payload)});
+    videoTxQueue_.push_back({callId_, msgId, flags, streamKind, frags, 0, payload->size(), std::move(payload)});
     drainVideoTx();
     return true;
 }
 
 void UdpMediaClient::drainVideoTx() {
-    if (!configured_ || !video_.ready || !videoSocket_) {
+    if (!configured_ || !video_.ready || !videoSocket_ || !callId_) {
         videoTxQueue_.clear();
         videoTxBytes_ = 0;
         return;
@@ -357,8 +384,8 @@ void UdpMediaClient::drainVideoTx() {
         while (budget > 0 && front.nextIndex < front.fragCount) {
             const std::size_t offset = std::size_t(front.nextIndex) * maxChunkSize;
             const std::size_t chunkLen = std::min(maxChunkSize, front.payload->size() - offset);
-            const auto plain = buildFragment(front.msgId, front.flags, front.streamKind, front.nextIndex,
-                                             front.fragCount, *front.payload);
+            const auto plain = buildFragment(front.callId, front.msgId, front.flags, front.streamKind,
+                                             front.nextIndex, front.fragCount, *front.payload);
             sendDatagram(Channel::Video, plain);
             ++front.nextIndex;
             front.remainingBytes = front.remainingBytes >= chunkLen ? front.remainingBytes - chunkLen : 0;
@@ -413,16 +440,22 @@ void UdpMediaClient::readPending(Channel channel) {
                 }
             }
         } else if (type == PacketType::Audio && channel == Channel::Audio) {
-            if (plaintext.size() > 1)
-                emit audioIn(QByteArray(plaintext.data() + 1, int(plaintext.size() - 1)));
+            if (const auto pkt = parseAudioPacket(plaintext)) {
+                if (!isRetiredCall(pkt->callId))
+                    emit audioIn(QByteArray(pkt->data.data(), int(pkt->data.size())));
+            }
         } else if (type == PacketType::Fragment) {
             if (const auto frag = parseFragment(plaintext)) {
-                if (auto assembled = st.reassembler.push(*frag, nowMs)) {
-                    QByteArray out(assembled->payload.data(), int(assembled->payload.size()));
-                    if (channel == Channel::Audio)
-                        emit audioIn(std::move(out));
-                    else
-                        emit videoIn(std::move(out));
+                if (!isRetiredCall(frag->header.callId)) {
+                    if (auto assembled = st.reassembler.push(*frag, nowMs)) {
+                        if (!isRetiredCall(assembled->callId)) {
+                            QByteArray out(assembled->payload.data(), int(assembled->payload.size()));
+                            if (channel == Channel::Audio)
+                                emit audioIn(std::move(out));
+                            else
+                                emit videoIn(std::move(out));
+                        }
+                    }
                 }
             }
         } else if (type == PacketType::Nack && channel == Channel::Video) {

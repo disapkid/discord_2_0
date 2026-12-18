@@ -24,9 +24,11 @@ class UdpServer final : public UdpTransport {
     std::vector<std::uint16_t> ports() const override;
     void registerPeer(std::uint64_t udpId, const std::string& udpKeyHex) override;
     void unregisterPeer(std::uint64_t udpId) override;
-    bool sendAudio(std::uint64_t udpId, const std::string& data, bool screenAudio) override;
-    bool sendVideo(std::uint64_t udpId, int sender, int kind, const VideoQueue::Packet& packet,
-                   VideoQueue::Frame frame) override;
+    void resetCall(std::uint64_t udpId) override;
+    bool sendAudio(std::uint64_t udpId, std::uint32_t callId, const std::string& data,
+                   bool screenAudio) override;
+    bool sendVideo(std::uint64_t udpId, std::uint32_t callId, int sender, int kind,
+                   const VideoQueue::Packet& packet, VideoQueue::Frame frame) override;
     void discardVideo(std::uint64_t udpId, int sender = 0, int kind = 0) override;
     void discardScreenAudio(std::uint64_t udpId) override;
     bool videoActive(std::uint64_t udpId) const override;

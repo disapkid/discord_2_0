@@ -42,9 +42,11 @@ class UdpTransport {
     virtual std::vector<std::uint16_t> ports() const = 0;
     virtual void registerPeer(std::uint64_t udpId, const std::string& udpKeyHex) = 0;
     virtual void unregisterPeer(std::uint64_t udpId) = 0;
-    virtual bool sendAudio(std::uint64_t udpId, const std::string& data, bool screenAudio) = 0;
-    virtual bool sendVideo(std::uint64_t udpId, int sender, int kind, const VideoQueue::Packet& packet,
-                           VideoQueue::Frame frame) = 0;
+    virtual void resetCall(std::uint64_t udpId) = 0;
+    virtual bool sendAudio(std::uint64_t udpId, std::uint32_t callId, const std::string& data,
+                           bool screenAudio) = 0;
+    virtual bool sendVideo(std::uint64_t udpId, std::uint32_t callId, int sender, int kind,
+                           const VideoQueue::Packet& packet, VideoQueue::Frame frame) = 0;
     virtual void discardVideo(std::uint64_t udpId, int sender = 0, int kind = 0) = 0;
     virtual void discardScreenAudio(std::uint64_t udpId) = 0;
     virtual bool videoActive(std::uint64_t udpId) const = 0;

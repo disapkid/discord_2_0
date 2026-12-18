@@ -163,8 +163,11 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
 
     const QJsonObject join{{"type", "voice"}, {"room", -1}, {"active", true}, {"camera", true}};
     ASSERT_TRUE(a.client.send(join) && b.client.send(join)) << "Join not queued";
-    ASSERT_TRUE(wait([&] { return b.inVoice(a.id) && b.inVoice(b.id); }))
-        << "Voice presence" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(wait([&] {
+        return a.inVoice(a.id) && b.inVoice(a.id) && b.inVoice(b.id) && a.client.udpCallId() != 0 &&
+               b.client.udpCallId() != 0;
+    })) << "Voice presence" << (a.error + b.error).toStdString();
+    const auto firstCallId = a.client.udpCallId();
     ASSERT_TRUE(wait([&] {
         return a.client.udpAudioReady() && a.client.udpVideoReady() && b.client.udpAudioReady() &&
                b.client.udpVideoReady();
@@ -172,6 +175,14 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     ASSERT_TRUE(a.client.udpAudioPort() != a.client.udpVideoPort() &&
                 b.client.udpAudioPort() != b.client.udpVideoPort())
         << "Audio and video did not separate across UDP ports";
+    // Switching rooms must rotate the UDP callId so delayed frames from an earlier room cannot cross rooms.
+    QJsonObject switchRoom = join;
+    switchRoom.insert("room", -2);
+    ASSERT_TRUE(a.client.send(switchRoom) && a.client.send(join)) << "Room switch not queued";
+    ASSERT_TRUE(wait([&] {
+        return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
+               a.client.udpCallId() != firstCallId;
+    })) << "UDP callId did not rotate across room switch" << (a.error + b.error).toStdString();
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());

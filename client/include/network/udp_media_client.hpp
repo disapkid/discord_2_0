@@ -29,6 +29,9 @@ class UdpMediaClient final : public QObject {
     void configure(const QString& host, const QVector<quint16>& ports, const QString& udpIdHex,
                    const QString& udpKeyHex);
     void stop();
+    void setCallId(std::uint32_t callId);
+    void retireCallId(std::uint32_t callId);
+    std::uint32_t callId() const { return callId_; }
 
     bool audioReady() const { return audio_.ready; }
     bool videoReady() const { return video_.ready; }
@@ -63,6 +66,7 @@ class UdpMediaClient final : public QObject {
     };
 
     struct PendingVideo {
+        std::uint32_t callId = 0;
         std::uint32_t msgId = 0;
         std::uint8_t flags = 0;
         std::uint8_t streamKind = 0;
@@ -78,6 +82,8 @@ class UdpMediaClient final : public QObject {
     std::uint64_t udpId_ = 0;
     std::array<std::uint8_t, protocol::udp::keySize> key_{};
     bool configured_ = false;
+    std::uint32_t callId_ = 0;
+    std::deque<std::uint32_t> retiredCallIds_;
 
     QUdpSocket* audioSocket_ = nullptr;
     QUdpSocket* videoSocket_ = nullptr;
@@ -103,4 +109,5 @@ class UdpMediaClient final : public QObject {
     void nackTick();
     void drainVideoTx();
     void readPending(protocol::udp::Channel channel);
+    bool isRetiredCall(std::uint32_t callId) const;
 };

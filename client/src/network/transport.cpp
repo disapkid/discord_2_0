@@ -161,10 +161,38 @@ quint16 Transport::udpVideoPort() const {
     return udp_ ? udp_->videoPort() : 0;
 }
 
+quint32 Transport::udpCallId() const {
+    return udp_ ? udp_->callId() : 0;
+}
+
+void Transport::syncCallFromUsers(const QJsonArray& users) {
+    if (!me_ || !udp_)
+        return;
+    for (const auto& entry : users) {
+        const auto u = entry.toObject();
+        if (u.value("id").toInt() != me_)
+            continue;
+        const int serverRoom = u.value("voice").toBool() ? u.value("room").toInt() : 0;
+        const quint32 serverCallId =
+            (serverRoom && u.contains("callId")) ? quint32(u.value("callId").toInteger()) : 0;
+        if (confirmedCallId_ && confirmedCallId_ != serverCallId)
+            udp_->retireCallId(confirmedCallId_);
+        confirmedRoom_ = serverRoom;
+        confirmedCallId_ = serverCallId;
+        if (serverRoom && serverCallId && serverRoom == desiredRoom_)
+            udp_->setCallId(serverCallId);
+        else if (!serverRoom || !serverCallId)
+            udp_->setCallId(0);
+        return;
+    }
+}
+
 void Transport::clear() {
     retryChat_.stop();
     retryVideo_.stop();
     backoff_ = 1000;
+    me_ = desiredRoom_ = confirmedRoom_ = 0;
+    confirmedCallId_ = 0;
     chatReady_ = videoReady_ = mediaEmitted_ = false;
     if (udp_) {
         QSignalBlocker block(udp_);
@@ -318,6 +346,8 @@ void Transport::lost(bool media) {
     }
     retryVideo_.stop();
     videoKey_.clear();
+    me_ = desiredRoom_ = confirmedRoom_ = 0;
+    confirmedCallId_ = 0;
     chatReady_ = videoReady_ = false;
     retry();
     syncMediaReady();
@@ -369,11 +399,15 @@ void Transport::open(bool media) {
         const auto event = QJsonDocument::fromJson(text.toUtf8()).object();
         if (event.isEmpty())
             return;
-        if (event.value("type") == "hello" && !chatReady_) {
+        const auto type = event.value("type").toString();
+        if (type == "hello" && !chatReady_) {
             deadline->start(35000);
             ping->start(12000);
             chatReady_ = true;
             backoff_ = 1000;
+            me_ = event.value("me").toInt();
+            desiredRoom_ = confirmedRoom_ = 0;
+            confirmedCallId_ = 0;
             videoKey_ = event.value("videoKey").toString();
             if (validKey(videoKey_.toLatin1()))
                 open(true);
@@ -389,6 +423,13 @@ void Transport::open(bool media) {
                 if (!udpPorts.isEmpty() && !udpId.isEmpty() && validKey(udpKey.toLatin1()))
                     udp_->configure(QUrl(origin_).host(), udpPorts, udpId, udpKey);
             }
+            syncCallFromUsers(event.value("users").toArray());
+        } else if (type == "users") {
+            syncCallFromUsers(event.value("users").toArray());
+        } else if (type == "error" && event.value("op").toString() == "voice") {
+            desiredRoom_ = confirmedRoom_;
+            if (udp_)
+                udp_->setCallId(confirmedRoom_ ? confirmedCallId_ : 0);
         }
         emit eventReceived(event);
     });
@@ -404,8 +445,21 @@ void Transport::open(bool media) {
 bool Transport::send(QJsonObject obj) {
     if (!chatReady_ || chat_->bytesToWrite() > 256 * 1024)
         return false;
+    const bool isVoice = obj.value("type").toString() == "voice";
+    int nextRoom = desiredRoom_;
+    if (isVoice) {
+        const bool active = obj.value("active").toBool();
+        nextRoom = active ? obj.value("room").toInt(-1) : 0;
+    }
     const auto text = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-    return chat_->sendTextMessage(QString::fromUtf8(text)) > 0;
+    if (chat_->sendTextMessage(QString::fromUtf8(text)) <= 0)
+        return false;
+    if (isVoice && nextRoom != desiredRoom_) {
+        desiredRoom_ = nextRoom;
+        if (udp_)
+            udp_->setCallId(0);
+    }
+    return true;
 }
 
 void Transport::sendAudio(QByteArray data) {

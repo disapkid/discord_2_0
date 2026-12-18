@@ -55,12 +55,14 @@ void Hub::relay(Peer& sender, string frame, bool video) {
             !target->call.canReceive(sender.call, stream, codec, target->watching == &sender))
             continue;
         if (video) {
-            if (udp && udp->sendVideo(target->udpId, sender.id, kind, packet, encoding))
+            if (udp && target->udpCallId &&
+                udp->sendVideo(target->udpId, target->udpCallId, sender.id, kind, packet, encoding))
                 continue;
             if (target->video)
                 target->video->pushVideo(sender.id, kind, packet, encoding);
         } else if (!screenAudio || mediaReady(*target)) {
-            if (udp && udp->sendAudio(target->udpId, frame, screenAudio))
+            if (udp && target->udpCallId &&
+                udp->sendAudio(target->udpId, target->udpCallId, frame, screenAudio))
                 continue;
             target->out.push(frame, screenAudio ? ChatQueue::Kind::ScreenAudio : ChatQueue::Kind::Voice);
         }

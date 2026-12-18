@@ -34,6 +34,7 @@ class Transport : public QObject {
     bool udpVideoReady() const;
     quint16 udpAudioPort() const;
     quint16 udpVideoPort() const;
+    quint32 udpCallId() const;
 
   signals:
     void eventReceived(QJsonObject obj);
@@ -63,6 +64,10 @@ class Transport : public QObject {
     bool mediaEmitted_ = false;
     QTimer retryChat_, retryVideo_;
     int backoff_ = 1000;
+    int me_ = 0;
+    int desiredRoom_ = 0;
+    int confirmedRoom_ = 0;
+    quint32 confirmedCallId_ = 0;
 
     QString settingsKey() const;
     QNetworkRequest request(const QString& path, bool authenticated = true) const;
@@ -76,4 +81,5 @@ class Transport : public QObject {
     void clear();
     void forget();
     void syncMediaReady();
+    void syncCallFromUsers(const QJsonArray& users);
 };

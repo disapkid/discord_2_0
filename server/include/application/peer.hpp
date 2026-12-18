@@ -10,6 +10,8 @@ struct Peer {
     Outbox& out;
     const std::string sessionId, videoKey, udpKey;
     const std::uint64_t udpId;
+    std::uint32_t udpCallId = 0;
+    std::uint32_t nextUdpCallSeq = 0;
     int id = 0;
     std::int64_t recheck = 0;
     Outbox* video = nullptr;

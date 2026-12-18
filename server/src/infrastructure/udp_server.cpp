@@ -241,6 +241,7 @@ struct UdpSession {
     Reassembler audioReassembler, videoReassembler;
     std::uint64_t audioTxCounter = 1, videoTxCounter = 1;
     std::uint32_t audioMsgId = 1, videoMsgId = 1;
+    std::uint32_t downlinkCallId = 0;
     ChatQueue audioOut;
     VideoQueue videoOut;
     RetransmitCache videoCache;
@@ -271,6 +272,7 @@ struct TxTask {
     socklen_t addrLen = 0;
     std::uint64_t id = 0;
     std::uint64_t baseCounter = 0;
+    std::uint32_t callId = 0;
     std::uint32_t msgId = 0;
     std::uint8_t flags = 0;
     std::uint8_t streamKind = 0;
@@ -396,6 +398,7 @@ struct UdpServer::Impl {
             return;
 
         std::string delivered;
+        std::uint32_t deliveredCallId = 0;
         bool deliverVideo = false;
         bool shouldDeliver = false;
         bool videoLost = false;
@@ -440,8 +443,9 @@ struct UdpServer::Impl {
                         s.videoWasAlive = true;
                 }
             } else if (type == PacketType::Audio && header->channel == Channel::Audio) {
-                if (plaintext.size() > 1) {
-                    delivered.assign(plaintext.data() + 1, plaintext.size() - 1);
+                if (const auto pkt = parseAudioPacket(plaintext)) {
+                    delivered.assign(pkt->data.data(), pkt->data.size());
+                    deliveredCallId = pkt->callId;
                     deliverVideo = false;
                     shouldDeliver = true;
                     targetHub = hub;
@@ -452,6 +456,7 @@ struct UdpServer::Impl {
                     auto& reassembler = isVideo ? s.videoReassembler : s.audioReassembler;
                     if (auto assembled = reassembler.push(*frag, nowMs)) {
                         delivered = std::move(assembled->payload);
+                        deliveredCallId = assembled->callId;
                         deliverVideo = isVideo;
                         shouldDeliver = true;
                         targetHub = hub;
@@ -479,7 +484,7 @@ struct UdpServer::Impl {
         if (videoLost && targetHub)
             targetHub->udpVideoLost(header->id);
         if (shouldDeliver && targetHub)
-            targetHub->receiveUdp(header->id, std::move(delivered), deliverVideo);
+            targetHub->receiveUdp(header->id, deliveredCallId, std::move(delivered), deliverVideo);
     }
 
     void collectUplinkNacks(std::int64_t nowMs) {
@@ -606,7 +611,7 @@ struct UdpServer::Impl {
             }
             if (!s.audioOut.empty()) {
                 auto item = s.audioOut.pop();
-                if (!s.audioEp.alive(nowMs)) {
+                if (!s.downlinkCallId || !s.audioEp.alive(nowMs)) {
                     while (!s.audioOut.empty())
                         s.audioOut.pop();
                     continue;
@@ -616,10 +621,11 @@ struct UdpServer::Impl {
                 task.fd = s.audioEp.fd;
                 task.addr = s.audioEp.addr;
                 task.addrLen = s.audioEp.len;
+                task.callId = s.downlinkCallId;
                 if (item.kind == ChatQueue::Kind::Voice) {
                     task.fragCount = 0;
                     task.baseCounter = s.audioTxCounter++;
-                    task.single = buildAudioPacket(item.data);
+                    task.single = buildAudioPacket(task.callId, item.data);
                 } else {
                     const auto frags = fragmentCountFor(item.data.size());
                     if (!frags)
@@ -636,8 +642,8 @@ struct UdpServer::Impl {
             }
             if (!s.videoOut.empty()) {
                 auto pkt = s.videoOut.pop();
-                if (!pkt || pkt->size() <= 4 || !s.videoEp.alive(nowMs)) {
-                    if (!s.videoEp.alive(nowMs))
+                if (!pkt || pkt->size() <= 4 || !s.downlinkCallId || !s.videoEp.alive(nowMs)) {
+                    if (!s.downlinkCallId || !s.videoEp.alive(nowMs))
                         s.videoOut.discard(0, 0);
                     continue;
                 }
@@ -657,6 +663,7 @@ struct UdpServer::Impl {
                 task.fd = s.videoEp.fd;
                 task.addr = s.videoEp.addr;
                 task.addrLen = s.videoEp.len;
+                task.callId = s.downlinkCallId;
                 task.msgId = s.videoMsgId++;
                 task.flags = flags;
                 task.streamKind = streamKind;
@@ -664,7 +671,7 @@ struct UdpServer::Impl {
                 task.baseCounter = s.videoTxCounter;
                 s.videoTxCounter += frags;
                 if (flags & flagNackable)
-                    s.videoCache.store(task.msgId, flags, streamKind, pkt, nowMs);
+                    s.videoCache.store(task.callId, task.msgId, flags, streamKind, pkt, nowMs);
                 task.video = std::move(pkt);
                 return task;
             }
@@ -690,7 +697,7 @@ struct UdpServer::Impl {
                 sendRaw(task.fd, task.addr, task.addrLen, datagram);
             } else if (task.kind == TxTask::Kind::Audio) {
                 for (std::uint16_t i = 0; i < task.fragCount; ++i) {
-                    const auto plain = buildFragment(task.msgId, task.flags, task.streamKind, i,
+                    const auto plain = buildFragment(task.callId, task.msgId, task.flags, task.streamKind, i,
                                                      task.fragCount, task.single);
                     auto datagram = sealDatagram(Channel::Audio, Direction::ServerToClient, task.id,
                                                  task.baseCounter + i, task.key, plain);
@@ -698,7 +705,7 @@ struct UdpServer::Impl {
                 }
             } else if (task.kind == TxTask::Kind::Video && task.video) {
                 for (std::uint16_t i = 0; i < task.fragCount; ++i) {
-                    const auto plain = buildFragment(task.msgId, task.flags, task.streamKind, i,
+                    const auto plain = buildFragment(task.callId, task.msgId, task.flags, task.streamKind, i,
                                                      task.fragCount, *task.video);
                     auto datagram = sealDatagram(Channel::Video, Direction::ServerToClient, task.id,
                                                  task.baseCounter + i, task.key, plain);
@@ -760,24 +767,46 @@ void UdpServer::unregisterPeer(std::uint64_t udpId) {
     }
 }
 
-bool UdpServer::sendAudio(std::uint64_t udpId, const std::string& data, bool screenAudio) {
+void UdpServer::resetCall(std::uint64_t udpId) {
+    std::lock_guard lock(d->mutex);
+    auto it = d->sessions.find(udpId);
+    if (it == d->sessions.end())
+        return;
+    auto& s = *it->second;
+    s.downlinkCallId = 0;
+    s.audioReassembler.clear();
+    s.videoReassembler.clear();
+    while (!s.audioOut.empty())
+        s.audioOut.pop();
+    s.videoOut.discard(0, 0);
+    s.videoCache.clear();
+}
+
+bool UdpServer::sendAudio(std::uint64_t udpId, std::uint32_t callId, const std::string& data,
+                          bool screenAudio) {
+    if (!callId)
+        return false;
     const auto nowMs = monotonicMs();
     std::lock_guard lock(d->mutex);
     auto it = d->sessions.find(udpId);
     if (it == d->sessions.end() || !it->second->audioEp.alive(nowMs))
         return false;
+    it->second->downlinkCallId = callId;
     it->second->audioOut.push(data, screenAudio ? ChatQueue::Kind::ScreenAudio : ChatQueue::Kind::Voice);
     d->txCv.notify_one();
     return true;
 }
 
-bool UdpServer::sendVideo(std::uint64_t udpId, int sender, int kind, const VideoQueue::Packet& packet,
-                          VideoQueue::Frame frame) {
+bool UdpServer::sendVideo(std::uint64_t udpId, std::uint32_t callId, int sender, int kind,
+                          const VideoQueue::Packet& packet, VideoQueue::Frame frame) {
+    if (!callId)
+        return false;
     const auto nowMs = monotonicMs();
     std::lock_guard lock(d->mutex);
     auto it = d->sessions.find(udpId);
     if (it == d->sessions.end() || !it->second->videoEp.alive(nowMs))
         return false;
+    it->second->downlinkCallId = callId;
     it->second->videoOut.push(sender, kind, packet, frame);
     d->txCv.notify_one();
     return true;

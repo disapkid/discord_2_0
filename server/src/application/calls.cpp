@@ -63,6 +63,7 @@ void Hub::disconnectPeer(Peer& p) {
     p.out.stop();
     disconnectVideo(p);
     p.call.room = 0;
+    p.udpCallId = 0;
 }
 
 void Hub::watch(Peer& p, int id) {
@@ -133,6 +134,15 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
     const bool ring = room > 0 && p.call.room != room;
     if (p.call.room != room) {
         leaveVideoRoom(p);
+        if (udp)
+            udp->resetCall(p.udpId);
+        if (room) {
+            if (++p.nextUdpCallSeq == 0)
+                ++p.nextUdpCallSeq;
+            p.udpCallId = p.nextUdpCallSeq;
+        } else {
+            p.udpCallId = 0;
+        }
     } else {
         if (!screenAudio)
             stopScreenAudio(p);

@@ -982,8 +982,80 @@ TEST_F(Network, OneWayUdpProbeKeepsVoiceOnWebSocketUntilConfirmed) {
     ASSERT_GT(rxLen, 0);
     string rxPlain;
     ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(rxLen), rxPlain));
-    ASSERT_EQ(static_cast<domain::udp::PacketType>(rxPlain[0]), domain::udp::PacketType::Audio);
-    EXPECT_EQ(rxPlain.substr(1), prefix(a.id) + voiceUdp);
+    const auto rxAudio = domain::udp::parseAudioPacket(rxPlain);
+    ASSERT_TRUE(rxAudio.has_value());
+    EXPECT_NE(rxAudio->callId, 0u);
+    EXPECT_EQ(rxAudio->data, prefix(a.id) + voiceUdp);
+    ::close(fd);
+}
+
+TEST_F(Network, DelayedUdpVoiceFromPrivateCallIsDroppedInPublicRoom) {
+    Peer a(server, server.auth("Иван")), b(server, server.auth("Анна")), c(server, server.auth("Катя"));
+    a.send("dm", {{"id", b.id}});
+    const int dm = a.wait("channels").at("open");
+
+    a.send("voice", {{"active", true}, {"room", dm}});
+    const auto dmUsers = a.state(a.id, {{"room", dm}, {"voice", true}});
+    const auto selfDm = findItem(dmUsers, {{"id", a.id}});
+    ASSERT_TRUE(selfDm.contains("callId"));
+    const auto dmCallId = selfDm.at("callId").get<std::uint32_t>();
+    ASSERT_NE(dmCallId, 0u);
+    for (const auto& u : dmUsers)
+        if (u["id"] != a.id)
+            EXPECT_FALSE(u.contains("callId"));
+    b.voice(dm);
+    c.voice(-1);
+
+    // Switch Alice from the private DM call to public room -1 over /ws.
+    a.send("voice", {{"active", true}, {"room", -1}});
+    const auto pubUsers = a.state(a.id, {{"room", -1}, {"voice", true}});
+    const auto pubCallId = findItem(pubUsers, {{"id", a.id}}).at("callId").get<std::uint32_t>();
+    ASSERT_NE(pubCallId, 0u);
+    ASSERT_NE(pubCallId, dmCallId);
+    c.state(a.id, {{"room", -1}, {"voice", true}});
+
+    const auto port = static_cast<std::uint16_t>(a.hello.at("udpPorts").at(0).get<int>());
+    const auto udpId = domain::udp::parseUdpId(a.hello.at("udpId").get<string>());
+    ASSERT_TRUE(udpId.has_value());
+    std::array<std::uint8_t, domain::udp::keySize> key{};
+    ASSERT_TRUE(domain::udp::decodeHex(a.hello.at("udpKey").get<string>(), key.data(), key.size()));
+
+    auto sealClient = [&](std::uint64_t counter, std::string_view plain) {
+        string out(domain::udp::overhead + plain.size(), '\0');
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+        domain::udp::writeEnvelopeHeader(
+            bytes, {domain::udp::Channel::Audio, domain::udp::Direction::ClientToServer, *udpId, counter});
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, bytes);
+        crypto_aead_lock(bytes + domain::udp::overhead, bytes + domain::udp::headerSize, key.data(), nonce,
+                         bytes, domain::udp::headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        return out;
+    };
+
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port);
+
+    // Send a delayed UDP voice packet bearing the old DM callId followed by a new packet for public room -1.
+    const string privateVoice(960, 'x');
+    const string publicVoice(960, 'o');
+    const auto oldDgram = sealClient(1, domain::udp::buildAudioPacket(dmCallId, privateVoice));
+    const auto newDgram = sealClient(2, domain::udp::buildAudioPacket(publicCallId, publicVoice));
+    ASSERT_EQ(::sendto(fd, oldDgram.data(), oldDgram.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(oldDgram.size()));
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(::sendto(fd, newDgram.data(), newDgram.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(newDgram.size()));
+
+    // Carol in room -1 must only receive the public-room voice packet, never the delayed private one.
+    c.receive(a, publicVoice);
+    c.history();
     ::close(fd);
 }
 

@@ -23,7 +23,7 @@ inline constexpr std::size_t nonceSize = 24;
 inline constexpr std::size_t keySize = 32;
 inline constexpr std::size_t maxDatagram = 1200;
 inline constexpr std::size_t maxPlaintext = maxDatagram - overhead;
-inline constexpr std::size_t fragmentHeaderSize = 11;
+inline constexpr std::size_t fragmentHeaderSize = 15;
 inline constexpr std::size_t maxChunkSize = 1140;
 inline constexpr std::size_t maxMessageSize = 1024 * 1024 + 4;
 inline constexpr std::uint16_t maxFragments = 1024;
@@ -54,8 +54,14 @@ struct ProbePacket {
     std::uint32_t serverToken = 0;
 };
 
+struct AudioPacketView {
+    std::uint32_t callId = 0;
+    std::string_view data;
+};
+
 struct FragmentHeader {
     std::uint8_t flags = 0;
+    std::uint32_t callId = 0;
     std::uint32_t msgId = 0;
     std::uint16_t index = 0;
     std::uint16_t count = 0;
@@ -75,6 +81,7 @@ struct NackPacket {
 struct AssembledMessage {
     std::uint8_t flags = 0;
     std::uint8_t streamKind = 0;
+    std::uint32_t callId = 0;
     std::uint32_t msgId = 0;
     std::string payload;
 };
@@ -92,10 +99,12 @@ std::optional<ProbePacket> parseProbe(std::string_view plaintext, PacketType exp
 std::string buildAck(std::uint32_t serverToken);
 std::optional<std::uint32_t> parseAck(std::string_view plaintext);
 
-std::string buildAudioPacket(std::string_view audio);
+std::string buildAudioPacket(std::uint32_t callId, std::string_view audio);
+std::optional<AudioPacketView> parseAudioPacket(std::string_view plaintext);
 std::uint16_t fragmentCountFor(std::size_t payloadSize);
-std::string buildFragment(std::uint32_t msgId, std::uint8_t flags, std::uint8_t streamKind,
-                          std::uint16_t index, std::uint16_t count, std::string_view fullPayload);
+std::string buildFragment(std::uint32_t callId, std::uint32_t msgId, std::uint8_t flags,
+                          std::uint8_t streamKind, std::uint16_t index, std::uint16_t count,
+                          std::string_view fullPayload);
 std::optional<FragmentView> parseFragment(std::string_view plaintext);
 
 std::string buildNack(const NackPacket& nack);
@@ -113,6 +122,7 @@ class ReplayWindow {
 
 class RetransmitCache {
     struct Entry {
+        std::uint32_t callId = 0;
         std::uint32_t msgId = 0;
         std::uint8_t flags = 0;
         std::uint8_t streamKind = 0;
@@ -130,7 +140,7 @@ class RetransmitCache {
     void evictFront();
 
   public:
-    void store(std::uint32_t msgId, std::uint8_t flags, std::uint8_t streamKind,
+    void store(std::uint32_t callId, std::uint32_t msgId, std::uint8_t flags, std::uint8_t streamKind,
                std::shared_ptr<const std::string> payload, std::int64_t nowMs);
     std::optional<std::string> fragment(std::uint32_t msgId, std::uint16_t index, std::int64_t nowMs) const;
     void prune(std::int64_t nowMs);
@@ -141,6 +151,7 @@ class Reassembler {
     struct Slot {
         std::uint8_t flags = 0;
         std::uint8_t streamKind = 0;
+        std::uint32_t callId = 0;
         std::uint16_t count = 0;
         std::uint16_t received = 0;
         std::uint16_t maxIndex = 0;
@@ -154,8 +165,9 @@ class Reassembler {
     };
 
     std::map<std::uint32_t, Slot> inFlight;
-    std::deque<std::uint32_t> completed;
+    std::deque<std::uint64_t> completed;
     std::size_t totalBytes = 0;
+    std::uint32_t newestCallId = 0;
     std::uint32_t newestId = 0;
     bool hasNewest = false;
 
@@ -163,8 +175,8 @@ class Reassembler {
     static constexpr std::size_t maxTotalBytes = 4 * 1024 * 1024;
     static constexpr std::size_t maxCompleted = 64;
 
-    bool isCompleted(std::uint32_t id) const;
-    void markCompleted(std::uint32_t id);
+    bool isCompleted(std::uint32_t callId, std::uint32_t id) const;
+    void markCompleted(std::uint32_t callId, std::uint32_t id);
     void dropSlot(std::map<std::uint32_t, Slot>::iterator it);
 
   public:

@@ -110,9 +110,15 @@ TEST(UdpMedia, ValidatesEnvelopeHeaderNonceAndReplayWindow) {
     const auto parsedAck = parseAck(ack);
     ASSERT_TRUE(parsedAck.has_value());
     EXPECT_EQ(*parsedAck, 0x99aabbccu);
-    std::string zeroAck(5, '\0');
-    zeroAck[0] = static_cast<char>(PacketType::Ack);
-    EXPECT_FALSE(parseAck(zeroAck).has_value());
+    EXPECT_TRUE(buildAudioPacket(0, "abc").empty());
+    const auto audioPkt = buildAudioPacket(42u, "voice-pcm");
+    const auto parsedAudio = parseAudioPacket(audioPkt);
+    ASSERT_TRUE(parsedAudio.has_value());
+    EXPECT_EQ(parsedAudio->callId, 42u);
+    EXPECT_EQ(parsedAudio->data, "voice-pcm");
+    std::string zeroCallAudio = audioPkt;
+    zeroCallAudio[1] = zeroCallAudio[2] = zeroCallAudio[3] = zeroCallAudio[4] = '\0';
+    EXPECT_FALSE(parseAudioPacket(zeroCallAudio).has_value());
 }
 
 TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
@@ -124,13 +130,13 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
 
     auto shared = std::make_shared<const std::string>(big);
     RetransmitCache cache;
-    cache.store(10, flagNackable | flagKey, streamScreen, shared, 1000);
+    cache.store(7, 10, flagNackable | flagKey, streamScreen, shared, 1000);
 
     Reassembler rx;
     for (int i = count - 1; i >= 0; --i) {
         if (i == 3 || i == 17)
             continue;
-        const auto chunk = buildFragment(10, flagNackable | flagKey, streamScreen,
+        const auto chunk = buildFragment(7, 10, flagNackable | flagKey, streamScreen,
                                          static_cast<std::uint16_t>(i), count, big);
         const auto view = parseFragment(chunk);
         ASSERT_TRUE(view.has_value());
@@ -157,13 +163,20 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
         completed = rx.push(*view, 1020);
     }
     ASSERT_TRUE(completed.has_value());
+    EXPECT_EQ(completed->callId, 7u);
     EXPECT_EQ(completed->msgId, 10u);
     EXPECT_EQ(completed->streamKind, streamScreen);
     EXPECT_EQ(completed->payload, big);
 
     // Late duplicate fragment of completed msgId must be ignored.
-    const auto dup = buildFragment(10, flagNackable | flagKey, streamScreen, 0, count, big);
+    const auto dup = buildFragment(7, 10, flagNackable | flagKey, streamScreen, 0, count, big);
     EXPECT_FALSE(rx.push(*parseFragment(dup), 1025).has_value());
+    // Same msgId under a new callId is treated as a distinct call entry.
+    const auto nextCall = buildFragment(8, 10, flagNackable | flagKey, streamScreen, 0, 1, "fresh-call");
+    const auto nextDone = rx.push(*parseFragment(nextCall), 1026);
+    ASSERT_TRUE(nextDone.has_value());
+    EXPECT_EQ(nextDone->callId, 8u);
+    EXPECT_EQ(nextDone->payload, "fresh-call");
 
     // Non-nackable screen audio never emits NACKs and expires cleanly.
     const std::string audio(3844, 's');
@@ -172,7 +185,7 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
     for (std::uint16_t i = 0; i < audioCount; ++i) {
         if (i == 1)
             continue;
-        auto f = buildFragment(11, flagScreenAudio, streamScreenAudio, i, audioCount, audio);
+        auto f = buildFragment(7, 11, flagScreenAudio, streamScreenAudio, i, audioCount, audio);
         EXPECT_FALSE(rx.push(*parseFragment(f), 2000).has_value());
     }
     EXPECT_TRUE(rx.collectNacks(2050).empty());
@@ -181,10 +194,10 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
     // Keyframe completion evicts older incomplete deltas of the same stream.
     const std::string delta(3000, 'd');
     const auto deltaCount = fragmentCountFor(delta.size());
-    auto d0 = buildFragment(20, flagNackable, streamScreen, 0, deltaCount, delta);
+    auto d0 = buildFragment(7, 20, flagNackable, streamScreen, 0, deltaCount, delta);
     EXPECT_FALSE(rx.push(*parseFragment(d0), 3000).has_value());
     const std::string key(500, 'k');
-    auto k0 = buildFragment(21, flagNackable | flagKey, streamScreen, 0, 1, key);
+    auto k0 = buildFragment(7, 21, flagNackable | flagKey, streamScreen, 0, 1, key);
     auto keyDone = rx.push(*parseFragment(k0), 3005);
     ASSERT_TRUE(keyDone.has_value());
     EXPECT_EQ(keyDone->payload, key);

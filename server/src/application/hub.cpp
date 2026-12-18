@@ -75,6 +75,7 @@ Json Hub::presence(const Peer& viewer) {
                 if (p->watching == active && mediaReady(*p))
                     audience.insert(p->id);
             u["screenViewers"] = audience;
+            u["callId"] = active->udpCallId;
         }
     }
     return users;
@@ -227,7 +228,7 @@ void Hub::udpVideoLost(std::uint64_t udpId) {
     }
 }
 
-bool Hub::receiveUdp(std::uint64_t udpId, string data, bool video) {
+bool Hub::receiveUdp(std::uint64_t udpId, std::uint32_t callId, string data, bool video) {
     std::lock_guard lock(mutex);
     Peer* sender = nullptr;
     for (auto* p : peers)
@@ -235,7 +236,7 @@ bool Hub::receiveUdp(std::uint64_t udpId, string data, bool video) {
             sender = p;
             break;
         }
-    if (!sender)
+    if (!sender || !sender->call.room || !callId || callId != sender->udpCallId)
         return false;
     if (now() >= sender->recheck) {
         if (!db.lookupSession(sender->sessionId, now())) {
