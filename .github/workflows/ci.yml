@@ -200,7 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           packages=(krug-desktop-*-x86_64.pkg.tar.zst)
-          [[ ${#packages[@]} == 1 ]]
+          test "${#packages[@]}" -eq 1
           test -s "${packages[0]}"
           unzip -tq Krug-source.zip
           tar -tzf Krug-Server.tar.gz > /dev/null
@@ -240,10 +240,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Ожидается тег вида vX.Y.Z.' >&2
+            exit 1
+          fi
           sha256sum -c SHA256SUMS.txt
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
-          [[ "$commit" == "$GITHUB_SHA" ]]
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo 'Тег больше не указывает на проверенный коммит.' >&2
+            exit 1
+          fi
           tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
           if grep -Fxq "$GITHUB_REF_NAME" <<< "$tags"; then
             echo "Для $GITHUB_REF_NAME уже есть выпуск или черновик." >&2
