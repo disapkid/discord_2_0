@@ -1,6 +1,6 @@
 #undef NDEBUG
-#include "screen_h264.hpp"
-#include "vp8.hpp"
+#include "protocol/video_packet.hpp"
+#include "video/screen_h264.hpp"
 #include <QtEndian>
 #include <cassert>
 #include <cstdio>
@@ -20,6 +20,18 @@ void checkImage(const QImage& image) {
     // Y=81, U=90, V=240 gives (255,24,0) in limited BT.709. BT.601 would lose the green.
     const QRgb red = image.pixel(1919, 1079);
     assert(qRed(red) == 255 && qGreen(red) >= 20 && qGreen(red) <= 27 && qBlue(red) <= 2);
+}
+void checkDecoder(const screen::H264Decoder& decoder) {
+    const auto name = decoder.name();
+    if (name == QStringLiteral("H.264 · CPU"))
+        return;
+#ifdef Q_OS_WIN
+    assert(name == QStringLiteral("H.264 · D3D11VA"));
+#elif defined(Q_OS_LINUX)
+    assert(name == QStringLiteral("H.264 · VAAPI") || name == QStringLiteral("H.264 · NVDEC"));
+#else
+    assert(false);
+#endif
 }
 } // namespace
 
@@ -42,7 +54,9 @@ int main() {
     assert(decoder.decode({}).isNull());
     assert(decoder.decode(packet(1, false, delta)).isNull());
     checkImage(decoder.decode(packet(2, true, key)));
+    checkDecoder(decoder);
     checkImage(decoder.decode(packet(3, false, delta)));
+    checkDecoder(decoder);
     assert(decoder.decode(packet(5, false, delta)).isNull());
     assert(decoder.decode(packet(4, false, delta)).isNull());
     checkImage(decoder.decode(packet(0xffffffffu, true, key)));
@@ -62,5 +76,15 @@ int main() {
     assert(decoder.decode(packet(4, false, key)).isNull());
     assert(decoder.decode(packet(4, false, delta)).isNull());
     checkImage(decoder.decode(packet(5, true, key.mid(1)))); // Three-byte Annex B start code
+    // A restart is independently validated even after hardware probing succeeded.
+    assert(decoder.decode(packet(6, true, key.left(80))).isNull());
+    assert(decoder.decode(packet(7, false, delta)).isNull());
+    checkImage(decoder.decode(packet(8, true, key)));
+    checkImage(decoder.decode(packet(9, true, key)));
+    checkImage(decoder.decode(packet(10, false, delta)));
+    checkDecoder(decoder);
+    std::printf("Decoder: %s\n", qPrintable(decoder.name()));
+    if (qEnvironmentVariableIntValue("KRUG_REQUIRE_GPU_DECODE") && decoder.name() == "H.264 · CPU")
+        return 1;
     std::puts("H.264 IDR, P, BT.709, limits and recovery ok");
 }

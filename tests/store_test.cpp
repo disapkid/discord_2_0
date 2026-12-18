@@ -1,4 +1,5 @@
-#include "store.hpp"
+#include "infrastructure/sqlite_store.hpp"
+#include "domain/rules.hpp"
 
 #include <sqlite3.h>
 #include <filesystem>
@@ -23,7 +24,7 @@ template <class F> void rejected(F operation) {
 }
 
 void accounts() {
-    Store db(":memory:");
+    SqliteStore db(":memory:");
     CHECK(db.users().empty());
     const int first = db.addUser("ЁЖик-Ya", "hash");
     CHECK(db.credentials("ёжиК-YA") == std::make_pair(first, std::string("hash")));
@@ -84,7 +85,7 @@ void accounts() {
 }
 
 void chat() {
-    Store db(":memory:");
+    SqliteStore db(":memory:");
     const int a = db.addUser("Аня", "x");
     const int b = db.addUser("Боря", "x");
     const int c = db.addUser("Саша", "x");
@@ -156,7 +157,7 @@ void chat() {
 }
 
 void directMessages() {
-    Store db(":memory:");
+    SqliteStore db(":memory:");
     const int owner = db.addUser("Owner", "x");
     const int b = db.addUser("Боря", "x");
     const int c = db.addUser("Саша", "x");
@@ -194,7 +195,7 @@ void directMessages() {
 }
 
 void channels() {
-    Store db(":memory:");
+    SqliteStore db(":memory:");
     CHECK(db.voiceRooms() ==
           Json::array({{{"id", -1}, {"name", "Гостиная"}}, {{"id", -2}, {"name", "В игре"}}}));
     rejected([&] { db.addVoiceRoom("ГОСТИНАЯ"); });
@@ -248,7 +249,7 @@ void restart() {
     )");
     int channel = 0, latest = 0;
     {
-        Store db(path);
+        SqliteStore db(path);
         CHECK(db.users().size() == 2 && !db.isBanned(1));
         CHECK(db.voiceRooms().size() == 2 && db.channels().size() == 3);
         db.saveSession(1, "test", 100);
@@ -284,7 +285,7 @@ void restart() {
         db.setBanned(2, true);
     }
     {
-        Store db(path);
+        SqliteStore db(path);
         CHECK(db.lookupSession("test", 99) == 1);
         CHECK(db.credentials("антон").second == "hash");
         CHECK(db.channels().size() == 1 && db.channels().at(0).at("name") == "Лобби");
@@ -302,7 +303,7 @@ void restart() {
         CHECK(db.post(1, 1, "Новый", "second", 0).at("id") > latest);
     }
     {
-        Store db(path);
+        SqliteStore db(path);
         CHECK(db.voiceRooms().empty());
         CHECK(db.addVoiceRoom("В игре").at("id") == -3);
     }

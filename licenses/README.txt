@@ -1,4 +1,4 @@
-Third-party components in Doscord (Krug) 1.1.3
+Third-party components in Doscord (Krug) 1.1.4
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,
@@ -36,7 +36,7 @@ Desktop update signatures use Monocypher 4.0.3 (including the optional
 Ed25519 module). See Monocypher.txt and the notices in vendor/monocypher.
 https://monocypher.org/download/monocypher-4.0.3.tar.gz
 
-H.264 screen playback links directly to FFmpeg shared libraries libavcodec
+H.264 screen encoding and playback link directly to FFmpeg shared libraries libavcodec
 and libavutil (see FFmpeg above). Arch uses the system FFmpeg packages.
 The Windows build uses the NVENC API header from nv-codec-headers
 n12.1.14.0 (MIT license, see NVENC.txt and vendor/nvcodec/nvEncodeAPI.h).

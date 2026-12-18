@@ -1,6 +1,6 @@
 // Integration test against an empty loopback server. Substitute the devices only.
-#include "media.cpp"
-#include "window.cpp"
+#include "application/detail/media_state.hpp"
+#include "ui/detail/window.hpp"
 #include <QSignalSpy>
 #include <QTest>
 #include <iostream>
@@ -27,7 +27,7 @@ struct MediaTest {
     static bool allowsH264(Media& m) { return m.d->screenH264; }
 };
 
-namespace {
+namespace ui {
 void require(bool ok, const char* why) {
     if (!ok)
         throw std::runtime_error(why);
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
     QSettings().setValue("notices", false);
     QSettings().setValue("autoUpdate", false);
     try {
-        WatchTest::run(app.arguments()[1], app.arguments()[2]);
+        ui::WatchTest::run(app.arguments()[1], app.arguments()[2]);
         std::cout << "Watch UI, switch, sound, exit, host restart and moderation dialog OK\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

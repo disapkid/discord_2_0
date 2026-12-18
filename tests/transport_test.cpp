@@ -1,5 +1,5 @@
 // Run only against an empty, temporary Krug instance on loopback.
-#include "../client/transport.hpp"
+#include "network/transport.hpp"
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QFile>
@@ -13,7 +13,7 @@
 #include <iostream>
 #include <stdexcept>
 
-#include "media.cpp"
+#include "application/detail/media_state.hpp"
 #include <QPainter>
 #include <QRandomGenerator>
 #include <array>

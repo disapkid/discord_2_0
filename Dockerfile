@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ cmake ninja-build libsqlite3-dev libssl-dev python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt start.sh ./
-COPY src/ src/
+COPY server/ server/
 COPY vendor/ vendor/
 COPY tests/ tests/
 RUN cmake -B build -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \

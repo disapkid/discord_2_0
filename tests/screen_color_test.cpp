@@ -1,7 +1,7 @@
 #undef NDEBUG
-#include "screen_color.hpp"
-#include "screen_encoder.hpp"
-#include "vp8.hpp"
+#include "video/screen_color.hpp"
+#include "video/screen_encoder.hpp"
+#include "video/vp8.hpp"
 #include <QColorSpace>
 #include <QCoreApplication>
 #include <QElapsedTimer>

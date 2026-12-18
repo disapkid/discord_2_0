@@ -6,8 +6,8 @@
 #include <cassert>
 #include <cstdio>
 #include <memory>
-#include "media.hpp"
-#include "media.cpp"
+#include "application/media.hpp"
+#include "application/detail/media_state.hpp"
 
 struct MediaTest {
     static void screenSound() {

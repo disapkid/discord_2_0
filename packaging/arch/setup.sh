@@ -2,7 +2,7 @@
 # Launch only as the current user. Elevation applies to pacman alone.
 set -u
 cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
-package='krug-desktop-1.1.3-1-x86_64.pkg.tar.zst'
+package='krug-desktop-1.1.4-1-x86_64.pkg.tar.zst'
 release=${package#krug-desktop-}
 release=${release%-x86_64.pkg.tar.zst}
 client='portable/krug-desktop'

@@ -1,5 +1,46 @@
 // Device-free updater tests with a synthetic signing key and no real installer.
-#include "updater.cpp"
+#include "updates/detail/state.hpp"
+#include "monocypher/monocypher-ed25519.h"
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMouseEvent>
+#include <QSettings>
+using namespace updates;
+
+// Act like a slow connection. All HTTP requests stay inside this test.
+class PendingReply final : public QNetworkReply {
+  public:
+    PendingReply(const QNetworkRequest& req, QObject* parent) : QNetworkReply(parent) {
+        setRequest(req);
+        setUrl(req.url());
+        open(ReadOnly);
+    }
+    void abort() override {
+        setError(OperationCanceledError, "cancelled");
+        setFinished(true);
+        emit finished();
+    }
+    qint64 readData(char*, qint64) override { return -1; }
+};
+class FakeNetwork : public QNetworkAccessManager {
+  public:
+    int requests = 0;
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& req, QIODevice*) override {
+        ++requests;
+        return new PendingReply(req, this);
+    }
+};
+
+static void click(QPushButton* button) {
+    const auto pos = button->rect().center();
+    for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        QMouseEvent event(type, pos, button->mapToGlobal(pos), Qt::LeftButton,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(button, &event);
+    }
+}
 #include <QTemporaryDir>
 #include <iostream>
 #include <stdexcept>
@@ -49,12 +90,39 @@ struct UpdateTest {
             require(!trustedHost(QUrl(url)), "untrusted redirect");
         bool busy = true;
         QWidget window;
-        Updater updater(&window, [&] { return busy; });
+        FakeNetwork network;
+        Updater updater(&window, [&] { return busy; }, &network);
         auto& state = *updater.state;
         state.check();
         require(!state.active && state.deferred, "defer during call");
         state.automatic->setChecked(false);
         require(!state.deferred && !QSettings().value("autoUpdate").toBool(), "disable updates");
+        window.show();
+        updater.showSettings();
+        QApplication::processEvents();
+        auto* button = state.panel.findChild<QPushButton*>("checkUpdates");
+        require(button && button->isVisible() && button->isEnabled() && !network.requests,
+                "available on opening, no implicit request");
+        click(button);
+        require(network.requests == 1 && state.active && state.manual &&
+                    state.active->url().path().endsWith("/latest/download/krug-update.json") &&
+                    !state.target && button->isEnabled(),
+                "manual manifest check in call");
+        QMetaObject::invokeMethod(&state.idle, "timeout", Qt::DirectConnection);
+        require(state.active && !state.deferred, "call must not cancel manual manifest");
+        click(button);
+        require(!state.active && button->isEnabled(), "cancel active request");
+        busy = false;
+        click(button);
+        require(network.requests == 2 && state.active, "retry after cancellation");
+        state.active->abort();
+        require(!state.active && button->isEnabled(), "recover from network failure");
+        state.panel.hide();
+        updater.showSettings();
+        click(button);
+        require(network.requests == 3 && state.active, "retry on reopen");
+        click(button);
+        busy = true;
         state.release = release;
         state.path = dir + "/" + release.file;
         QFile file(state.path);

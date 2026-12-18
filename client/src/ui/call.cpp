@@ -1,0 +1,228 @@
+#include "ui/detail/window.hpp"
+#include "ui/icons.hpp"
+#include "app/version.hpp"
+#include <QtEndian>
+namespace ui {
+bool Window::activeScreen(int id) const {
+    const auto peer = user(id);
+    return room && id > 0 && id != me && peer["room"].toInt() == room && peer["screen"].toBool();
+}
+
+void Window::updateStreamSound() {
+    const bool available = watching && user(watching)["screenAudio"].toBool() && !deaf;
+    media.setStreamSource(available ? watching : 0);
+    const int volume = streamVolume->value();
+    const auto hint = !available ? (deaf ? QString("Звук звонка отключён") : QString("Показ без звука"))
+                      : volume   ? QString("Отключить звук демонстрации · %1%").arg(volume)
+                                 : QString("Включить звук демонстрации");
+    streamMute->setToolTip(hint);
+    streamMute->setAccessibleName(hint);
+    streamMute->setIcon(icon(available && volume ? "volume-2" : "headphone-off", weak, 17));
+    streamMute->setEnabled(available);
+    streamVolume->setVisible(available);
+    streamVolume->setToolTip(QString("Громкость демонстрации · %1%").arg(volume));
+}
+
+void Window::resetWatch() {
+    watchNonce.clear();
+    watchTitle->setToolTip({});
+    watchTimer.stop();
+    media.setStreamSource(0);
+    watchBar->hide();
+    if (const int old = std::exchange(watching, 0)) {
+        media.removePeer(old, 2);
+        removeTile(old, 2);
+    }
+}
+
+void Window::watchScreen(int id) {
+    if (id == watching || (id && (!mediaReady || !activeScreen(id))))
+        return;
+    // An older server still pushes every stream. Filter those frames locally.
+    const auto nonce = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (screenWatch && !net.send({{"type", "watch"}, {"id", id}, {"nonce", nonce}})) {
+        if (id)
+            return notice("Не удалось открыть показ. Проверьте соединение.");
+        notice("Просмотр закрыт. Сервер не получил команду остановки.");
+    }
+    resetWatch();
+    watching = id;
+    watchNonce = nonce;
+    if (id) {
+        watchTitle->setText("Подключаемся · " + user(id)["name"].toString());
+        updateStreamSound();
+        watchBar->show();
+        watchTimer.start(12000);
+    }
+    drawChannels();
+}
+
+QPushButton* Window::watchAction(const Object& peer, bool direct) {
+    const int id = peer["id"].toInt();
+    const bool selected = watching == id;
+    auto button = action(selected ? "Закрыть"
+                         : direct ? "Смотреть экран"
+                                  : "Смотреть",
+                         selected ? "leaveStream" : "watchStream");
+    button->setFixedHeight(direct ? 30 : 24);
+    button->setIcon(icon(selected ? "x" : "eye", selected ? "#d7d2ef" : "#ffffff", 14));
+    button->setIconSize(QSize(14, 14));
+    button->setEnabled(mediaReady);
+    const auto title = (selected ? "Выйти из просмотра · " : "Смотреть экран · ") + peer["name"].toString();
+    button->setAccessibleName(title);
+    button->setToolTip(title.toHtmlEscaped());
+    connect(button, &QPushButton::clicked, this, [this, id, selected] {
+        if (selected == (watching == id))
+            watchScreen(selected ? 0 : id);
+    });
+    return button;
+}
+
+void Window::join(int id) {
+    if ((!online) || !id || id == room || pending)
+        return;
+    if (room)
+        leave();
+    pending = id;
+    drawCall();
+    media.start();
+}
+
+void Window::leave() {
+    resetWatch();
+    bool wasInCall = room != 0;
+    room = pending = 0;
+    muted = deaf = false;
+    if (wasInCall && online)
+        net.send({{"type", "voice"}, {"active", false}});
+    media.stop();
+    for (auto t : tiles) {
+        t->hide();
+        t->deleteLater();
+    }
+    tiles.clear();
+    videoBox->hide();
+    speaking.clear();
+    videoOn[1] = videoOn[2] = waiting[1] = waiting[2] = false;
+    drawCall();
+    if (me)
+        drawChannels();
+}
+
+void Window::syncVoice() {
+    if (room && online) {
+        if (!net.send({{"type", "voice"},
+                       {"active", true},
+                       {"room", room},
+                       {"deaf", deaf},
+                       {"muted", muted},
+                       {"camera", videoOn[1]},
+                       {"screenHD", true},
+                       {"screenVP8", true},
+                       {"screenH264", Media::supportsH264()},
+                       {"screenAudio", screenAudio && videoOn[2] && sendSound->isChecked() && !deaf},
+                       {"screen", videoOn[2]}})) {
+            leave();
+            notice("Не удалось подключиться к звонку.");
+        }
+    }
+    drawCall();
+}
+
+void Window::drawCall() {
+    voicePanel->setVisible(room || pending);
+    const bool sharing = room && videoOn[2];
+    sendSound->setVisible(sharing && screenAudio);
+    sendSound->setEnabled(!deaf);
+    if (watching)
+        updateStreamSound();
+    const auto self = user(me);
+    const bool counted = sharing && screenWatch && self["screen"].toBool();
+    audience->setVisible(counted);
+    screenStatus->setVisible(sharing && (!counted || !self["screenViewers"].toArray().isEmpty()));
+    if (!room && !pending)
+        return;
+    voiceTitle->setText(pending ? "Подключение…" : "На связи");
+    truncate(voiceSubtitle, roomName(room ? room : pending), 204);
+    auto set = [](QToolButton* b, QString mark, QString text, QString ink, bool enabled) {
+        b->setIcon(icon(mark, ink));
+        b->setToolTip(text);
+        b->setAccessibleName(text);
+        b->setEnabled(enabled);
+    };
+    set(mic, (muted || deaf) ? "mic-off" : "mic",
+        (muted || deaf) ? "Включить микрофон" : "Выключить микрофон", (muted || deaf) ? red : weak,
+        room && !media.listeningOnly());
+    if (room && media.listeningOnly())
+        mic->setToolTip("Вы вошли без микрофона");
+    set(deafen, deaf ? "headphone-off" : "headphones", deaf ? "Включить звук" : "Отключить звук и микрофон",
+        deaf ? red : weak, room);
+    set(camera, videoOn[1] ? "video-off" : "video", videoOn[1] ? "Выключить камеру" : "Включить камеру",
+        videoOn[1] ? green : weak, room && mediaReady && !waiting[1]);
+    set(share, videoOn[2] ? "monitor-off" : "monitor-up",
+        videoOn[2] ? "Завершить показ" : "Показать экран или окно", videoOn[2] ? green : weak,
+        room && mediaReady && !waiting[2]);
+    if (waiting[2])
+        set(share, "x", "Отменить выбор экрана", accent, room && mediaReady);
+    if (waiting[1])
+        set(camera, "x", "Отменить включение камеры", accent, room && mediaReady);
+}
+
+void Window::toggleVideo(int kind) {
+    if (!room || !mediaReady)
+        return;
+    if (videoOn[kind] || waiting[kind]) {
+        media.stopVideo(kind);
+        return;
+    }
+    waiting[kind] = true;
+    drawCall();
+    if (kind == 1)
+        media.startCamera();
+    else
+        media.startScreen();
+}
+
+void Window::arrange() {
+    while (auto it = videos->takeAt(0))
+        delete it;
+    int n = 0, columns = tiles.size() > 4 ? 3 : tiles.size() > 1 ? 2 : 1;
+    for (auto t : tiles) {
+        videos->addWidget(t, n / columns, n % columns);
+        n++;
+    }
+    videoBox->setVisible(!tiles.isEmpty());
+}
+
+void Window::removeTile(int id, int kind) {
+    if (auto t = tiles.take(qint64(id) * 3 + kind)) {
+        t->hide();
+        t->deleteLater();
+        arrange();
+    }
+}
+
+void Window::display(int id, int kind, QImage image) {
+    if (!room)
+        return;
+    if (kind == 2 && (!watching || id != watching))
+        return;
+    id = id ? id : me;
+    // Voice state and video use different sockets. Ignore a late image after a stop event.
+    const auto peer = user(id);
+    if (!mediaReady ||
+        (id != me && (peer["room"].toInt() != room || !peer[kind == 1 ? "camera" : "screen"].toBool())))
+        return;
+    auto& tile = tiles[qint64(id) * 3 + kind];
+    if (!tile) {
+        if (kind == 2) {
+            watchTimer.stop();
+            watchTitle->setText("Экран · " + peer["name"].toString());
+        }
+        tile = new Tile(user(id)["name"].toString() + (kind == 2 ? " · Экран" : ""));
+        arrange();
+    }
+    tile->setImage(image);
+}
+
+} // namespace ui
