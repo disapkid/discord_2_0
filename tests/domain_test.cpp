@@ -87,6 +87,7 @@ TEST(Validation, NamesAreCaseInsensitiveAndCountUnicodeCharacters) {
     const auto name = std::string(23, 'a') + "🌙";
     EXPECT_EQ(domain::nameKey(name), name);
     EXPECT_THROW(domain::nameKey(name + "я"), UserError);
+    EXPECT_THROW(domain::nameKey(std::string("X\0Y", 3)), UserError);
     for (auto invalid : {"", " Анна", "Анна\u00a0", "Ан\u200bна", "a\nb", "a\u202eb"})
         EXPECT_THROW(domain::nameKey(invalid), UserError) << invalid;
 }
@@ -99,8 +100,8 @@ TEST(Validation, MessagesAllowLineBreaksButRequireVisibleContent) {
 }
 
 TEST(Validation, MalformedUtf8IsRejected) {
-    for (auto invalid :
-         {"\x80", "\xc0\xaf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf0\x9f"}) {
+    for (auto invalid : {"\x80", "\xc0\xaf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf0\x80\x80\x80",
+                         "\xf4\x90\x80\x80", "\xf0\x9f"}) {
         EXPECT_THROW(domain::validateText(invalid), UserError);
         EXPECT_THROW(domain::nameKey(invalid), UserError);
     }

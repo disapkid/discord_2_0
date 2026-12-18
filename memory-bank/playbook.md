@@ -4,6 +4,8 @@
 
 ## Быстрые проверки
 
+[Назначение каждого набора GoogleTest](../tests/README.md). Python в каталоге тестов только запускает сборку или временный сервер для Qt.
+
 При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. CMake не скачивает зависимости. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
 
 ```sh

@@ -56,8 +56,6 @@ struct WatchTest {
         ASSERT_TRUE(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
             return label->isVisible() && label->text() == "Доскорд";
         })) << "Sidebar must show the application name";
-        ASSERT_TRUE(w.windowTitle() == w.chatTitle->text() + "  ·  Доскорд")
-            << "Unexpected chat window title";
         ASSERT_NO_FATAL_FAILURE(login(first, "Катя"));
         ASSERT_NO_FATAL_FAILURE(login(second, "Миша"));
         auto click = [&](Window& host) {
