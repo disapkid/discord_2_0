@@ -702,7 +702,7 @@ class Krug {
   public:
     explicit Krug(const string& path)
         : db(path), directory(path + ".files"), invite(identity::invitation(path)),
-          origin(env("KRUG_ORIGIN")), name(env("KRUG_NAME", "Свой круг")) {
+          origin(env("KRUG_ORIGIN")), name(env("KRUG_NAME", "Доскорд")) {
         if (!origin.empty() && (origin.rfind("https://", 0) != 0 || origin.find('/', 8) != string::npos))
             throw std::runtime_error("KRUG_ORIGIN must be https://host[:port] without a trailing slash");
         if (!httplib::ws::impl::is_valid_utf8(name) || name.size() > 128)
@@ -828,7 +828,7 @@ int main() {
         app.setup(server);
         if (!server.bind_to_port(host, port))
             throw std::runtime_error("Cannot bind to " + host + ":" + std::to_string(port));
-        std::cout << "Круг · " << host << ":" << port << std::endl;
+        std::cout << "Доскорд · " << host << ":" << port << std::endl;
         return server.listen_after_bind() ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "Krug: " << e.what() << '\n';

@@ -1,3 +1,4 @@
+#include "version.hpp"
 #include <QApplication>
 #include <QWidget>
 #include <QIcon>
@@ -17,7 +18,8 @@ int main(int argc, char** argv) {
 #endif
     app.setOrganizationName("Krug");
     app.setApplicationName("Krug");
-    app.setApplicationDisplayName("Круг");
+    app.setApplicationVersion(krugVersion);
+    app.setApplicationDisplayName("Доскорд");
     app.setStyle(QStyleFactory::create("Fusion"));
     app.setWindowIcon(QIcon(":/logo.svg"));
     auto font = app.font();

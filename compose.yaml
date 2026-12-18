@@ -7,7 +7,7 @@ services:
       KRUG_BIND: 0.0.0.0
       KRUG_REGISTRATION: "${KRUG_REGISTRATION:-open}"
       KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}:${KRUG_HTTPS_PORT:-8443}"
-      KRUG_NAME: "${KRUG_NAME:-Свой круг}"
+      KRUG_NAME: "${KRUG_NAME:-Доскорд}"
     volumes:
       - chat:/data
     security_opt:

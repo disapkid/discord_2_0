@@ -46,6 +46,10 @@ struct WatchTest {
             MediaTest::enable(win.media);
             until([&] { return win.user(win.me)["room"].toInt() == -1; }, "Voice join");
         };
+        if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
+            QTest::qWait(80);
+            w.grab().save(QDir(qEnvironmentVariable("KRUG_UI_TEST_DIR")).filePath("welcome.png"));
+        }
         login(w, "Иван");
         login(first, "Катя");
         login(second, "Миша");
@@ -82,6 +86,31 @@ struct WatchTest {
         require(!w.watching && w.videoBox->isHidden() && w.watchBar->isHidden() && MediaTest::idle(w.media),
                 "Automatically opened screen");
         screenshot(&w, "room");
+        if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
+            auto post = [&](Window& sender, const QString& body) {
+                sender.net.send({{"type", "post"},
+                                 {"channel", w.current},
+                                 {"body", body},
+                                 {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+                QTest::qWait(100);
+            };
+            post(first, "Мы уже в гостиной. Кто с нами?");
+            post(second, "Я здесь! Показываю, где найти вход в пещеру.");
+            post(w, "Миш, у тебя слышно игру?");
+            post(second, "Да, звук включил. Нажми «Смотреть» рядом с моим именем.");
+            post(first, "А у меня на экране карта. Можно переключаться между нами.");
+            screenshot(&w, "preview");
+        }
+        Window fourth;
+        login(fourth, "Саша");
+        until([&] { return w.user(fourth.me)["room"].toInt() == -1; }, "Fourth participant");
+        if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
+            fourth.net.send({{"type", "post"},
+                             {"channel", w.current},
+                             {"body", "Я с вами. Карту вижу!"},
+                             {"nonce", QUuid::createUuid().toString(QUuid::WithoutBraces)}});
+            screenshot(&w, "group");
+        }
         click(first);
         until([&] { return joined(first); }, "Watch first");
         require(!first.sendSound->isChecked() && !w.streamVolume->isVisible(), "Audio must be opt-in");
@@ -124,7 +153,7 @@ struct WatchTest {
         require(picker && picker->isVisible(), "Command did not open dialog");
         auto next = picker->findChild<QPushButton*>("banConfirm");
         auto list = picker->findChild<QListWidget*>();
-        require(!next->isEnabled() && list->count() == 2, "Missing permission filter");
+        require(!next->isEnabled() && list->count() == 3, "Missing permission filter");
         list->setCurrentRow(0);
         require(next->isEnabled(), "Explicit selection");
         screenshot(picker, "picker");
@@ -165,6 +194,8 @@ struct WatchTest {
         require(!w.user(bystander)["banned"].toBool() && second.online, "Bystander");
         w.changeBan(target, false);
         until([&] { return !w.user(target)["banned"].toBool(); }, "Unban");
+        require(fourth.online && !w.user(fourth.me)["banned"].toBool(), "Fourth user stayed connected");
+        fourth.leave();
         w.leave();
         first.leave();
         second.leave();
@@ -187,6 +218,7 @@ int main(int argc, char** argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
     QSettings().setValue("notices", false);
+    QSettings().setValue("autoUpdate", false);
     try {
         WatchTest::run(app.arguments()[1], app.arguments()[2]);
         std::cout << "Watch UI, switch, sound, exit, host restart and moderation dialog OK\n";

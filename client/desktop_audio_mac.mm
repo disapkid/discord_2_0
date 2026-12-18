@@ -110,7 +110,7 @@ void DesktopAudio::start() {
                                              return;
                                          SCDisplay* display = content.displays.firstObject;
                                          if (error || !display) {
-                                             sink->target->failed("Разрешите Кругу запись экрана и "
+                                             sink->target->failed("Разрешите Доскорду запись экрана и "
                                                                   "системного звука в настройках macOS.");
                                              return;
                                          }

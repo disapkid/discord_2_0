@@ -25,7 +25,7 @@ bool shareable(const pa_sink_input_info& input) {
     const auto binary = property(PA_PROP_APPLICATION_PROCESS_BINARY);
     const auto name = property(PA_PROP_APPLICATION_NAME);
     return pid > 0 && pid != getpid() && binary != "krug-desktop" && name != "Krug" && name != "Круг" &&
-           property(PA_PROP_APPLICATION_ID) != "chat.krug.Krug";
+           name != "Доскорд" && property(PA_PROP_APPLICATION_ID) != "chat.krug.Krug";
 }
 
 // Every tap is tied to one playback stream, never the default recording source.
@@ -48,7 +48,7 @@ struct Tap {
         pa_proplist_sets(props, "node.dont-reconnect", "true");
         pa_proplist_sets(props, "node.dont-move", "true");
         pa_proplist_sets(props, "state.restore-target", "false");
-        stream = pa_stream_new_with_proplist(context, "Krug screen audio", &spec, nullptr, props);
+        stream = pa_stream_new_with_proplist(context, "Доскорд · звук показа", &spec, nullptr, props);
         pa_proplist_free(props);
         if (!stream || pa_stream_set_monitor_stream(stream, index) < 0)
             return false;
@@ -156,7 +156,7 @@ struct DesktopAudio::Impl {
         loop = pa_mainloop_new();
         if (!loop)
             return false;
-        context = pa_context_new(pa_mainloop_get_api(loop), "Krug");
+        context = pa_context_new(pa_mainloop_get_api(loop), "Доскорд");
         if (!context || pa_context_connect(context, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
             return false;
         bool connected = false;

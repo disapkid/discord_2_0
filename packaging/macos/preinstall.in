@@ -1,0 +1,49 @@
+#!/bin/bash
+# Installer supplies the package, selected location and destination volume.
+# Inspect the selected copy only. Never run or source anything from that directory.
+set -euo pipefail
+
+fail() { printf 'Доскорд · %s\n' "$1" >&2; exit 1; }
+unknown() { fail 'В выбранной папке уже есть неизвестный объект Krug.app. Выберите другую папку.'; }
+[[ $# -ge 3 && $2 == /* && $3 == /* ]] || fail 'Не удалось определить папку установки.'
+incoming='@PACKAGE_VERSION@'
+volume=${3%/}
+location=$2
+if [[ -n "$volume" && "$location" != "$volume" && "$location" != "$volume/"* ]]; then
+    location="$volume$location"
+fi
+[[ -d "$location" && -x "$location" ]] || fail 'Папка установки недоступна.'
+app="${location%/}/Krug.app"
+[[ ! -L "$app" ]] || unknown
+if [[ ! -e "$app" ]]; then
+    printf 'Новая установка Доскорда %s\n' "$incoming"
+    exit 0
+fi
+
+plist="$app/Contents/Info.plist"
+executable="$app/Contents/MacOS/Krug"
+[[ -d "$app" && ! -L "$app/Contents" && ! -L "$app/Contents/MacOS" &&
+   -f "$plist" && ! -L "$plist" && -f "$executable" && -x "$executable" && ! -L "$executable" ]] || unknown
+read_key() { /usr/bin/plutil -extract "$1" raw -expect string "$plist" 2>/dev/null; }
+[[ $(read_key CFBundleIdentifier) == chat.krug.desktop &&
+   $(read_key CFBundleExecutable) == Krug && $(read_key CFBundlePackageType) == APPL ]] || unknown
+installed=$(read_key CFBundleShortVersionString) || unknown
+pattern='^(0|[1-9][0-9]{0,9})([.](0|[1-9][0-9]{0,9})){2}$'
+[[ $installed =~ $pattern && $incoming =~ $pattern && $(read_key CFBundleVersion) == "$installed" ]] || unknown
+IFS=. read -r -a old <<< "$installed"
+IFS=. read -r -a new <<< "$incoming"
+for n in 0 1 2; do
+    if (( old[n] > new[n] )); then
+        fail "Уже установлена более новая версия $installed. Установка $incoming отменена."
+    elif (( old[n] < new[n] )); then
+        break
+    fi
+done
+
+# The previous «Круг» and «Доскорд» have the same executable and bundle ID.
+if result=$(/usr/sbin/lsof -nP -a -d txt -Fp -- "$executable" 2>&1); then
+    fail 'Закройте приложение «Круг» или «Доскорд» перед обновлением.'
+else
+    [[ $? == 1 && -z "$result" ]] || fail 'Не удалось проверить, запущено ли приложение.'
+fi
+printf 'Обновление Krug.app с версии %s до %s\n' "$installed" "$incoming"

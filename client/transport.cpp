@@ -189,7 +189,7 @@ void Transport::start(QString address, QJsonObject auth) {
     }
     watch(net_.get(request("/health", false)), [this, auth](QNetworkReply* health) {
         if (!success(health) || health->rawHeader("X-Krug") != "1") {
-            const QString reason = success(health) ? "По этому адресу нет сервера «Круг»" : problem(health);
+            const QString reason = success(health) ? "По этому адресу нет сервера «Доскорд»" : problem(health);
             token_.clear();
             emit signedOut();
             emit error(reason);

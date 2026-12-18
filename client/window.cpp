@@ -1,4 +1,6 @@
 #include "icons.hpp"
+#include "updater.hpp"
+#include "version.hpp"
 #include <QtEndian>
 #include "media.hpp"
 #include "messages.hpp"
@@ -339,6 +341,7 @@ class Window : public QWidget {
     int previousVolume = 80;
     QString watchNonce;
     QSystemTrayIcon tray;
+    Updater* updates = nullptr;
     Array users, channels, voiceRooms;
     bool channelManagement = false;
     int me = 0, current = 0, room = 0, pending = 0, ring = 0;
@@ -416,7 +419,7 @@ class Window : public QWidget {
         auto logo = label("");
         logo->setPixmap(QIcon(":/logo.svg").pixmap(46, 46));
         line->addWidget(logo);
-        line->addWidget(label("Круг", 29, "#ffffff", 750));
+        line->addWidget(label("Доскорд", 29, "#ffffff", 750));
         line->addStretch();
         left->addWidget(brand);
         left->addStretch();
@@ -482,6 +485,9 @@ class Window : public QWidget {
         stack->addWidget(submit);
         mode = action("", "link");
         stack->addWidget(mode);
+        auto version = action(QString("Доскорд %1  ·  Обновления").arg(krugVersion), "link");
+        connect(version, &QPushButton::clicked, this, [this] { updates->showSettings(); });
+        stack->addWidget(version);
         stack->addStretch();
         connect(mode, &QPushButton::clicked, this, [this] { setMode(!registration); });
         connect(submit, &QPushButton::clicked, this, [this, remember] {
@@ -552,7 +558,7 @@ class Window : public QWidget {
         sendSound = new QCheckBox("Звук всех приложений");
         sendSound->setObjectName("systemSound");
         sendSound->setToolTip("Зрители услышат звук других приложений, включая уведомления, даже если вы "
-                              "показываете одно окно. Звук самого Круга исключён.");
+                              "показываете одно окно. Звук самого Доскорда исключён.");
         sendSound->hide();
         v->addWidget(sendSound);
         connect(sendSound, &QCheckBox::toggled, this, [this](bool on) {
@@ -608,10 +614,13 @@ class Window : public QWidget {
             auto devices = menu.addAction(icon("headphones"), "Звук и видео");
             auto toggle = menu.addAction(icon(notices ? "bell-off" : "bell"),
                                          notices ? "Отключить уведомления" : "Включить уведомления");
+            auto update = menu.addAction(icon("download"), "Обновления Доскорда");
             auto copy = menu.addAction(icon("copy"), "Скопировать адрес сервера");
             menu.addSeparator();
             auto out = menu.addAction(icon("log-out", red), "Выйти из аккаунта");
             auto picked = menu.exec(prefs->mapToGlobal(QPoint(0, 0)));
+            if (picked == update)
+                updates->showSettings();
             if (picked == devices)
                 media.settings(this);
             if (picked == toggle) {
@@ -1315,7 +1324,7 @@ class Window : public QWidget {
         chatIcon->setPixmap(icon(dm ? "at-sign" : "hash", weak, 22).pixmap(22, 22));
         chatTitle->setText(ch["name"].toString());
         callButton->setVisible(dm);
-        setWindowTitle(chatTitle->text() + "  ·  " + serverName + "  ·  Круг");
+        setWindowTitle(chatTitle->text() + "  ·  " + serverName + "  ·  Доскорд");
         pane->openChannel(ch);
         drawChannels();
     }
@@ -1402,7 +1411,7 @@ class Window : public QWidget {
             QDBusMessage::createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                                            "org.freedesktop.Notifications", "Notify");
         QVariantMap hints{{"desktop-entry", "chat.krug.Krug"}};
-        message << QString("Круг") << uint(0) << QString("chat.krug.Krug") << title
+        message << QString("Доскорд") << uint(0) << QString("chat.krug.Krug") << title
                 << body.left(120).toHtmlEscaped() << QStringList{} << hints << int(4000);
         QDBusConnection::sessionBus().send(message);
 #else
@@ -1480,7 +1489,7 @@ class Window : public QWidget {
             incomingText->setText(user(event["user"].toInt())["name"].toString() + " звонит");
             incoming->show();
             ringTimer.start(30000);
-            notification("Круг", incomingText->text());
+            notification("Доскорд", incomingText->text());
         } else if (type == "error") {
             if (event["op"] == "voice")
                 leave();
@@ -1655,7 +1664,7 @@ class Window : public QWidget {
                 pane = nullptr;
             }
             pages->setCurrentIndex(0);
-            setWindowTitle("Круг");
+            setWindowTitle("Доскорд");
             submit->setEnabled(true);
             warning->clear();
         });
@@ -1780,7 +1789,7 @@ class Window : public QWidget {
   public:
     Window() {
         setObjectName("app");
-        setWindowTitle("Круг");
+        setWindowTitle("Доскорд");
         setMinimumSize(820, 570);
         resize(1180, 754);
         auto palette = qApp->palette();
@@ -1835,6 +1844,7 @@ class Window : public QWidget {
             #person:hover,#nav:hover,#hot:hover {background:#272831; color:#f1f1f5;}
             #selected {background:#383248; color:#e4daff; font-weight:650;}
         )");
+        updates = new Updater(this, [this] { return room != 0 || pending != 0 || ring != 0; });
         pages = new QStackedLayout(this);
         pages->setContentsMargins(0, 0, 0, 0);
         pages->addWidget(loginPage());
@@ -1848,7 +1858,7 @@ class Window : public QWidget {
         notices = QSettings().value("notices", true).toBool();
         if (QSystemTrayIcon::isSystemTrayAvailable()) {
             tray.setIcon(qApp->windowIcon());
-            tray.setToolTip("Круг");
+            tray.setToolTip("Доскорд");
             tray.show();
         }
         new QShortcut(QKeySequence::Find, this, [this] {

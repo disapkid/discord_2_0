@@ -1,4 +1,4 @@
-Third-party components in Krug 1.1.1
+Third-party components in Doscord (Krug) 1.1.2
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,
@@ -31,3 +31,7 @@ distributions include RNNoise and its default model. See RNNoise.txt.
 Source https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
 SHA-256 90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37
 Arch uses distribution packages for RNNoise and the PulseAudio client library.
+
+Desktop update signatures use Monocypher 4.0.3 (including the optional
+Ed25519 module). See Monocypher.txt and the notices in vendor/monocypher.
+https://monocypher.org/download/monocypher-4.0.3.tar.gz

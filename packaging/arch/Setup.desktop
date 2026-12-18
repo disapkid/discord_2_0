@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Install Krug
-Name[ru]=Установить Круг
-Comment=Install Krug or launch the portable client
+Name=Install Доскорд
+Name[ru]=Установить Доскорд
+Comment=Install Доскорд or launch the portable client
 Comment[ru]=Установить приложение или запустить без прав администратора
 Exec=/bin/bash -c "exec /bin/bash \\"\\$(/usr/bin/dirname -- \\"\\$1\\")/setup.sh\\"" krug %k
 Icon=system-software-install

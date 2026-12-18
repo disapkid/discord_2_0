@@ -16,3 +16,6 @@ __pycache__/
 /krug-backup-*/
 /download/
 /.env.??????
+
+*.pem
+*.key

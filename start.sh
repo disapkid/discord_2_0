@@ -67,7 +67,7 @@ command -v curl >/dev/null 2>&1 || fail 'Для проверки HTTPS нуже�
 
 export KRUG_DOMAIN="$domain" KRUG_HTTPS_PORT="$port" KRUG_TLS_MODE="$mode"
 if [ ! -f .env ]; then
-    printf 'KRUG_DOMAIN=%s\nKRUG_NAME="Свой круг"\n' "$domain" > .env
+    printf 'KRUG_DOMAIN=%s\nKRUG_NAME="Доскорд"\n' "$domain" > .env
 fi
 if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ]; then
     # Upgrade legacy settings without evaluating .env as shell code.
@@ -79,7 +79,7 @@ if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ]; then
     trap - EXIT
 fi
 origin="https://$domain:$port"
-echo "Круг · $origin · TLS $mode · входящие порты TCP $ports"
+echo "Доскорд · $origin · TLS $mode · входящие порты TCP $ports"
 "$@" config --quiet
 [ -d download ] || mkdir -m 755 download
 if ! "$@" up -d --build; then
@@ -106,7 +106,7 @@ while :; do
         code=$("$@" exec -T krug cat /data/krug.sqlite.invite)
         test -n "$code"
         echo 'Сервер доступен. Первый аккаунт получает права владельца.'
-        echo 'Вставьте ссылку в поле адреса в приложении «Круг». Сохраните её в секрете.'
+        echo 'Вставьте ссылку в поле адреса в приложении «Доскорд». Сохраните её в секрете.'
         printf '%s/#invite=%s\n' "$origin" "$code"
         exit 0
     fi

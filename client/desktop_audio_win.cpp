@@ -167,7 +167,7 @@ void DesktopAudio::start() {
     if (d->worker.joinable())
         return;
     if (QOperatingSystemVersion::current() < QOperatingSystemVersion::Windows11)
-        return fail("Для передачи звука приложений без голосов из «Круга» нужна Windows 11.");
+        return fail("Для передачи звука приложений без голосов из «Доскорда» нужна Windows 11.");
     if (!d->quit || !ResetEvent(d->quit.get()))
         return fail("Не удалось подготовить захват звука приложений.");
     try {

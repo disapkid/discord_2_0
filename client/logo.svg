@@ -1,5 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-<rect x="3" y="3" width="122" height="122" rx="39" fill="#aa98ff"/>
-<path d="M66 25c-24 0-43 16-43 38 0 10 4 18 11 25l-4 14 19-6c5 2 11 3 17 3 23 0 41-15 41-36 0-22-18-38-41-38Z" fill="#201937"/>
-<g fill="none" stroke="#bcaeff" stroke-linecap="round" stroke-width="8"><path d="M45 60v7m13-19v29m14-23v17m13-12v7"/></g>
+  <defs>
+    <linearGradient id="dusk" x1="25" y1="8" x2="95" y2="125" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9698FF"/>
+      <stop offset="0.55" stop-color="#BC97FF"/>
+      <stop offset="1" stop-color="#FFB7A9"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="37" fill="url(#dusk)"/>
+  <path fill="#21153D" d="M57 23H77Q96 23 96 42V72H99Q106 72 106 79V96Q106 103 99 103H94Q86 103 86 95V90H52L32 104Q22 111 22 99V79Q22 72 30 72Q38 60 40 43Q42 23 57 23Z"/>
+  <path fill="#FFF3E1" d="M50 50Q51 38 63 38H71Q84 38 84 51V57Q84 70 71 70H61L48 78Q44 81 45 76Q49 63 50 50Z"/>
+  <path d="M60 51V57M75 51V57" stroke="#21153D" stroke-width="7.5" stroke-linecap="round"/>
 </svg>

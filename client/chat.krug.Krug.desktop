@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Krug
-Name[ru]=Круг
+Name=Доскорд
+Name[ru]=Доскорд
 Comment=Text, voice, video and screen sharing
 Comment[ru]=Переписка, голос, видео и показ экрана
 Exec=krug-desktop

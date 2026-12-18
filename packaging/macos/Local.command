@@ -21,7 +21,7 @@ until /usr/bin/curl --noproxy '*' -sf --max-time 1 http://127.0.0.1:8787/health 
     sleep 0.25
 done
 kill -0 "$pid"
-echo 'При первом входе вставьте эту ссылку в поле адреса в приложении «Круг».'
+echo 'При первом входе вставьте эту ссылку в поле адреса в приложении «Доскорд».'
 printf 'http://127.0.0.1:8787/#invite=%s\n' "$(cat local-data/krug.sqlite.invite)"
 echo 'Этот адрес работает только на вашем Mac. Остановка сервера — Ctrl+C.'
 if [ -d Krug.app ]; then /usr/bin/open Krug.app; fi

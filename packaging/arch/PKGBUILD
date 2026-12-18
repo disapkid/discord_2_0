@@ -1,13 +1,14 @@
 # Local build from this source checkout. Run makepkg in packaging/arch.
 pkgname=krug-desktop
-pkgver=1.1.1
+pkgver=1.1.2
 pkgrel=1
-pkgdesc='Private text, voice, video and screen sharing client for Krug'
+pkgdesc='Доскорд — текстовые и голосовые каналы, видео и показ экрана'
 arch=('x86_64')
 depends=('glibc' 'libgcc' 'libstdc++' 'libvpx' 'libyuv' 'libpulse' 'rnnoise'
          'qt6-base>=6.8' 'qt6-svg' 'qt6-multimedia'
          'qt6-multimedia-ffmpeg' 'qt6-websockets' 'qt6-wayland' 'pipewire' 'xdg-desktop-portal')
-optdepends=('pipewire-pulse: Share application audio on PipeWire'
+optdepends=('polkit: Authenticate installation of in-app updates with pkexec'
+            'pipewire-pulse: Share application audio on PipeWire'
             'pulseaudio: Share application audio on PulseAudio'
             'xdg-desktop-portal-kde: ScreenCast on Plasma'
             'xdg-desktop-portal-gnome: ScreenCast on GNOME'

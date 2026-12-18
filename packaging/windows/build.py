@@ -16,19 +16,32 @@ def manifest(root):
     if not (root / 'Krug.exe').is_file() or not (root / 'platforms/qwindows.dll').is_file():
         raise ValueError('Expected Krug.exe and platforms/qwindows.dll in the deployment folder')
     install, remove, folders = [], [], set()
+    paths = []
     for path in files:
         relative = path.relative_to(root)
         if path.is_symlink() or relative.name.lower() == 'uninstall.exe':
             raise ValueError(f'Unexpected file {path}')
-        folder = '$INSTDIR'
-        for part in relative.parts[:-1]:
-            folder += '\\' + literal(part)
-            folders.add(folder)
-        install += [f'SetOutPath "{folder}"', f'File "{literal(path.as_posix())}"']
-        remove += [f'Delete "{folder}\\{literal(path.name)}"']
+        parts = [literal(part) for part in relative.parts]
+        for i in range(1, len(parts)):
+            folders.add('\\'.join(parts[:i]))
+        folder = '\\'.join(['$INSTDIR', *parts[:-1]])
+        name = '\\'.join(parts)
+        paths.append(name)
+        install += [f'SetOutPath "{folder}"', 'IfErrors stageFailed',
+                    f'File "{literal(path.as_posix())}"', 'IfErrors stageFailed']
+        remove.append(f'Delete "$INSTDIR\\{name}"')
     for folder in sorted(folders, key=lambda x: (-x.count('\\'), x)):
-        remove.append(f'RMDir "{folder}"')
+        remove.append(f'RMDir "$INSTDIR\\{folder}"')
+    # Keep the executable unavailable during the swap. Restore it last on rollback.
+    paths.remove('Krug.exe')
+    paths.append('Uninstall.exe')
+    prepare = [f'!insertmacro PrepareFolder "{folder}"' for folder in sorted(folders)]
+    replace = [f'!insertmacro ReplaceFile "{name}"' for name in paths]
+    restore = [f'!insertmacro RestoreFile "{name}"' for name in reversed(paths)]
     return '\n'.join(['!macro KRUG_INSTALL', *install, '!macroend',
+                      '!macro KRUG_PREPARE', *prepare, '!macroend',
+                      '!macro KRUG_REPLACE', *replace, '!macroend',
+                      '!macro KRUG_RESTORE', *restore, '!macroend',
                       '!macro KRUG_REMOVE', *remove, '!macroend', ''])
 
 def main():
