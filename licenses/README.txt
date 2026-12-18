@@ -1,4 +1,4 @@
-Third-party components in Krug 1.0.2
+Third-party components in Krug 1.1.0
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,
@@ -18,3 +18,10 @@ The server uses cpp-httplib 0.72.0 and nlohmann/json 3.12.0, both MIT.
 Source and notices are under vendor/ in the companion source archive.
 The Mac local server uses OpenSSL 4.1.0 (OpenSSL.txt) and SQLite 3.54.0
 (public domain, https://sqlite.org/). Linux builds use system libraries.
+
+Screen sharing uses libvpx (VP8) and libyuv. Windows and macOS binaries
+include libvpx v1.17.0 and libyuv revision 21e4fed99f7985967d2f41349e6492a20ef7eef0.
+See libvpx-LICENSE.txt, libvpx-PATENTS.txt, libyuv-LICENSE.txt and
+libyuv-PATENTS.txt. Upstream sources are available at
+https://github.com/webmproject/libvpx/tree/v1.17.0
+https://chromium.googlesource.com/libyuv/libyuv/+/21e4fed99f7985967d2f41349e6492a20ef7eef0

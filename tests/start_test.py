@@ -28,7 +28,12 @@ class StartTest(unittest.TestCase):
 case " $* " in
   *" version "*) echo "Docker Compose version v2.32.0" ;;
   *" up "*) echo started >> "$HOME/start.log"; test ! -f "$HOME/fail-up" ;;
-  *" exec "*|*" run "*) printf '%s\n' "$TEST_INVITE" ;;
+  *" exec -T krug printenv KRUG_REGISTRATION "*)
+    mode=$(sed -n 's/^KRUG_REGISTRATION=//p' .env)
+    printf '%s\n' "${KRUG_REGISTRATION:-${mode:-open}}" ;;
+  *" exec "*|*" run "*)
+    echo read >> "$HOME/invite.log"
+    printf '%s\n' "$TEST_INVITE" ;;
 esac
 ''')
         (self.bin / "docker-compose").symlink_to(self.bin / "docker")
@@ -45,16 +50,17 @@ printf 'HTTP/2 200\r\nX-Krug: 1\r\n\r\n'
         path.write_text("#!/bin/sh\nset -eu\n" + script + "\n", encoding="utf-8")
         path.chmod(0o700)
 
-    def launch(self, folder, *args):
+    def launch(self, folder, *args, **settings):
         if not (folder / "start.sh").exists():
             folder.mkdir(exist_ok=True)
             shutil.copy2(ROOT / "start.sh", folder)
-        for log in ("urls.log", "start.log"):
+        for log in ("urls.log", "start.log", "invite.log"):
             (self.root / log).write_text("", encoding="utf-8")
         return subprocess.run(
             ["/bin/sh", "./start.sh", *args], cwd=folder, input="", capture_output=True,
             encoding="utf-8", timeout=10,
-            env={"PATH": str(self.bin), "HOME": str(self.root), "TEST_INVITE": INVITE, "LC_ALL": "C"},
+            env={"PATH": str(self.bin), "HOME": str(self.root), "TEST_INVITE": INVITE, "LC_ALL": "C",
+                 **settings},
         )
 
     def check_origin(self, result, port):
@@ -77,6 +83,22 @@ printf 'HTTP/2 200\r\nX-Krug: 1\r\n\r\n'
         settings = (folder / ".env").read_text(encoding="utf-8")
         self.assertRegex(settings, r'''(?m)^KRUG_HTTPS_PORT=["']?9443["']?\s*$''')
         self.check_origin(self.launch(folder), 9443)
+
+    def test_closed_registration_keeps_invite_private(self):
+        folder = self.root / "closed"
+        folder.mkdir()
+        for mode, settings in (("open", {"KRUG_REGISTRATION": "closed"}), ("closed", {})):
+            (folder / ".env").write_text(f"KRUG_DOMAIN={DOMAIN}\nKRUG_REGISTRATION={mode}\n", encoding="utf-8")
+            result = self.launch(folder, **settings)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(f"https://{DOMAIN}:8443", result.stdout)
+            self.assertIn("Регистрация закрыта", result.stdout)
+            self.assertIn("docker compose exec -T krug cat /data/krug.sqlite.invite", result.stdout)
+            self.assertNotIn("#invite=", output)
+            self.assertNotIn(INVITE, output)
+            self.assertFalse((self.root / "invite.log").read_text())
+        self.check_origin(self.launch(folder, KRUG_REGISTRATION="open"), 8443)
 
     def test_https_address(self):
         self.check_origin(self.launch(self.root / "url", f"https://{DOMAIN}:9443/"), 9443)

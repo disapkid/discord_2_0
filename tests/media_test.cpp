@@ -10,6 +10,67 @@
 #include "media.cpp"
 
 struct MediaTest {
+    static void video() {
+        screen::VideoEncoder enc;
+        screen::VideoDecoder dec;
+        const QSize hd(1920, 1080);
+        QImage source(hd, QImage::Format_RGB32);
+        source.fill(Qt::cyan);
+        assert(enc.encode({}, 0, 0, false).isEmpty());
+        auto key = enc.encode(source, 1, 0, false);
+        assert(screen::isKeyframe(key) && key.size() <= screen::packetLimit);
+        assert(dec.decode(key).size() == hd);
+        auto delta = enc.encode(source, 17, 0, false);
+        assert(screen::isVp8(delta) && !screen::isKeyframe(delta));
+        assert(dec.decode(delta).size() == hd);
+        // Lose one frame in transit. Never render a delta against a stale reference.
+        assert(!enc.encode(source, 34, 0, false).isEmpty());
+        assert(dec.decode(enc.encode(source, 51, 0, false)).isNull());
+        assert(dec.decode(delta).isNull());
+        auto recovery = enc.encode(source, 68, 1, true);
+        assert(screen::isKeyframe(recovery) && dec.decode(recovery).size() == hd);
+        auto bad = key;
+        bad[5] = 0;
+        assert(dec.decode(bad).isNull());
+        bad = key;
+        qToLittleEndian<quint16>(8192, bad.data() + screen::videoHeader + 6);
+        assert(dec.decode(bad).isNull());
+        assert(dec.decode(key.left(screen::videoHeader + 2)).isNull());
+        assert(dec.decode(key + QByteArray(screen::packetLimit, 'x')).isNull());
+        assert(dec.decode(key).size() == hd);
+        // Resized input must leave black bars, not stale pixels from the previous screen.
+        auto resized = enc.encode(source.copy(0, 0, 500, 700), 85, 2, false);
+        assert(screen::isKeyframe(resized));
+        auto shown = dec.decode(resized);
+        assert(shown.size() == hd && qGray(shown.pixel(10, 540)) < 10 && qGray(shown.pixel(960, 540)) > 100);
+        assert(screen::isKeyframe(enc.encode(source, 900, 0, false)));
+
+        Media m;
+        m.d->running = true;
+        m.d->profile = screen::FullHD60;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        qint64 backlog = 220 * 1024;
+        m.setVideoBacklog([&] { return backlog; });
+        m.setScreenPeers(true, false, false, true);
+        m.d->pumpScreen();
+        assert(cast->announced && !cast->busy);
+        m.setScreenPeers(true, true, false, true);
+        assert(cast->draining && !cast->busy && m.d->pressure == 1);
+        backlog = 100 * 1024;
+        m.d->pumpScreen();
+        assert(!cast->busy);
+        backlog = 0;
+        m.d->pumpScreen();
+        assert(cast->busy && !cast->draining);
+        m.d->pool.waitForDone();
+        QCoreApplication::processEvents();
+        m.setScreenPeers(true, true, true, false);
+        assert(!m.d->liveMode() && cast->refresh);
+        m.stop();
+        puts("VP8 1080p: gaps, key recovery, packet limits, resize, backpressure and fallback OK");
+    }
     static void screenShare() {
         QImage still(1920, 1080, QImage::Format_RGB32);
         still.fill(QColor(21, 22, 30));
@@ -221,4 +282,5 @@ int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     MediaTest::run();
     MediaTest::screenShare();
+    MediaTest::video();
 }

@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -26,13 +27,14 @@ class Server:
         self.binary, self.db = binary, db
 
     @contextmanager
-    def run(self):
+    def run(self, **settings):
         with socket.socket() as probe:
             probe.bind((HOST, 0))
             self.addr = probe.getsockname()
         self.origin = f"http://{HOST}:{self.addr[1]}"
         env = {k: v for k, v in os.environ.items() if not k.startswith("KRUG_")}
         env.update(KRUG_PORT=str(self.addr[1]), KRUG_DB=str(self.db), KRUG_INVITE=INVITE)
+        env.update(settings)
         proc = subprocess.Popen([self.binary], cwd=ROOT, env=env)
         try:
             deadline = time.monotonic() + 10
@@ -264,7 +266,7 @@ def test_video(server, clients, cookies):
         for i, client in enumerate(clients):
             room = -1 if i < 2 else -2
             client.send("voice", active=True, room=room, camera=True, screen=True)
-            wait_state(client, client, room=room, camera=True, screen=True, screenHD=False)
+            wait_state(client, client, room=room, camera=True, screen=True, screenHD=False, screenVP8=False)
         # A frame in one room must never queue ahead of valid data in the other.
         for source, kind in ((0, 1), (2, 2), (0, 2), (2, 1)):
             data = bytes([kind]) + os.urandom(70_000)
@@ -274,14 +276,41 @@ def test_video(server, clients, cookies):
         # HD is also a receiver capability. A viewer can advertise it without
         # sharing their own screen. Legacy updates and leaving both clear it.
         a, b = clients[:2]
-        b.send("voice", active=True, room=-1, screenHD=True)
-        wait_state(a, b, voice=True, screen=False, screenHD=True)
+        b.send("voice", active=True, room=-1, screenHD=True, screenVP8=True)
+        wait_state(a, b, voice=True, screen=False, screenHD=True, screenVP8=True)
+
+        def vp8(seq, key=0):
+            return b"\x02KVP8" + struct.pack("<BI", key, seq) + b"encoded"
+
+        def relay(packet):
+            streams[0].send_frame(2, packet)
+            assert streams[1].wait("video") == struct.pack("<I", a.id) + packet
+
+        # A sender must advertise the codec. The camera frame is an ordered
+        # barrier on the same socket, so an unexpected screen frame fails here.
+        camera = b"\x01camera"
+        streams[0].send_frame(2, vp8(0, 1))
+        relay(camera)
+        a.send("voice", active=True, room=-1, camera=True, screen=True, screenHD=True, screenVP8=True)
+        wait_state(b, a, screen=True, screenHD=True, screenVP8=True)
+        streams[0].send_frame(2, vp8(0, 1)[:10])
+        streams[0].send_frame(2, vp8(0, 2))
+        relay(camera)
+        # A full second of screen video and simultaneous camera fits both budgets.
+        for i in range(60):
+            relay(vp8(0x01234500 + i, int(i == 0)))
+            if i % 3 == 0:
+                relay(camera)
+
         b.send("voice", active=True, room=-1)
-        wait_state(a, b, voice=True, screenHD=False)
-        b.send("voice", active=True, room=-1, screen=True, screenHD=True)
-        wait_state(a, b, screen=True, screenHD=True)
-        b.send("voice", active=False, screenHD=True)
-        wait_state(a, b, voice=False, screen=False, screenHD=False)
+        wait_state(a, b, voice=True, screenHD=False, screenVP8=False)
+        streams[0].send_frame(2, vp8(100, 1))
+        relay(camera)
+        relay(b"\x02\xff\xd8jpeg\xff\xd9")
+        b.send("voice", active=True, room=-1, screen=True, screenHD=True, screenVP8=True)
+        wait_state(a, b, screen=True, screenHD=True, screenVP8=True)
+        b.send("voice", active=False, screenHD=True, screenVP8=True)
+        wait_state(a, b, voice=False, screen=False, screenHD=False, screenVP8=False)
 
 
 def test_permissions(a, b, c, d, message):
@@ -338,6 +367,28 @@ def test_private_file(server, clients, cookies):
     server.http(url, cookie=cookies[0], expect=(404,))
 
 
+def test_closed_registration(server):
+    def register(name):
+        body = dict(name=name, password=PASSWORD, invite=INVITE)
+        return server.http("/api/register", body, expect=(200, 403))
+
+    with server.run(KRUG_REGISTRATION="closed"):
+        server.http("/api/register", dict(name="Аня", password=PASSWORD, invite="wrong"), expect=(403,))
+        names = ("Аня", "Вова")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cookies = list(pool.map(register, names))
+        assert sum(bool(cookie) for cookie in cookies) == 1, "Closed bootstrap must admit only one owner"
+        owner = next(i for i, cookie in enumerate(cookies) if cookie)
+        server.http("/api/invite", cookie=cookies[owner], expect=(403,))
+        with server.ws(cookies[owner]) as client:
+            assert len(client.hello["users"]) == 1 and client.hello["users"][0]["role"] == "owner"
+    with server.run(KRUG_REGISTRATION="closed"):
+        server.http("/api/login", dict(name=names[owner], password=PASSWORD))
+        assert not register(names[1 - owner]), "Registration unexpectedly reopened on restart"
+    with server.run(KRUG_REGISTRATION="open"):
+        assert register(names[1 - owner]), "Registration did not reopen"
+
+
 def run(server):
     names = ("Ира", "Олег", "Сева", "Лера")
     login = dict(name=names[0], password=PASSWORD)
@@ -378,7 +429,9 @@ def run(server):
             assert client.id == saved["user"]
             assert client.history(channel) == [saved]
             assert all(not u["voice"] for u in client.hello["users"])
-    print("OK: authentication, four clients, chat, voice, video, roles, pins, search, DM files, restart")
+    test_closed_registration(Server(server.binary, server.db.with_name("closed.sqlite")))
+    print("OK: authentication, four clients, chat, voice, JPEG and VP8 relay, roles, pins, search,"
+          " DM files, restart, closed registration")
 
 
 if __name__ == "__main__":

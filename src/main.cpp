@@ -77,8 +77,9 @@ struct Peer {
     string videoKey = identity::token();
     Outbox* video = nullptr;
     int room = 0;
-    bool muted = false, deaf = false, camera = false, screen = false, screenHD = false;
-    Rate chat{}, audio{}, frames{};
+    bool muted = false, deaf = false, camera = false, screen = false;
+    bool screenHD = false, screenVP8 = false;
+    Rate chat{}, audio{}, cameraFrames{}, screenFrames{};
     void send(const Json& json) { out.push(json.dump()); }
 };
 
@@ -86,6 +87,7 @@ class Krug {
     std::mutex mutex;
     Store db;
     const string directory, invite, origin, name;
+    const string registration = env("KRUG_REGISTRATION", "open");
     std::set<Peer*> peers;
     Rate auth{}, uploads{};
     static constexpr int expiry = 30 * 24 * 3600;
@@ -121,6 +123,7 @@ class Krug {
             u["camera"] = active && active->camera;
             u["screen"] = active && active->screen;
             u["screenHD"] = active && active->screenHD;
+            u["screenVP8"] = active && active->screenVP8;
         }
         return users;
     }
@@ -163,7 +166,7 @@ class Krug {
                 throw UserError("Вы уже в звонке на другом устройстве.");
         bool muted = cmd.value("muted", false), deaf = cmd.value("deaf", false);
         bool camera = cmd.value("camera", false), screen = cmd.value("screen", false);
-        bool screenHD = cmd.value("screenHD", false);
+        bool screenHD = cmd.value("screenHD", false), screenVP8 = cmd.value("screenVP8", false);
         const bool ring = room > 0 && p.room != room;
         if (p.room != room) {
             discardSentVideo(p);
@@ -172,8 +175,10 @@ class Krug {
         } else {
             if (p.camera && !camera)
                 discardSentVideo(p, 1);
-            if (p.screen && !screen)
+            if (p.screen && (!screen || (p.screenVP8 && !screenVP8)))
                 discardSentVideo(p, 2);
+            if (p.video && p.screenVP8 && !screenVP8)
+                p.video->discardVideo(0, 2);
         }
         p.room = room;
         p.deaf = room && deaf;
@@ -181,6 +186,7 @@ class Krug {
         p.camera = room && p.video && camera;
         p.screen = room && p.video && screen;
         p.screenHD = room && screenHD;
+        p.screenVP8 = room && screenVP8;
         usersChanged();
         if (ring)
             for (auto* other : peers) {
@@ -272,23 +278,41 @@ class Krug {
     void relay(Peer& sender, string frame, bool video) {
         if (!sender.room)
             return;
+        using Frame = VideoQueue::Frame;
+        Frame encoding = Frame::Jpeg;
+        int kind = 0;
         if (video) {
-            if (frame.size() < 4 || frame.size() > 1024 * 1024 || !sender.frames.allow(60))
+            if (frame.size() < 4 || frame.size() > 1024 * 1024)
                 return;
-            if (!((frame[0] == 1 && sender.camera) || (frame[0] == 2 && sender.screen)))
+            kind = frame[0];
+            // Separate budgets leave headroom for jitter at 60 fps plus camera.
+            if (kind == 1 && sender.camera) {
+                if (!sender.cameraFrames.allow(30))
+                    return;
+            } else if (kind == 2 && sender.screen) {
+                if (!sender.screenFrames.allow(80))
+                    return;
+                if (frame.compare(1, 4, "KVP8") == 0) {
+                    // kind | KVP8 | key flag | uint32 LE sequence | encoded frame
+                    if (!sender.screenVP8 || frame.size() <= 10 || (frame[5] != 0 && frame[5] != 1))
+                        return;
+                    encoding = frame[5] ? Frame::VP8Key : Frame::VP8Delta;
+                }
+            } else {
                 return;
+            }
         } else if (sender.muted || frame.size() != 960 || !sender.audio.allow(85))
             return;
         frame.insert(0, 4, '\0');
         for (int i = 0; i < 4; i++)
             frame[i] = char((unsigned(sender.id) >> (8 * i)) & 255U);
         // All recipients share a single immutable copy of the encoded image.
-        const auto packet = video ? std::make_shared<const string>(frame) : nullptr;
+        const auto packet = video ? std::make_shared<const string>(std::move(frame)) : nullptr;
         for (auto* target : peers)
             if (target->room == sender.room && target != &sender) {
                 if (video) {
-                    if (target->video)
-                        target->video->pushVideo(sender.id, frame[4], packet);
+                    if (target->video && (encoding == Frame::Jpeg || target->screenVP8))
+                        target->video->pushVideo(sender.id, kind, packet, encoding);
                 } else if (!target->deaf)
                     target->out.push(frame, true);
             }
@@ -397,6 +421,10 @@ class Krug {
         }
     }
 
+    // Called with the hub mutex. A fresh closed installation can still create
+    // its first account (the owner) with the regular invitation.
+    bool registrationClosed() { return registration == "closed" && !db.users().empty(); }
+
     void authenticate(const Request& req, Response& res, bool create) {
         const auto cmd = parse(req.body);
         const auto user = text(cmd, "name"), password = text(cmd, "password");
@@ -407,6 +435,8 @@ class Krug {
             throw UserError("Введите имя и пароль от 8 символов (до 256 байт).");
         {
             Guard lock(mutex);
+            if (create && registrationClosed())
+                return fail(res, 403, "Регистрация на сервере закрыта.");
             if (!auth.allow(40, 60s))
                 return fail(res, 429, "Лимит входов. Повторите через минуту.");
             if (create && !identity::equal(invite, text(cmd, "invite")))
@@ -421,6 +451,9 @@ class Krug {
             return fail(res, 401, "Неверное имя или пароль.");
         auto token = identity::token();
         Guard lock(mutex);
+        // Another registration could have created the owner during PBKDF2.
+        if (create && registrationClosed())
+            return fail(res, 403, "Регистрация на сервере закрыта.");
         int uid = create ? db.addUser(user, hash) : credentials.first;
         db.saveSession(uid, identity::digest(token), now() + expiry);
         if (create)
@@ -507,6 +540,8 @@ class Krug {
             throw std::runtime_error("KRUG_ORIGIN must be https://host[:port] without a trailing slash");
         if (!httplib::ws::impl::is_valid_utf8(name) || name.size() > 128)
             throw std::runtime_error("Invalid KRUG_NAME");
+        if (registration != "open" && registration != "closed")
+            throw std::runtime_error("KRUG_REGISTRATION must be open or closed");
         fs::create_directories(directory);
     }
 
@@ -566,10 +601,11 @@ class Krug {
         server.Get("/api/invite", [this](const Request& req, Response& res) {
             Guard lock(mutex);
             int uid = db.lookupSession(session(req), now());
-            if (uid && role(uid) != "member")
-                answer(res, {{"invite", invite}});
-            else
-                fail(res, 403, "Приглашения доступны только администраторам.");
+            if (!uid || role(uid) == "member")
+                return fail(res, 403, "Приглашения доступны только администраторам.");
+            if (registrationClosed())
+                return fail(res, 403, "Регистрация на сервере закрыта.");
+            answer(res, {{"invite", invite}});
         });
         server.Post("/api/logout", [this](const Request& req, Response& res) {
             Guard lock(mutex);

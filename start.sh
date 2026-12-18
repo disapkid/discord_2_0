@@ -94,6 +94,15 @@ i=0
 while :; do
     if curl --max-time 4 -fsS -D - -o /dev/null "$origin/health" 2>/dev/null |
         grep -Eiq '^x-krug: *1[[:space:]]*$'; then
+        # Inspect the effective Compose setting, including environment overrides.
+        registration=$("$@" exec -T krug printenv KRUG_REGISTRATION)
+        if [ "$registration" = closed ]; then
+            echo "Сервер доступен по адресу $origin. Регистрация закрыта."
+            echo 'Если аккаунтов ещё нет, зарегистрируйте владельца. Команда ниже покажет код для первого входа.'
+            echo "$* exec -T krug cat /data/krug.sqlite.invite"
+            exit 0
+        fi
+        [ "$registration" = open ] || fail 'Не удалось определить режим регистрации.'
         code=$("$@" exec -T krug cat /data/krug.sqlite.invite)
         test -n "$code"
         echo 'Сервер доступен. Первый аккаунт получает права владельца.'

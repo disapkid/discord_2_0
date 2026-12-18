@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QString>
 #include <memory>
+#include <functional>
 
 class QWidget;
 
@@ -23,8 +24,10 @@ class Media final : public QObject {
     void receiveAudio(const QByteArray& data);
     void receiveVideo(const QByteArray& data);
     void removePeer(int id, int kind = 0);
-    void setScreenPeers(bool hd, bool confirmed, bool newViewer);
+    void setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8 = false);
     void videoCongested();
+    void setVideoBacklog(std::function<qint64()> queuedBytes);
+    void clearViewers();
     void startCamera();
     void startScreen(QWidget* parent);
     void stopVideo(int kind);
@@ -39,6 +42,7 @@ class Media final : public QObject {
     void stopped();
     void videoState(int kind, bool active);
     void screenSize(QSize resolution);
+    void screenRate(QSize resolution, int fps, bool vp8);
 
   private:
     friend struct MediaTest;

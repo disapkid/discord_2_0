@@ -17,11 +17,13 @@ class Transport : public QObject {
     explicit Transport(QObject* parent = nullptr);
     ~Transport() override;
 
-    void login(QString address, QString name, QString password, QString invite = QString());
+    void login(QString address, QString name, QString password, QString invite = QString(),
+               bool remember = false);
     void resume(QString address);
     void logout();
     bool send(QJsonObject obj);
     void sendAudio(QByteArray data);
+    qint64 videoBacklog() const;
     void sendVideo(QByteArray data);
     void upload(int channel, QString path, QString body, QString nonce, int reply);
     void download(QString id, QString path);
@@ -49,6 +51,7 @@ class Transport : public QObject {
     QString videoKey_;
     QWebSocket* chat_ = nullptr;
     QWebSocket* video_ = nullptr;
+    bool remember_ = false;
     bool chatReady_ = false;
     bool videoReady_ = false;
     QTimer retryChat_, retryVideo_;

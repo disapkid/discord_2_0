@@ -1,4 +1,5 @@
 #include "icons.hpp"
+#include <QtEndian>
 #include "media.hpp"
 #include "messages.hpp"
 #include "transport.hpp"
@@ -233,6 +234,9 @@ class Tile : public QWidget {
     QImage frame;
     QString title;
     QPointer<Tile> big;
+    QElapsedTimer stats;
+    int count = 0, displayedRate = -1;
+    bool newImage = false;
 
   public:
     explicit Tile(QString title) : title(title) {
@@ -247,6 +251,7 @@ class Tile : public QWidget {
     }
     void setImage(QImage image) {
         frame = image;
+        newImage = true;
         if (big)
             big->setImage(image);
         update();
@@ -263,7 +268,22 @@ class Tile : public QWidget {
             p.setRenderHint(QPainter::SmoothPixmapTransform, true);
             p.drawImage(target, frame);
         }
-        QString s = fontMetrics().elidedText(title, Qt::ElideRight, qMax(10, width() - 44));
+        if (newImage) {
+            newImage = false;
+            if (!stats.isValid())
+                stats.start();
+            else
+                ++count;
+            if (stats.elapsed() >= 1000) {
+                displayedRate = qRound(count * 1000.0 / stats.restart());
+                count = 0;
+            }
+        }
+        QString caption = title;
+        if (displayedRate >= 0 && width() >= 370)
+            caption +=
+                QString("  ·  %1×%2  ·  %3 к/с").arg(frame.width()).arg(frame.height()).arg(displayedRate);
+        QString s = fontMetrics().elidedText(caption, Qt::ElideRight, qMax(10, width() - 44));
         QRect name(6, height() - 29, fontMetrics().horizontalAdvance(s) + 16, 23);
         p.setBrush(QColor(14, 15, 20, 180));
         p.drawRoundedRect(name, 5, 5);
@@ -303,7 +323,7 @@ class Window : public QWidget {
     QGridLayout* videos;
     MessagePane* pane = nullptr;
     QVBoxLayout* center;
-    QMap<int, Tile*> tiles;
+    QMap<qint64, Tile*> tiles;
     QMap<int, QLabel*> voiceFaces;
     QSet<int> speaking;
     QSet<int> unread;
@@ -393,7 +413,10 @@ class Window : public QWidget {
             return e;
         };
         address = input("server", "Адрес сервера");
-        connect(address, &QLineEdit::textEdited, this, [this] { code->clear(); });
+        connect(address, &QLineEdit::textEdited, this, [this] {
+            code->clear();
+            password->clear();
+        });
         address->setText(QSettings().value("lastServer", "http://127.0.0.1:8787").toString());
         nickname = input("nickname", "Имя");
         nickname->setMaxLength(48);
@@ -411,6 +434,10 @@ class Window : public QWidget {
                 address->setText(url.toString(QUrl::StripTrailingSlash));
             }
         });
+        auto remember = new QCheckBox("Запомнить вход на этом устройстве");
+        remember->setToolTip("Ключ сессии будет храниться в настройках без дополнительного шифрования. "
+                             "Только для личного компьютера.");
+        stack->addWidget(remember);
         warning = label("", 13, red);
         warning->setWordWrap(true);
         warning->setMinimumHeight(20);
@@ -422,7 +449,7 @@ class Window : public QWidget {
         stack->addWidget(mode);
         stack->addStretch();
         connect(mode, &QPushButton::clicked, this, [this] { setMode(!registration); });
-        connect(submit, &QPushButton::clicked, this, [this] {
+        connect(submit, &QPushButton::clicked, this, [this, remember] {
             if (nickname->text().trimmed().isEmpty() || password->text().isEmpty() ||
                 (registration && code->text().trimmed().isEmpty()))
                 return notice("Заполните все поля.");
@@ -431,7 +458,8 @@ class Window : public QWidget {
             submit->setEnabled(false);
             warning->clear();
             net.login(address->text(), nickname->text(), password->text(),
-                      registration ? code->text().trimmed() : QString{});
+                      registration ? code->text().trimmed() : QString{}, remember->isChecked());
+            remember->setChecked(false);
         });
         setMode(false);
         middle->addWidget(form, 8);
@@ -874,16 +902,18 @@ class Window : public QWidget {
         if (room) {
             const auto self = user(me);
             bool hd = self["room"].toInt() == room && self["screenHD"].toBool();
+            bool vp8 = self["screenVP8"].toBool();
             bool newViewer = false;
             for (const auto& item : users) {
                 const auto peer = item.toObject();
                 if (peer["room"].toInt() != room || peer["id"].toInt() == me)
                     continue;
                 hd = hd && peer["screenHD"].toBool();
+                vp8 = vp8 && peer["screenVP8"].toBool();
                 if (find(old, peer["id"].toInt())["room"].toInt() != room)
                     newViewer = true;
             }
-            media.setScreenPeers(hd, self["room"].toInt() == room && self["screen"].toBool(), newViewer);
+            media.setScreenPeers(hd, self["room"].toInt() == room && self["screen"].toBool(), newViewer, vp8);
         }
         bool changed = old.size() != users.size();
         for (auto v : old) {
@@ -1039,6 +1069,7 @@ class Window : public QWidget {
                            {"muted", muted},
                            {"camera", videoOn[1]},
                            {"screenHD", true},
+                           {"screenVP8", true},
                            {"screen", videoOn[2]}})) {
                 leave();
                 notice("Не удалось подключиться к звонку.");
@@ -1101,7 +1132,7 @@ class Window : public QWidget {
         videoBox->setVisible(!tiles.isEmpty());
     }
     void removeTile(int id, int kind) {
-        if (auto t = tiles.take(id * 3 + kind)) {
+        if (auto t = tiles.take(qint64(id) * 3 + kind)) {
             t->hide();
             t->deleteLater();
             arrange();
@@ -1116,7 +1147,7 @@ class Window : public QWidget {
         if (!mediaReady ||
             (id != me && (peer["room"].toInt() != room || !peer[kind == 1 ? "camera" : "screen"].toBool())))
             return;
-        auto& tile = tiles[id * 3 + kind];
+        auto& tile = tiles[qint64(id) * 3 + kind];
         if (!tile) {
             tile = new Tile(user(id)["name"].toString() + (kind == 2 ? " · Экран" : ""));
             arrange();
@@ -1164,6 +1195,7 @@ class Window : public QWidget {
         connect(&net, &Transport::mediaReady, this, [this](bool on) {
             mediaReady = on;
             if (!on && room) {
+                media.clearViewers();
                 media.stopVideo(1);
                 media.stopVideo(2);
                 for (auto it = tiles.begin(); it != tiles.end(); ++it) {
@@ -1177,13 +1209,34 @@ class Window : public QWidget {
             drawCall();
         });
         connect(&media, &Media::audioOut, &net, &Transport::sendAudio);
+        media.setVideoBacklog([this] { return net.videoBacklog(); });
         connect(&media, &Media::videoOut, &net, &Transport::sendVideo);
         connect(&net, &Transport::videoCongested, &media, &Media::videoCongested);
         connect(&media, &Media::screenSize, this, [this](QSize size) {
             screenStatus->setText(QString("В эфире · %1 × %2").arg(size.width()).arg(size.height()));
         });
-        connect(&net, &Transport::audioIn, &media, &Media::receiveAudio);
-        connect(&net, &Transport::videoIn, &media, &Media::receiveVideo);
+        connect(&media, &Media::screenRate, this, [this](QSize size, int fps, bool vp8) {
+            screenStatus->setText(QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
+            screenStatus->setToolTip(
+                vp8 ? "VP8 · Full HD. Частота кодирования за последнюю секунду."
+                    : "JPEG · совместимый режим. Для Full HD 60 обновите сервер и всех участников звонка.");
+        });
+        connect(&net, &Transport::audioIn, this, [this](const QByteArray& data) {
+            if (room && data.size() >= 4) {
+                const int id = qFromLittleEndian<qint32>(data.constData());
+                if (id > 0 && id != me && user(id)["room"].toInt() == room)
+                    media.receiveAudio(data);
+            }
+        });
+        connect(&net, &Transport::videoIn, this, [this](const QByteArray& data) {
+            if (!room || !mediaReady || data.size() < 5)
+                return;
+            const int id = qFromLittleEndian<qint32>(data.constData());
+            const auto peer = user(id);
+            if (id > 0 && id != me && peer["room"].toInt() == room &&
+                peer[data.at(4) == 1 ? "camera" : "screen"].toBool())
+                media.receiveVideo(data);
+        });
         connect(&media, &Media::error, this, &Window::notice);
         connect(&media, &Media::started, this, [this] {
             room = std::exchange(pending, 0);

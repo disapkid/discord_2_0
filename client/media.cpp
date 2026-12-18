@@ -1,5 +1,7 @@
 #include "media.hpp"
 #include "screen_encoder.hpp"
+#include "vp8.hpp"
+#include <deque>
 #include <atomic>
 
 #include <QApplication>
@@ -197,6 +199,11 @@ struct Broadcast {
     QVideoSink* sink = nullptr;
     qint64 next = 0, deadline = 0, lastSent = 0;
     screen::Encoder encoder;
+    screen::VideoEncoder video;
+    qint64 dueNs = 0, statsSince = -1;
+    int sentFrames = 0;
+    bool forceKey = true, draining = false;
+    std::atomic_bool wakePosted{false};
     std::atomic_bool fresh{true};
     QSize resolution;
     bool refresh = true, repeatFirst = false;
@@ -207,7 +214,8 @@ struct Broadcast {
 
 struct Viewer {
     bool busy = false;
-    QByteArray pending;
+    std::deque<QByteArray> pending;
+    screen::VideoDecoder video;
 };
 
 quint64 channel(int id, int kind) {
@@ -218,11 +226,12 @@ quint64 channel(int id, int kind) {
 struct Media::Impl {
     Media* q;
     QElapsedTimer clock;
-    QTimer timer;
+    QTimer timer, screenWake;
+    std::function<qint64()> videoBacklog;
     QThreadPool pool;
     quint64 generation = 0;
     bool listenOnly = false;
-    bool screenHD = false, screenConfirmed = false;
+    bool screenHD = false, screenConfirmed = false, screenVP8 = false;
     int profile = screen::Auto, pressure = 0;
     qint64 lastCongestion = -5000, pressureChanged = -5000;
     bool joining = false, running = false, muted = false, deaf = false;
@@ -238,7 +247,11 @@ struct Media::Impl {
     QHash<quint64, std::shared_ptr<Viewer>> viewers;
 
     explicit Impl(Media* owner) : q(owner) {
-        pool.setMaxThreadCount(3);
+        // Screen encoding must not wait behind several simultaneous viewer decodes.
+        pool.setMaxThreadCount(5);
+        screenWake.setTimerType(Qt::PreciseTimer);
+        screenWake.setSingleShot(true);
+        connect(&screenWake, &QTimer::timeout, q, [this] { pumpScreen(); });
         clock.start();
         timer.setTimerType(Qt::PreciseTimer);
         timer.setInterval(10);
@@ -401,9 +414,14 @@ struct Media::Impl {
         for (int id : speakingUntil.keys())
             if (speakingUntil.value(id) <= now)
                 silence(id);
-        for (int kind : broadcasts.keys())
+        for (int kind : broadcasts.keys()) {
+            if (kind == screenKind && liveMode()) {
+                pumpScreen();
+                continue;
+            }
             if (auto cast = broadcasts.value(kind); cast && cast->sink && !cast->busy && now >= cast->next)
                 capture(kind, cast, now);
+        }
     }
 
     std::shared_ptr<Broadcast> prepare(int kind) {
@@ -418,9 +436,25 @@ struct Media::Impl {
         cast->session = new QMediaCaptureSession(q);
         cast->sink = new QVideoSink(cast->session);
         cast->session->setVideoSink(cast->sink);
-        connect(
-            cast->sink, &QVideoSink::videoFrameChanged, cast->sink, [cast] { cast->fresh.store(true); },
-            Qt::DirectConnection);
+        // Coalesce capture notifications, never enqueue copies of full-size source frames.
+        if (broadcasts.value(screenKind) == cast) {
+            connect(
+                cast->sink, &QVideoSink::videoFrameChanged, cast->sink,
+                [this, owner = q, cast] {
+                    cast->fresh.store(true);
+                    if (cast->wakePosted.exchange(true))
+                        return;
+                    QMetaObject::invokeMethod(
+                        owner,
+                        [this, cast] {
+                            cast->wakePosted.store(false);
+                            if (broadcasts.value(screenKind) == cast && liveMode())
+                                pumpScreen();
+                        },
+                        Qt::QueuedConnection);
+                },
+                Qt::DirectConnection);
+        }
         cast->deadline = clock.elapsed() + 10000;
     }
 
@@ -479,6 +513,117 @@ struct Media::Impl {
         activate(camera, cameraKind, cast);
     }
 
+    bool liveMode() const { return profile == screen::FullHD60 && screenHD && screenVP8; }
+
+    void notePressure(qint64 now) {
+        if (now - pressureChanged >= 350) {
+            pressure = std::min(2, pressure + 1);
+            pressureChanged = now;
+        }
+        lastCongestion = now;
+    }
+
+    void pumpScreen() {
+        const auto cast = broadcasts.value(screenKind);
+        if (!running || !liveMode() || !cast || !cast->sink || cast->busy)
+            return;
+        const auto now = clock.elapsed();
+        if (cast->announced && !screenConfirmed)
+            return;
+        if (!cast->refresh && !cast->fresh.load() && now - cast->lastSent < 1000)
+            return;
+        const auto ns = clock.nsecsElapsed();
+        // Keep a fractional 60 Hz clock, independent of the 10 ms audio timer.
+        // After a stall, resume at the latest frame instead of sending a burst.
+        const qint64 remaining = cast->dueNs - ns;
+        if (remaining > 450000) {
+            if (!screenWake.isActive())
+                screenWake.start(int((remaining + 550000) / 1000000));
+            return;
+        }
+        // Pause before encoding so the codec reference stays in sync on a slow uplink.
+        // Leave headroom for the camera, which uses the same socket.
+        if (cast->announced && videoBacklog && videoBacklog() >= (cast->draining ? 64 : 160) * 1024) {
+            cast->draining = true;
+            notePressure(now);
+            return;
+        }
+        cast->draining = false;
+        cast->fresh.store(false);
+        const auto frame = cast->sink->videoFrame();
+        if (!frame.isValid()) {
+            if (now >= cast->deadline)
+                videoError(screenKind);
+            return;
+        }
+        if (!cast->announced) {
+            cast->announced = true;
+            emit q->videoState(screenKind, true);
+            return;
+        }
+        if (pressure && now - lastCongestion > 2500) {
+            --pressure;
+            lastCongestion = now;
+        }
+        constexpr qint64 interval = 1000000000 / 60;
+        if (cast->dueNs == 0 || ns - cast->dueNs >= interval)
+            cast->dueNs = ns;
+        cast->dueNs += interval;
+        cast->busy = true;
+        const bool key = cast->refresh || cast->forceKey || now - cast->lastSent >= 1000;
+        cast->refresh = cast->forceKey = false;
+        pool.start([this, cast, frame, now, key, load = pressure] {
+            auto packet = cast->video.encode(frame.toImage(), now, load, key);
+            QMetaObject::invokeMethod(
+                q,
+                [this, cast, packet = std::move(packet), now] {
+                    if (broadcasts.value(screenKind) != cast)
+                        return;
+                    cast->busy = false;
+                    if (!liveMode() || !screenConfirmed) {
+                        cast->forceKey = true;
+                        return;
+                    }
+                    if (packet.isEmpty()) {
+                        cast->forceKey = true;
+                        cast->refresh = true;
+                        if (++cast->failed >= 5) {
+                            profile = screen::Auto;
+                            cast->next = 0;
+                            emit q->error("Кодирование VP8 недоступно. Включён режим «Авто».");
+                        }
+                        return;
+                    }
+                    cast->failed = 0;
+                    cast->deadline = now + 10000;
+                    cast->lastSent = now;
+                    reportScreen(cast, now, QSize(1920, 1080), true);
+                    if (broadcasts.value(screenKind) == cast)
+                        emit q->videoOut(packet);
+                    pumpScreen();
+                },
+                Qt::QueuedConnection);
+        });
+    }
+
+    void reportScreen(const std::shared_ptr<Broadcast>& cast, qint64 now, QSize size, bool vp8) {
+        if (cast->resolution != size) {
+            cast->resolution = size;
+            emit q->screenSize(size);
+        }
+        if (cast->statsSince < 0) {
+            cast->statsSince = now;
+            return;
+        }
+        ++cast->sentFrames;
+        if (now - cast->statsSince >= 1000) {
+            const int fps = qRound(1000.0 * cast->sentFrames / (now - cast->statsSince));
+            cast->sentFrames = 0;
+            cast->statsSince = now;
+            emit q->screenRate(size, fps, vp8);
+        }
+    }
+
     void capture(int kind, const std::shared_ptr<Broadcast>& cast, qint64 now) {
         const auto frame = cast->sink->videoFrame();
         if (!frame.isValid()) {
@@ -517,7 +662,7 @@ struct Media::Impl {
                     if (broadcasts.value(kind) != cast)
                         return;
                     cast->busy = false;
-                    if (kind == screenKind && (screenHD != hd || preset != profile)) {
+                    if (kind == screenKind && (screenHD != hd || preset != profile || liveMode())) {
                         cast->refresh = true;
                         cast->next = 0;
                         return;
@@ -553,10 +698,7 @@ struct Media::Impl {
                         cast->repeatFirst = cast->refresh;
                         cast->refresh = false;
                         cast->lastSent = now;
-                        if (cast->resolution != encoded.resolution) {
-                            cast->resolution = encoded.resolution;
-                            emit q->screenSize(encoded.resolution);
-                        }
+                        reportScreen(cast, now, encoded.resolution, false);
                     } else {
                         emit q->frame(0, kind, image);
                     }
@@ -569,15 +711,23 @@ struct Media::Impl {
 
     void decode(int id, int kind, const std::shared_ptr<Viewer>& viewer) {
         viewer->busy = true;
-        pool.start([this, id, kind, viewer, bytes = std::exchange(viewer->pending, {})] {
-            const auto image = readJpeg(bytes, kind);
+        auto packet = std::move(viewer->pending.front());
+        viewer->pending.pop_front();
+        pool.start([this, id, kind, viewer, bytes = std::move(packet)] {
+            QImage image;
+            if (kind == screenKind && screen::isVp8(bytes)) {
+                image = viewer->video.decode(bytes);
+            } else {
+                viewer->video.reset();
+                image = readJpeg(bytes.mid(1), kind);
+            }
             QMetaObject::invokeMethod(
                 q,
                 [this, id, kind, viewer, image] {
                     if (viewers.value(channel(id, kind)) != viewer)
                         return;
                     viewer->busy = false;
-                    if (!viewer->pending.isEmpty())
+                    if (!viewer->pending.empty())
                         decode(id, kind, viewer);
                     if (!image.isNull())
                         emit q->frame(id, kind, image);
@@ -627,6 +777,7 @@ void Media::stop() {
     d->running = d->joining = false;
     ++d->generation;
     d->timer.stop();
+    d->screenWake.stop();
     stopVideo(cameraKind);
     stopVideo(screenKind);
     d->viewers.clear();
@@ -644,7 +795,7 @@ void Media::stop() {
     d->up = {};
     d->pending.clear();
     d->muted = d->deaf = false;
-    d->screenHD = d->screenConfirmed = false;
+    d->screenVP8 = d->screenHD = d->screenConfirmed = false;
     d->talkers.clear();
     for (int id : d->speakingUntil.keys())
         d->silence(id);
@@ -675,7 +826,7 @@ void Media::receiveAudio(const QByteArray& data) {
     if (!d->running || d->deaf || data.size() != packetSize + 4)
         return;
     const int id = qFromLittleEndian<qint32>(data.constData());
-    if (id > 0)
+    if (id > 0 && (d->talkers.size() < 16 || d->talkers.contains(id)))
         d->talkers[id].accept(data.constData() + 4, d->clock.elapsed());
 }
 
@@ -687,10 +838,20 @@ void Media::receiveVideo(const QByteArray& data) {
     if (id <= 0 || (kind != cameraKind && kind != screenKind))
         return;
     const quint64 key = channel(id, kind);
+    if (d->viewers.size() >= 32 && !d->viewers.contains(key))
+        return;
     auto& viewer = d->viewers[key];
     if (!viewer)
         viewer = std::make_shared<Viewer>();
-    viewer->pending = data.mid(5);
+    const auto packet = data.mid(4);
+    if (kind == screenKind && screen::isVp8(packet)) {
+        // Preserve prediction order. After a gap, decode only from a new keyframe.
+        if (screen::isKeyframe(packet) || viewer->pending.size() >= 8)
+            viewer->pending.clear();
+    } else {
+        viewer->pending.clear();
+    }
+    viewer->pending.push_back(packet);
     if (!viewer->busy)
         d->decode(id, kind, viewer);
 }
@@ -727,31 +888,44 @@ void Media::startCamera() {
     d->openCamera(cast);
 }
 
-void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer) {
+void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8) {
     auto cast = d->broadcasts.value(screenKind);
     confirmed = confirmed && cast && cast->announced;
-    if (cast && (hd != d->screenHD || newViewer || (confirmed && !d->screenConfirmed))) {
+    if (cast &&
+        (hd != d->screenHD || vp8 != d->screenVP8 || newViewer || (confirmed && !d->screenConfirmed))) {
+        cast->forceKey = true;
+        cast->dueNs = 0;
         cast->refresh = true;
         cast->next = 0;
     }
+    d->screenVP8 = vp8;
     d->screenHD = hd;
     d->screenConfirmed = confirmed;
+    if (confirmed && d->liveMode())
+        d->pumpScreen();
 }
 
 void Media::videoCongested() {
-    const auto now = d->clock.elapsed();
-    if (now - d->pressureChanged >= 350) {
-        d->pressure = std::min(2, d->pressure + 1);
-        d->pressureChanged = now;
+    if (auto cast = d->broadcasts.value(screenKind)) {
+        cast->forceKey = true;
+        cast->sentFrames = std::max(0, cast->sentFrames - 1);
     }
-    d->lastCongestion = now;
+    d->notePressure(d->clock.elapsed());
+}
+
+void Media::setVideoBacklog(std::function<qint64()> queuedBytes) {
+    d->videoBacklog = std::move(queuedBytes);
+}
+
+void Media::clearViewers() {
+    d->viewers.clear();
 }
 
 void Media::startScreen(QWidget* parent) {
     auto cast = d->prepare(screenKind);
     if (!cast)
         return;
-    d->profile = screen::validProfile(QSettings().value("screen/profile", int(screen::Auto)).toInt());
+    d->profile = screen::validProfile(QSettings().value("screen/profile", int(screen::FullHD60)).toInt());
     d->screenConfirmed = false;
     d->pressure = 0;
     d->pressureChanged = d->lastCongestion = -5000;
@@ -763,7 +937,7 @@ void Media::startScreen(QWidget* parent) {
         cast->deadline = d->clock.elapsed() + 120000;
         auto device = new QScreenCapture(cast->session);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-        device->setMaximumFrameRate(30.0);
+        device->setMaximumFrameRate(60.0);
 #endif
         cast->session->setScreenCapture(device);
         d->activate(device, screenKind, cast);
@@ -825,6 +999,9 @@ void Media::startScreen(QWidget* parent) {
             if (!screens[row])
                 return d->videoError(screenKind);
             auto device = new QScreenCapture(cast->session);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+            device->setMaximumFrameRate(60.0);
+#endif
             device->setScreen(screens[row]);
             cast->session->setScreenCapture(device);
             d->activate(device, screenKind, cast);
@@ -892,10 +1069,11 @@ void Media::settings(QWidget* parent) {
     volume->setRange(0, 100);
     volume->setValue(prefs.value("devices/volume", 100).toInt());
     form.addRow("Громкость", volume);
-    auto quality = profilePicker(prefs.value("screen/profile", int(screen::Auto)).toInt());
+    auto quality = profilePicker(prefs.value("screen/profile", int(screen::FullHD60)).toInt());
     form.addRow("Показ экрана", quality);
-    auto guide = new QLabel("Авто повышает чёткость после остановки движения. Для игр выберите «Движение», "
-                            "для кода — «Текст». На медленном соединении попробуйте «Экономия».");
+    auto guide = new QLabel("Full HD даёт до 60 к/с, если сервер и все участники звонка обновлены. "
+                            "Со старыми версиями включится «Авто». Для кода попробуйте «Текст», "
+                            "на медленном соединении — «Экономия».");
     guide->setWordWrap(true);
     guide->setStyleSheet("color:#a5a7b5");
     form.addRow(guide);
@@ -927,8 +1105,10 @@ void Media::settings(QWidget* parent) {
     d->profile = quality->currentIndex();
     prefs.setValue("screen/profile", d->profile);
     if (auto cast = d->broadcasts.value(screenKind)) {
-        cast->refresh = true;
-        cast->next = 0;
+        cast->refresh = cast->forceKey = true;
+        cast->next = cast->dueNs = 0;
+        cast->statsSince = -1;
+        cast->sentFrames = 0;
     }
     if (d->sink)
         d->sink->setVolume(volume->value() / 100.f);

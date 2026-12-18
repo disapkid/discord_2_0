@@ -13,6 +13,24 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "media.cpp"
+#include <QPainter>
+#include <QRandomGenerator>
+#include <array>
+
+// Use the normal sink, pacing clock, encoder and viewers without opening any devices.
+struct MediaTest {
+    static QVideoSink* source(Media& sender) {
+        sender.d->running = true;
+        sender.d->profile = screen::FullHD60;
+        auto cast = sender.d->prepare(screenKind);
+        sender.d->createSession(cast);
+        sender.setScreenPeers(true, false, false, true);
+        return cast->sink;
+    }
+    static void watch(Media& receiver) { receiver.d->running = true; }
+};
+
 namespace {
 void require(bool ok, const char* reason) {
     if (!ok)
@@ -97,10 +115,11 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
     const auto password = QUuid::createUuid().toString();
     a.client.login(address, "Аня", password, invite);
     wait("First registration / media handshake", [&] { return a.id && a.channel && a.ready; });
+    require(QSettings().allKeys().isEmpty(), "Session saved without consent");
     a.client.invite();
     wait("Invitation", [&] { return !a.invite.isEmpty(); });
     require(a.invite == a.client.origin() + "/#invite=" + invite, "Wrong invitation URL");
-    b.client.login(address, "Женя", password, invite);
+    b.client.login(address, "Женя", password, invite, true);
     wait("Second registration / media handshake", [&] { return b.id && b.ready; });
     require(a.id != b.id && a.channel == b.channel, "Wrong user or channel");
 
@@ -136,6 +155,117 @@ void test(const QString& address, const QString& invite, QTemporaryDir& dir) {
     a.client.sendVideo(video);
     wait("Audio and video delivery", [&] { return !b.audio.isEmpty() && !b.video.isEmpty(); });
     require(b.audio == sender + audio && b.video == sender + video, "Media payload changed");
+
+    if (qEnvironmentVariableIsSet("KRUG_STREAM_TEST")) {
+        // Opt-in paced benchmark. Report throughput, don't impose one machine's speed on CI.
+        // These simulated guests use their own settings, just like separate devices.
+        const auto originalName = QCoreApplication::applicationName();
+        QCoreApplication::setApplicationName("StreamGuests");
+        Peer c, d;
+        for (auto* p : {&c, &d}) {
+            p->client.login(address, p == &c ? "Коля" : "Лера", password, invite);
+            wait("Extra viewer", [&] { return p->id && p->ready; });
+        }
+        QCoreApplication::setApplicationName(originalName);
+        QJsonObject stream = join;
+        stream.insert("screenHD", true);
+        stream.insert("screenVP8", true);
+        for (auto* p : {&a, &b, &c, &d})
+            require(p->client.send(stream), "Join stream");
+        wait("VP8 negotiation", [&] {
+            int n = 0;
+            for (const auto& u : a.users)
+                n += u.toObject()["screenVP8"].toBool();
+            return n == 4;
+        });
+
+        QImage canvas(2560, 1440, QImage::Format_RGB32);
+        canvas.fill(qRgb(21, 22, 32));
+        QPainter paint(&canvas);
+        QRandomGenerator rng(2345);
+        for (int i = 0; i < 1100; ++i)
+            paint.fillRect(rng.bounded(2560), rng.bounded(1440), 20 + rng.bounded(160), 4 + rng.bounded(48),
+                           QColor::fromRgb(rng.generate()));
+        paint.end();
+
+        const int seconds = std::clamp(qEnvironmentVariableIntValue("KRUG_STREAM_TEST"), 2, 35);
+        const int target = seconds * 60;
+        int captured = 0, sent = 0, bad = 0;
+        qint64 bytes = 0;
+        QElapsedTimer clock;
+        std::array<int, 3> decoded{};
+        std::array<qint64, 3> last{}, worst{};
+        std::array<Media, 3> viewers;
+        Media tx;
+        QVideoSink* sink = MediaTest::source(tx);
+        tx.setVideoBacklog([&] { return a.client.videoBacklog(); });
+        QObject::connect(&tx, &Media::videoState, &tx, [&](int, bool on) {
+            stream.insert("screen", on);
+            a.client.send(stream);
+        });
+        QObject::connect(&a.client, &Transport::eventReceived, &tx, [&](QJsonObject e) {
+            if (e["type"] != "users")
+                return;
+            for (const auto& item : a.users) {
+                auto peer = item.toObject();
+                if (peer["id"].toInt() == a.id)
+                    tx.setScreenPeers(true, peer["screen"].toBool(), false, peer["screenVP8"].toBool());
+            }
+        });
+        QObject::connect(&tx, &Media::videoOut, &tx, [&](QByteArray data) {
+            if (!screen::isVp8(data))
+                ++bad;
+            ++sent;
+            bytes += data.size();
+            a.client.sendVideo(data);
+        });
+        QObject::connect(&a.client, &Transport::videoCongested, &tx, &Media::videoCongested);
+        std::array<Peer*, 3> peers{&b, &c, &d};
+        for (int i = 0; i < 3; ++i) {
+            MediaTest::watch(viewers[i]);
+            QObject::connect(&peers[i]->client, &Transport::videoIn, &viewers[i], &Media::receiveVideo);
+            QObject::connect(
+                &viewers[i], &Media::frame, &viewers[i], [&, i](int sender, int kind, const QImage& image) {
+                    if (sender != a.id || kind != screenKind || image.size() != QSize(1920, 1080))
+                        ++bad;
+                    const auto now = clock.nsecsElapsed();
+                    if (decoded[i]++)
+                        worst[i] = std::max(worst[i], now - last[i]);
+                    last[i] = now;
+                });
+        }
+        QTimer pace;
+        pace.setTimerType(Qt::PreciseTimer);
+        QEventLoop loop;
+        QObject::connect(&pace, &QTimer::timeout, &loop, [&] {
+            const int due = int(clock.nsecsElapsed() * 60 / 1000000000);
+            if (due >= target) {
+                loop.quit();
+                return;
+            }
+            if (due < captured)
+                return;
+            const int offset = 320 - std::abs(320 - (due % 640));
+            sink->setVideoFrame(QVideoFrame(canvas.copy(2 * offset, offset, 1920, 1080)));
+            ++captured;
+        });
+        clock.start();
+        pace.start(1);
+        loop.exec();
+        pace.stop();
+        std::cout << "1080p60 " << seconds << " s, source " << captured << ", VP8 " << sent << ", Mbps "
+                  << bytes * 8.0 / seconds / 1e6 << std::endl;
+        for (int i = 0; i < 3; ++i) {
+            std::cout << "viewer " << i + 1 << ": " << decoded[i] << " frames, "
+                      << double(decoded[i]) / seconds << " fps, longest gap " << worst[i] / 1e6 << " ms"
+                      << std::endl;
+            require(decoded[i] >= 2, "Stream not decoded");
+        }
+        require(!bad, "Unexpected format or sender");
+        tx.stop();
+        c.client.logout();
+        d.client.logout();
+    }
 
     for (auto* socket : a.client.findChildren<QWebSocket*>()) {
         if (socket->requestUrl().path() == "/ws") {

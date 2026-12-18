@@ -71,6 +71,10 @@ void drop(QWebSocket*& socket) {
 } // namespace
 
 Transport::Transport(QObject* parent) : QObject(parent) {
+    // Older versions saved every login without asking. Do not silently resume those tokens.
+    QSettings settings;
+    if (settings.childGroups().contains("sessions"))
+        settings.remove("sessions");
     retryChat_.setSingleShot(true);
     retryVideo_.setSingleShot(true);
     connect(&retryChat_, &QTimer::timeout, this, [this] { verify(true); });
@@ -83,7 +87,7 @@ Transport::~Transport() {
 
 QString Transport::settingsKey() const {
     const auto hash = QCryptographicHash::hash(origin_.toUtf8(), QCryptographicHash::Sha256);
-    return "sessions/" + QString::fromLatin1(hash.toHex());
+    return "remembered/" + QString::fromLatin1(hash.toHex());
 }
 
 QNetworkRequest Transport::request(const QString& path, bool authenticated) const {
@@ -158,7 +162,8 @@ void Transport::logout() {
     forget();
 }
 
-void Transport::login(QString address, QString name, QString password, QString invite) {
+void Transport::login(QString address, QString name, QString password, QString invite, bool remember) {
+    remember_ = remember;
     QJsonObject auth{{"name", name.trimmed()}, {"password", password}};
     if (!invite.isEmpty())
         auth.insert("invite", invite);
@@ -206,7 +211,10 @@ void Transport::start(QString address, QJsonObject auth) {
                   for (const auto& cookie : cookies) {
                       if (cookie.name() == "krug_session" && validKey(cookie.value())) {
                           token_ = cookie.value();
-                          QSettings().setValue(settingsKey(), token_);
+                          if (remember_)
+                              QSettings().setValue(settingsKey(), token_);
+                          else
+                              QSettings().remove(settingsKey());
                           return open(false);
                       }
                   }
@@ -346,10 +354,15 @@ void Transport::sendAudio(QByteArray data) {
         chat_->sendBinaryMessage(data);
 }
 
+qint64 Transport::videoBacklog() const {
+    return videoReady_ ? video_->bytesToWrite() : 0;
+}
+
 void Transport::sendVideo(QByteArray data) {
     if (!videoReady_ || data.isEmpty())
         return;
-    if (video_->bytesToWrite() >= 64 * 1024) {
+    const bool predicted = data.size() >= 10 && data.at(0) == 2 && data.mid(1, 4) == "KVP8";
+    if (video_->bytesToWrite() >= (predicted ? 192 : 64) * 1024) {
         if (data.at(0) == 2)
             emit videoCongested();
         return;

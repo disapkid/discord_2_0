@@ -65,6 +65,52 @@ void limits() {
     require(many.empty(), "stream limit exceeded");
 }
 
+void predictedFrames() {
+    using F = VideoQueue::Frame;
+    VideoQueue q;
+    q.push(1, 2, packet('K'), F::VP8Key);
+    q.push(1, 2, packet('a'), F::VP8Delta);
+    q.push(1, 1, packet('A'));
+    q.push(2, 2, packet('L'), F::VP8Key);
+    q.push(1, 2, packet('b'), F::VP8Delta);
+    q.push(2, 2, packet('c'), F::VP8Delta);
+    // Alternate streams while keeping the dependency order of each one.
+    for (char marker : std::string("KALacb"))
+        expect(q, marker);
+    require(q.empty(), "VP8 stream not drained");
+
+    q.push(1, 2, packet('K'), F::VP8Key);
+    for (char i = 'a'; i <= 'j'; ++i)
+        q.push(1, 2, packet(i), F::VP8Delta);
+    for (char i = 'c'; i <= 'j'; ++i)
+        expect(q, i);
+    require(q.empty(), "VP8 queue exceeded eight frames");
+
+    q.push(1, 2, packet('a'), F::VP8Delta);
+    q.push(1, 1, packet('A'));
+    q.push(1, 2, packet('b'), F::VP8Delta);
+    q.push(1, 2, packet('K'), F::VP8Key);
+    q.push(1, 2, packet('c'), F::VP8Delta);
+    expect(q, 'K');
+    expect(q, 'A');
+    expect(q, 'c');
+    q.push(1, 2, packet('d'), F::VP8Delta);
+    q.push(1, 2, packet('J'));
+    expect(q, 'J');
+    require(q.empty(), "stale VP8 data after JPEG fallback");
+
+    VideoQueue small(24);
+    small.push(1, 2, packet('K'), F::VP8Key);
+    small.push(1, 2, packet('a'), F::VP8Delta);
+    small.push(2, 2, packet('J'));
+    small.push(1, 2, packet('b'), F::VP8Delta);
+    expect(small, 'a');
+    small.discard(1, 2);
+    small.push(2, 2, packet('Z', 24), F::VP8Key);
+    expect(small, 'Z');
+    require(small.empty(), "VP8 cleanup or budget accounting failed");
+}
+
 void cleanup() {
     VideoQueue a(24), b(24);
     auto shared = packet('a');
@@ -87,6 +133,7 @@ void cleanup() {
 int main() {
     fairness();
     limits();
+    predictedFrames();
     cleanup();
-    std::cout << "OK: latest video per stream, fairness, limits, room cleanup\n";
+    std::cout << "OK: JPEG replacement, ordered VP8, fairness, limits, room cleanup\n";
 }

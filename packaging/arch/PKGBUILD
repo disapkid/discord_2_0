@@ -1,10 +1,10 @@
 # Local build from this source checkout. Run makepkg in packaging/arch.
 pkgname=krug-desktop
-pkgver=1.0.2
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Private text, voice, video and screen sharing client for Krug'
 arch=('x86_64')
-depends=('glibc' 'libgcc' 'libstdc++' 'qt6-base>=6.8' 'qt6-svg' 'qt6-multimedia'
+depends=('glibc' 'libgcc' 'libstdc++' 'libvpx' 'libyuv' 'qt6-base>=6.8' 'qt6-svg' 'qt6-multimedia'
          'qt6-multimedia-ffmpeg' 'qt6-websockets' 'qt6-wayland' 'pipewire' 'xdg-desktop-portal')
 optdepends=('xdg-desktop-portal-kde: ScreenCast on Plasma'
             'xdg-desktop-portal-gnome: ScreenCast on GNOME'

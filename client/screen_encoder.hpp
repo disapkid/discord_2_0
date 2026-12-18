@@ -8,17 +8,19 @@
 // Complete, independently decodable frames. A slow viewer can safely skip any of them.
 namespace screen {
 constexpr int packetLimit = 1000000;
-enum Profile { Auto, Motion, Detail, Economy };
+enum Profile { Auto, Motion, Detail, Economy, FullHD60 };
 struct Preset {
     const char* name;
     int fps, bytesPerMs, quality, movingQuality;
     int stillWidth, movingWidth;
 };
-constexpr std::array<Preset, 4> presets{{
+constexpr std::array<Preset, 5> presets{{
     {"Авто · до 1080p, 30 к/с", 30, 2100, 91, 79, 1920, 1280},
     {"Движение · до 720p, 30 к/с", 30, 2350, 86, 79, 1280, 1280},
     {"Текст · до 1080p, 20 к/с", 20, 3000, 94, 86, 1920, 1920},
     {"Экономия · до 720p, 15 к/с", 15, 640, 83, 68, 1280, 960},
+    // FullHD60 is handled by VideoEncoder. Old rooms fall back to Auto.
+    {"Full HD · 1080p, 60 к/с", 60, 1500, 0, 0, 1920, 1920},
 }};
 inline int validProfile(int n) {
     return n >= 0 && n < int(presets.size()) ? n : int(Auto);
@@ -72,6 +74,8 @@ class Encoder {
         if (image.isNull())
             return {};
         profile = validProfile(profile);
+        if (profile == FullHD60)
+            profile = Auto;
         const Preset& p = presets[profile];
         if (profile != lastProfile) {
             penalty = spare = 0;
