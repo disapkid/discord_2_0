@@ -1,0 +1,10 @@
+@installers path /download/Krug-Windows-Setup.exe /download/Krug-macOS.pkg /download/Krug-Arch-Setup.tar.gz
+handle @installers {
+	root * /srv
+	header Content-Disposition attachment
+	header X-Content-Type-Options nosniff
+	file_server
+}
+handle {
+	reverse_proxy krug:8787
+}

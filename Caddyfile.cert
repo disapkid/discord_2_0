@@ -1,0 +1,11 @@
+{
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$KRUG_DOMAIN} {
+	tls /etc/krug/tls/fullchain.pem /etc/krug/tls/privkey.pem
+	import Krug.routes
+}

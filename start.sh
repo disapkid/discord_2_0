@@ -1,62 +1,109 @@
 #!/bin/sh
-# Linux, Docker Compose. Re-running preserves the invitation, database and files.
+# Usage: ./start.sh [domain [https-port]]. Configuration survives restarts.
 set -eu
 cd "$(dirname "$0")"
 umask 077
-domain=${1:-}
-if [ -z "$domain" ] && [ -f .env ]; then
-    domain=$(sed -n 's/^KRUG_DOMAIN=//p' .env | head -n 1)
-fi
+
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+setting() {
+    if [ -f .env ]; then
+        sed -n "s/^$1=//p" .env | head -n 1
+    fi
+}
+[ "$#" -le 2 ] || fail 'Использование: ./start.sh [домен [порт]]'
+previous=$(setting KRUG_DOMAIN)
+domain=${1:-$previous}
 if [ -z "$domain" ]; then
     printf 'Домен для комнаты, например chat.example.org → '
     read -r domain
 fi
 domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed 's@^https://@@;s@/$@@')
+port=${2:-}
+case "$domain" in
+    *:*)
+        [ "$#" -lt 2 ] || fail 'Укажите порт только один раз.'
+        port=${domain##*:}
+        domain=${domain%:*}
+        [ -n "$port" ] || fail 'После двоеточия нужен номер порта.'
+        ;;
+esac
+case "$domain" in *[!a-z0-9.-]*) fail 'Укажите домен без пути.' ;; esac
 if ! printf '%s\n' "$domain" | grep -Eq '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$'; then
-    echo 'Укажите домен без пути и номера порта.' >&2
-    exit 1
+    fail 'Укажите домен без пути, например chat.example.org.'
 fi
-if [ -f .env ] && ! grep -Fxq "KRUG_DOMAIN=$domain" .env; then
-    echo 'В .env уже указан другой домен. Для смены адреса исправьте KRUG_DOMAIN в .env.' >&2
-    exit 1
+if [ -f .env ] && [ "$domain" != "$previous" ]; then
+    fail 'Проверьте KRUG_DOMAIN в .env. Для смены домена исправьте эту строку вручную.'
 fi
+saved_port=$(setting KRUG_HTTPS_PORT)
+port=${port:-${saved_port:-8443}}
+case "$port" in 0*|*[!0-9]*|??????*) fail 'HTTPS-порт должен быть числом от 1024 до 65535.' ;; esac
+[ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || fail 'Разрешены HTTPS-порты от 1024 до 65535.'
+
+saved_mode=$(setting KRUG_TLS_MODE)
+mode=${saved_mode:-auto}
+if [ -z "$saved_mode" ] && [ -d tls ]; then
+    mode=cert
+fi
+case "$mode" in
+    cert)
+        for file in tls/fullchain.pem tls/privkey.pem; do
+            [ -s "$file" ] && [ -r "$file" ] || fail "Для режима cert нужен доступный файл $file."
+        done
+        ports="$port"
+        ;;
+    auto) ports="$port и 80" ;;
+    *) fail 'В .env укажите KRUG_TLS_MODE=auto или KRUG_TLS_MODE=cert.' ;;
+esac
+
 if docker compose version >/dev/null 2>&1; then
     set -- docker compose
 elif command -v docker-compose >/dev/null 2>&1; then
     set -- docker-compose
 else
-    echo 'Нужен Docker с Compose.' >&2
-    exit 1
+    fail 'Нужен Docker с Compose.'
 fi
-if ! docker info >/dev/null 2>&1; then
-    echo 'Docker недоступен. Проверьте запуск службы и права текущего пользователя.' >&2
-    exit 1
-fi
-if ! command -v curl >/dev/null 2>&1; then
-    echo 'Для проверки HTTPS нужен curl.' >&2
-    exit 1
-fi
-export KRUG_DOMAIN="$domain"
+docker info >/dev/null 2>&1 || fail 'Docker недоступен. Проверьте запуск службы и права текущего пользователя.'
+command -v curl >/dev/null 2>&1 || fail 'Для проверки HTTPS нужен curl.'
+
+export KRUG_DOMAIN="$domain" KRUG_HTTPS_PORT="$port" KRUG_TLS_MODE="$mode"
 if [ ! -f .env ]; then
     printf 'KRUG_DOMAIN=%s\nKRUG_NAME="Свой круг"\n' "$domain" > .env
 fi
+if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ]; then
+    # Upgrade legacy settings without evaluating .env as shell code.
+    tmp=$(mktemp ./.env.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    awk '!/^(KRUG_HTTPS_PORT|KRUG_TLS_MODE)=/' .env > "$tmp"
+    printf 'KRUG_HTTPS_PORT=%s\nKRUG_TLS_MODE=%s\n' "$port" "$mode" >> "$tmp"
+    mv "$tmp" .env
+    trap - EXIT
+fi
+origin="https://$domain:$port"
+echo "Круг · $origin · TLS $mode · входящие порты TCP $ports"
 "$@" config --quiet
-"$@" up -d --build
-echo "Жду сертификат и ответ https://$domain/health"
+[ -d download ] || mkdir -m 755 download
+if ! "$@" up -d --build; then
+    echo "Проверьте свободные порты TCP $ports и сообщения Docker выше." >&2
+    if [ "$mode" = auto ]; then
+        echo 'Если 80 занят, см. раздел «Если порт 80 тоже занят» в README.md.' >&2
+    fi
+    exit 1
+fi
+echo "Жду сертификат и ответ $origin/health"
 i=0
 while :; do
-    if curl --max-time 4 -fsS -D - -o /dev/null "https://$domain/health" 2>/dev/null |
+    if curl --max-time 4 -fsS -D - -o /dev/null "$origin/health" 2>/dev/null |
         grep -Eiq '^x-krug: *1[[:space:]]*$'; then
         code=$("$@" exec -T krug cat /data/krug.sqlite.invite)
         test -n "$code"
         echo 'Сервер доступен. Первый аккаунт получает права владельца.'
         echo 'Вставьте ссылку в поле адреса в приложении «Круг». Сохраните её в секрете.'
-        printf 'https://%s/#invite=%s\n' "$domain" "$code"
+        printf '%s/#invite=%s\n' "$origin" "$code"
         exit 0
     fi
     i=$((i+1))
     if [ "$i" -ge 30 ]; then
-        echo 'HTTPS пока недоступен. Проверьте DNS, доступность TCP 443 и логи ниже.' >&2
+        echo "HTTPS пока недоступен. Проверьте DNS, сертификат, доступность TCP $ports и логи ниже." >&2
         "$@" logs --tail=15 krug https
         exit 1
     fi

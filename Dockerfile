@@ -2,7 +2,7 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ cmake ninja-build libsqlite3-dev libssl-dev python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt ./
+COPY CMakeLists.txt start.sh ./
 COPY src/ src/
 COPY vendor/ vendor/
 COPY tests/ tests/

@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       KRUG_BIND: 0.0.0.0
-      KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}"
+      KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}:${KRUG_HTTPS_PORT:-8443}"
       KRUG_NAME: "${KRUG_NAME:-Свой круг}"
     volumes:
       - chat:/data
@@ -16,15 +16,19 @@ services:
     tmpfs:
       - /tmp
   https:
+    extends:
+      file: compose.tls.yaml
+      service: "${KRUG_TLS_MODE:-auto}"
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on: [krug]
     environment:
       KRUG_DOMAIN: "${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}"
     ports:
-      - "443:443/tcp"
+      - "${KRUG_HTTPS_PORT:-8443}:443/tcp"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Krug.routes:/etc/caddy/Krug.routes:ro
+      - ./download:/srv/download:ro
       - certs:/data
       - caddy_config:/config
 volumes:

@@ -11,3 +11,8 @@ __pycache__/
 /packaging/arch/pkg/
 /packaging/arch/src/
 *.pkg.tar.zst
+
+/tls/
+/krug-backup-*/
+/download/
+/.env.??????

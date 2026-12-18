@@ -1,0 +1,11 @@
+# Only the selected service is inherited by "https" in compose.yaml.
+services:
+  auto:
+    ports:
+      - "80:80/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  cert:
+    volumes:
+      - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro
+      - ./tls:/etc/krug/tls:ro
