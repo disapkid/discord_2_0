@@ -31,7 +31,7 @@ qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizety
     if (periodFrames > 0)
         target = std::max(target, periodFrames * frameBytes * 2 + blockBytes);
     if (capacity > blockBytes)
-        target = std::min(target, capacity - blockBytes);
+        target = std::min(target, std::max(blockBytes, capacity - blockBytes));
     else if (capacity > 0)
         target = std::min(target, capacity);
     return target - target % frameBytes;
