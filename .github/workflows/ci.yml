@@ -36,7 +36,6 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=OFF -DKRUG_SERVER=ON -DBUILD_TESTING=ON
           cmake --build build
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
-          python3 tests/sign_update_test.py
       - name: Сборка и запуск контейнера
         run: |
           docker build -t doscord:test .
@@ -91,6 +90,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           brew install ninja googletest openssl@3 libvpx qtbase qtsvg qtwebsockets qtmultimedia
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           curl --fail --location --retry 3 -o noise.tar.gz https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
           echo '90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37  noise.tar.gz' | shasum -a 256 -c -
           tar -xzf noise.tar.gz

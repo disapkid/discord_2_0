@@ -348,7 +348,7 @@ bash packaging/macos/build-pkg.sh build-client/client/Krug.app Krug-macOS.pkg
 
 ```sh
 python3 packaging/sign-update.py --key "$SIGNING_KEY" --version 1.1.4 --dir "$RELEASE_DIR"
-python3 tests/sign_update_test.py
+ctest --test-dir build-server -R '^Signing\.' --no-tests=error --output-on-failure
 ```
 
 Приложите `krug-update.json` и все установщики к одному стабильному релизу с тегом `v1.1.4`. Не заменяйте подписанные файлы задним числом. Любое исправление выпускайте под новым номером.
