@@ -114,6 +114,8 @@ PortConfig parseUdpPorts(std::string_view spec) {
         if (comma == std::string_view::npos)
             break;
         spec.remove_prefix(comma + 1);
+        if (trim(spec).empty())
+            throw std::runtime_error("Invalid KRUG_UDP_PORTS");
     }
     if (config.ports.empty())
         throw std::runtime_error("Invalid KRUG_UDP_PORTS");
