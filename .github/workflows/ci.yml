@@ -94,7 +94,7 @@ jobs:
           set -euo pipefail
           useradd --create-home --user-group builder
           src=$(mktemp -d)
-          git archive HEAD CMakeLists.txt client vendor licenses packaging/arch | tar -x -C "$src"
+          git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD CMakeLists.txt client vendor licenses packaging/arch | tar -x -C "$src"
           chown -R builder:builder "$src"
           runuser -u builder -- bash -c 'cd "$1/packaging/arch" && makepkg --noconfirm' _ "$src"
           cp "$src"/packaging/arch/*.pkg.tar.zst packaging/arch/
