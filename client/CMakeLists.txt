@@ -13,7 +13,7 @@ qt_add_resources(KrugDesktop "krug" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(KrugDesktop PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::WebSockets Qt6::Network Qt6::Svg)
 set_target_properties(KrugDesktop PROPERTIES OUTPUT_NAME "Krug"
   MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
-  MACOSX_BUNDLE_BUNDLE_VERSION "1.0.0" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.0")
+  MACOSX_BUNDLE_BUNDLE_VERSION "1.0.2" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.2")
 if(MSVC)
   target_compile_options(KrugDesktop PRIVATE /utf-8 /W4)
 else()

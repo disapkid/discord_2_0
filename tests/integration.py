@@ -252,21 +252,36 @@ def test_voice(a, b, c, d, channel):
 
 
 def test_video(server, clients, cookies):
+    def wait_state(observer, subject, **expected):
+        observer.wait("users", lambda e: any(
+            u["id"] == subject.id and all(u[key] == value for key, value in expected.items())
+            for u in e["users"]
+        ))
+
     with ExitStack() as stack:
         streams = [stack.enter_context(server.ws(cookie, video_key=client.hello["videoKey"]))
                    for cookie, client in zip(cookies, clients)]
         for i, client in enumerate(clients):
             room = -1 if i < 2 else -2
             client.send("voice", active=True, room=room, camera=True, screen=True)
-            client.wait("users", lambda e: any(
-                u["id"] == client.id and u["room"] == room and u["camera"] and u["screen"]
-                for u in e["users"]
-            ))
+            wait_state(client, client, room=room, camera=True, screen=True, screenHD=False)
         # A frame in one room must never queue ahead of valid data in the other.
         for source, kind in ((0, 1), (2, 2), (0, 2), (2, 1)):
             data = bytes([kind]) + os.urandom(70_000)
             streams[source].send_frame(2, data)
             assert streams[source + 1].wait("video") == struct.pack("<I", clients[source].id) + data
+
+        # HD is also a receiver capability. A viewer can advertise it without
+        # sharing their own screen. Legacy updates and leaving both clear it.
+        a, b = clients[:2]
+        b.send("voice", active=True, room=-1, screenHD=True)
+        wait_state(a, b, voice=True, screen=False, screenHD=True)
+        b.send("voice", active=True, room=-1)
+        wait_state(a, b, voice=True, screenHD=False)
+        b.send("voice", active=True, room=-1, screen=True, screenHD=True)
+        wait_state(a, b, screen=True, screenHD=True)
+        b.send("voice", active=False, screenHD=True)
+        wait_state(a, b, voice=False, screen=False, screenHD=False)
 
 
 def test_permissions(a, b, c, d, message):

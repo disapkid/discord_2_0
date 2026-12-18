@@ -1,4 +1,6 @@
 #include "media.hpp"
+#include "screen_encoder.hpp"
+#include <atomic>
 
 #include <QApplication>
 #include <QAudioDevice>
@@ -54,7 +56,7 @@ template <class T> T preferred(const QString& key, const QList<T>& devices, T fa
 constexpr int rate = 24000;
 constexpr int block = rate / 100;         // 10 ms in mono samples
 constexpr int packetSize = block * 2 * 2; // 20 ms of signed 16-bit LE PCM
-constexpr int maxPacket = 1000000;
+constexpr int maxPacket = screen::packetLimit;
 constexpr int cameraKind = 1, screenKind = 2;
 
 QAudioFormat audioFormat(const QAudioDevice& device) {
@@ -161,7 +163,7 @@ struct Talker {
 };
 
 QSize videoLimit(int kind) {
-    return kind == cameraKind ? QSize(640, 480) : QSize(1280, 720);
+    return kind == cameraKind ? QSize(640, 480) : QSize(1920, 1080);
 }
 
 QImage readJpeg(QByteArray bytes, int kind) {
@@ -178,13 +180,15 @@ QImage readJpeg(QByteArray bytes, int kind) {
 }
 
 QByteArray makeJpeg(const QImage& image, int kind) {
-    QByteArray packet;
-    QBuffer buffer(&packet);
-    buffer.open(QIODevice::WriteOnly);
-    buffer.putChar(char(kind));
-    if (!image.save(&buffer, "JPEG", kind == cameraKind ? 66 : 74) || packet.size() > maxPacket)
-        return {};
-    return packet;
+    return screen::jpeg(image, kind, kind == cameraKind ? 66 : 91);
+}
+
+QComboBox* profilePicker(int selected) {
+    auto combo = new QComboBox;
+    for (const auto& option : screen::presets)
+        combo->addItem(QString::fromUtf8(option.name));
+    combo->setCurrentIndex(screen::validProfile(selected));
+    return combo;
 }
 
 struct Broadcast {
@@ -192,7 +196,12 @@ struct Broadcast {
     QMediaCaptureSession* session = nullptr;
     QVideoSink* sink = nullptr;
     qint64 next = 0, deadline = 0, lastSent = 0;
-    QByteArray lastScreen;
+    screen::Encoder encoder;
+    std::atomic_bool fresh{true};
+    QSize resolution;
+    bool refresh = true, repeatFirst = false;
+    qint64 lastEncoded = -1000;
+    int failed = 0;
     bool busy = false, announced = false;
 };
 
@@ -213,6 +222,9 @@ struct Media::Impl {
     QThreadPool pool;
     quint64 generation = 0;
     bool listenOnly = false;
+    bool screenHD = false, screenConfirmed = false;
+    int profile = screen::Auto, pressure = 0;
+    qint64 lastCongestion = -5000, pressureChanged = -5000;
     bool joining = false, running = false, muted = false, deaf = false;
     QAudioSource* source = nullptr;
     QAudioSink* sink = nullptr;
@@ -406,6 +418,9 @@ struct Media::Impl {
         cast->session = new QMediaCaptureSession(q);
         cast->sink = new QVideoSink(cast->session);
         cast->session->setVideoSink(cast->sink);
+        connect(
+            cast->sink, &QVideoSink::videoFrameChanged, cast->sink, [cast] { cast->fresh.store(true); },
+            Qt::DirectConnection);
         cast->deadline = clock.elapsed() + 10000;
     }
 
@@ -471,49 +486,82 @@ struct Media::Impl {
                 videoError(kind);
             return;
         }
-        cast->deadline = now + 10000;
+        if (kind == screenKind) {
+            if (pressure && now - lastCongestion > 2500) {
+                --pressure;
+                lastCongestion = now;
+            }
+            // Some portals emit frames only when content changes. Recheck a
+            // paused stream occasionally so it can return to full detail.
+            if (!cast->fresh.exchange(false) && !cast->refresh && now - cast->lastEncoded < 300)
+                return;
+        }
+        cast->lastEncoded = now;
         cast->busy = true;
-        // Only one frame per source can be in flight. The next tick samples
-        // the latest frame directly from the sink, skipping stale captures.
-        pool.start([this, kind, cast, frame, now] {
+        // A single worker owns this source's encoder. Never enqueue stale frames.
+        pool.start([this, kind, cast, frame, now, preset = profile, hd = screenHD, load = pressure] {
             auto image = frame.toImage();
-            const auto limit = videoLimit(kind);
-            if (image.width() > limit.width() || image.height() > limit.height())
-                image = image.scaled(limit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            auto payload = makeJpeg(image, kind);
+            screen::Result encoded;
+            if (kind == screenKind) {
+                encoded = cast->encoder.encode(std::move(image), now, preset, hd, load);
+            } else {
+                const auto limit = videoLimit(kind);
+                if (image.width() > limit.width() || image.height() > limit.height())
+                    image = image.scaled(limit, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                encoded.packet = makeJpeg(image, kind);
+                encoded.interval = std::max(56, int((encoded.packet.size() + 319) / 320));
+            }
             QMetaObject::invokeMethod(
                 q,
-                [this, kind, cast, image, payload, now] {
+                [this, kind, cast, image, encoded, now, hd, preset] {
                     if (broadcasts.value(kind) != cast)
                         return;
-                    if (payload.isEmpty())
-                        return videoError(kind);
                     cast->busy = false;
-                    // Large or noisy images reduce FPS instead of flooding the socket.
-                    const qint64 minimumMs = kind == cameraKind ? 56 : 50;
-                    const qint64 bytesPerMs = kind == cameraKind ? 320 : 640;
-                    const auto budgetMs = (payload.size() + bytesPerMs - 1) / bytesPerMs;
-                    // Preserve sub-tick timing without catching up after a long pause.
+                    if (kind == screenKind && (screenHD != hd || preset != profile)) {
+                        cast->refresh = true;
+                        cast->next = 0;
+                        return;
+                    }
+                    if (encoded.packet.isEmpty()) {
+                        // A single invalid frame can occur when a captured window resizes.
+                        cast->next = now + 50;
+                        if (++cast->failed >= 10)
+                            videoError(kind);
+                        return;
+                    }
+                    cast->failed = 0;
+                    cast->deadline = now + 10000;
                     if (now - cast->next >= timer.interval())
                         cast->next = now;
-                    cast->next += std::max(minimumMs, budgetMs);
-                    // Refresh a static desktop for late joiners without streaming
-                    // identical screenshots at the full motion frame rate.
-                    if (kind == screenKind) {
-                        if (now - cast->lastSent < 500 && payload == cast->lastScreen)
-                            return;
-                        cast->lastSent = now;
-                        cast->lastScreen = payload;
-                    }
+                    cast->next += encoded.interval;
                     if (!cast->announced) {
                         cast->announced = true;
                         emit q->videoState(kind, true);
                     }
                     if (broadcasts.value(kind) != cast)
                         return;
-                    emit q->frame(0, kind, image);
+                    if (kind == screenKind) {
+                        // Wait for the voice-state echo on /ws before sending on /video.
+                        // An early first frame would otherwise be discarded by the server.
+                        if (!screenConfirmed)
+                            return;
+                        const int repeatDelay = cast->repeatFirst ? 280 : 1500;
+                        if (encoded.duplicate && !cast->refresh && now - cast->lastSent < repeatDelay)
+                            return;
+                        // One early refresh covers a viewer whose /video handshake
+                        // or voice state arrived after the first screen packet.
+                        cast->repeatFirst = cast->refresh;
+                        cast->refresh = false;
+                        cast->lastSent = now;
+                        if (cast->resolution != encoded.resolution) {
+                            cast->resolution = encoded.resolution;
+                            emit q->screenSize(encoded.resolution);
+                        }
+                    } else {
+                        emit q->frame(0, kind, image);
+                    }
                     if (broadcasts.value(kind) == cast)
-                        emit q->videoOut(payload);
+                        emit q->videoOut(encoded.packet);
                 },
                 Qt::QueuedConnection);
         });
@@ -596,6 +644,7 @@ void Media::stop() {
     d->up = {};
     d->pending.clear();
     d->muted = d->deaf = false;
+    d->screenHD = d->screenConfirmed = false;
     d->talkers.clear();
     for (int id : d->speakingUntil.keys())
         d->silence(id);
@@ -678,10 +727,34 @@ void Media::startCamera() {
     d->openCamera(cast);
 }
 
+void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer) {
+    auto cast = d->broadcasts.value(screenKind);
+    confirmed = confirmed && cast && cast->announced;
+    if (cast && (hd != d->screenHD || newViewer || (confirmed && !d->screenConfirmed))) {
+        cast->refresh = true;
+        cast->next = 0;
+    }
+    d->screenHD = hd;
+    d->screenConfirmed = confirmed;
+}
+
+void Media::videoCongested() {
+    const auto now = d->clock.elapsed();
+    if (now - d->pressureChanged >= 350) {
+        d->pressure = std::min(2, d->pressure + 1);
+        d->pressureChanged = now;
+    }
+    d->lastCongestion = now;
+}
+
 void Media::startScreen(QWidget* parent) {
     auto cast = d->prepare(screenKind);
     if (!cast)
         return;
+    d->profile = screen::validProfile(QSettings().value("screen/profile", int(screen::Auto)).toInt());
+    d->screenConfirmed = false;
+    d->pressure = 0;
+    d->pressureChanged = d->lastCongestion = -5000;
 #ifdef Q_OS_LINUX
     // Wayland delegates source selection and consent to the desktop portal.
     // Calling setScreen() or enumerating windows here would present a second, unusable picker.
@@ -690,7 +763,7 @@ void Media::startScreen(QWidget* parent) {
         cast->deadline = d->clock.elapsed() + 120000;
         auto device = new QScreenCapture(cast->session);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-        device->setMaximumFrameRate(20.0);
+        device->setMaximumFrameRate(30.0);
 #endif
         cast->session->setScreenCapture(device);
         d->activate(device, screenKind, cast);
@@ -706,6 +779,9 @@ void Media::startScreen(QWidget* parent) {
     layout->addWidget(new QLabel("Что показать участникам канала?"));
     auto list = new QListWidget;
     layout->addWidget(list);
+    auto quality = profilePicker(d->profile);
+    layout->addWidget(new QLabel("Качество трансляции"));
+    layout->addWidget(quality);
     QList<QPointer<QScreen>> screens;
     for (auto screen : QGuiApplication::screens()) {
         screens.append(screen);
@@ -735,13 +811,15 @@ void Media::startScreen(QWidget* parent) {
     connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(list, &QListWidget::itemDoubleClicked, dialog, &QDialog::accept);
-    connect(dialog, &QDialog::finished, this, [this, cast, list, screens, windows](int result) {
+    connect(dialog, &QDialog::finished, this, [this, cast, list, screens, windows, quality](int result) {
         if (d->broadcasts.value(screenKind) != cast)
             return;
         cast->picker = nullptr;
         const int row = list->currentRow();
         if (result != QDialog::Accepted || row < 0)
             return stopVideo(screenKind);
+        d->profile = quality->currentIndex();
+        QSettings().setValue("screen/profile", d->profile);
         d->createSession(cast);
         if (row < screens.size()) {
             if (!screens[row])
@@ -767,6 +845,8 @@ void Media::stopVideo(int kind) {
     auto cast = d->broadcasts.take(kind);
     if (!cast)
         return;
+    if (kind == screenKind)
+        d->screenConfirmed = false;
     if (cast->picker)
         cast->picker->reject();
     if (auto session = cast->session) {
@@ -812,6 +892,13 @@ void Media::settings(QWidget* parent) {
     volume->setRange(0, 100);
     volume->setValue(prefs.value("devices/volume", 100).toInt());
     form.addRow("Громкость", volume);
+    auto quality = profilePicker(prefs.value("screen/profile", int(screen::Auto)).toInt());
+    form.addRow("Показ экрана", quality);
+    auto guide = new QLabel("Авто повышает чёткость после остановки движения. Для игр выберите «Движение», "
+                            "для кода — «Текст». На медленном соединении попробуйте «Экономия».");
+    guide->setWordWrap(true);
+    guide->setStyleSheet("color:#a5a7b5");
+    form.addRow(guide);
     auto listen = new QCheckBox("Входить без микрофона");
     listen->setChecked(prefs.value("devices/listenOnly", false).toBool());
     mic->setDisabled(listen->isChecked());
@@ -837,6 +924,12 @@ void Media::settings(QWidget* parent) {
     prefs.setValue("devices/camera", camera->currentData());
     prefs.setValue("devices/listenOnly", listen->isChecked());
     prefs.setValue("devices/volume", volume->value());
+    d->profile = quality->currentIndex();
+    prefs.setValue("screen/profile", d->profile);
+    if (auto cast = d->broadcasts.value(screenKind)) {
+        cast->refresh = true;
+        cast->next = 0;
+    }
     if (d->sink)
         d->sink->setVolume(volume->value() / 100.f);
 }

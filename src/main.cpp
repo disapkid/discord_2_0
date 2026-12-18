@@ -77,7 +77,7 @@ struct Peer {
     string videoKey = identity::token();
     Outbox* video = nullptr;
     int room = 0;
-    bool muted = false, deaf = false, camera = false, screen = false;
+    bool muted = false, deaf = false, camera = false, screen = false, screenHD = false;
     Rate chat{}, audio{}, frames{};
     void send(const Json& json) { out.push(json.dump()); }
 };
@@ -120,6 +120,7 @@ class Krug {
             u["deaf"] = active && active->deaf;
             u["camera"] = active && active->camera;
             u["screen"] = active && active->screen;
+            u["screenHD"] = active && active->screenHD;
         }
         return users;
     }
@@ -143,6 +144,14 @@ class Krug {
     }
     void message(const Json& m) { broadcast(m.at("channel"), {{"type", "message"}, {"message", m}}); }
 
+    void discardSentVideo(const Peer& sender, int kind = 0) {
+        if (!sender.room)
+            return;
+        for (auto* target : peers)
+            if (target != &sender && target->room == sender.room && target->video)
+                target->video->discardVideo(sender.id, kind);
+    }
+
     void changeVoice(Peer& p, const Json& cmd) {
         int room = cmd.at("active").get<bool>() ? number(cmd, "room", -1) : 0;
         if (room < -2 || (room > 0 && !db.isDM(room)))
@@ -154,12 +163,24 @@ class Krug {
                 throw UserError("Вы уже в звонке на другом устройстве.");
         bool muted = cmd.value("muted", false), deaf = cmd.value("deaf", false);
         bool camera = cmd.value("camera", false), screen = cmd.value("screen", false);
+        bool screenHD = cmd.value("screenHD", false);
         const bool ring = room > 0 && p.room != room;
+        if (p.room != room) {
+            discardSentVideo(p);
+            if (p.video)
+                p.video->discardVideo();
+        } else {
+            if (p.camera && !camera)
+                discardSentVideo(p, 1);
+            if (p.screen && !screen)
+                discardSentVideo(p, 2);
+        }
         p.room = room;
         p.deaf = room && deaf;
         p.muted = room && (muted || deaf);
         p.camera = room && p.video && camera;
         p.screen = room && p.video && screen;
+        p.screenHD = room && screenHD;
         usersChanged();
         if (ring)
             for (auto* other : peers) {
@@ -261,11 +282,13 @@ class Krug {
         frame.insert(0, 4, '\0');
         for (int i = 0; i < 4; i++)
             frame[i] = char((unsigned(sender.id) >> (8 * i)) & 255U);
+        // All recipients share a single immutable copy of the encoded image.
+        const auto packet = video ? std::make_shared<const string>(frame) : nullptr;
         for (auto* target : peers)
             if (target->room == sender.room && target != &sender) {
                 if (video) {
                     if (target->video)
-                        target->video->push(frame, true);
+                        target->video->pushVideo(sender.id, frame[4], packet);
                 } else if (!target->deaf)
                     target->out.push(frame, true);
             }
@@ -313,6 +336,7 @@ class Krug {
             std::cerr << "Chat: " << e.what() << '\n';
         }
         Guard lock(mutex);
+        discardSentVideo(p);
         peers.erase(&p);
         if (p.video)
             p.video->stop();
@@ -341,10 +365,10 @@ class Krug {
                 return;
             if (p->video)
                 p->video->stop();
+            out.push("ready");
             p->video = &out;
         }
         try {
-            out.push("ready");
             string frame;
             while (!out.done()) {
                 auto r = ws.read(frame);
@@ -366,6 +390,7 @@ class Krug {
         if (p && p->video == &out) {
             p->video = nullptr;
             if (p->camera || p->screen) {
+                discardSentVideo(*p);
                 p->camera = p->screen = false;
                 usersChanged();
             }

@@ -260,6 +260,7 @@ class Tile : public QWidget {
         if (!frame.isNull()) {
             QRect target(QPoint(), frame.size().scaled(size(), Qt::KeepAspectRatio));
             target.moveCenter(rect().center());
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
             p.drawImage(target, frame);
         }
         QString s = fontMetrics().elidedText(title, Qt::ElideRight, qMax(10, width() - 44));
@@ -294,7 +295,7 @@ class Window : public QWidget {
     QStackedLayout* pages;
     QLineEdit *address, *nickname, *password, *code;
     QLabel *warning, *serverTitle, *chatTitle, *chatIcon, *memberCount, *ownName, *ownPic, *status,
-        *voiceTitle, *voiceSubtitle, *toast, *incomingText;
+        *voiceTitle, *voiceSubtitle, *screenStatus, *toast, *incomingText;
     QToolButton *inviteButton, *addButton, *peopleButton, *callButton, *mic, *deafen, *camera, *share, *hang;
     QPushButton *submit, *mode;
     QWidget *mainPage, *sidebar, *members = nullptr, *voicePanel, *videoBox, *incoming;
@@ -473,6 +474,11 @@ class Window : public QWidget {
         v->addWidget(state);
         voiceSubtitle = label("", 13, weak);
         v->addWidget(voiceSubtitle);
+        screenStatus = label("Вы показываете экран", 12, green, 600);
+        screenStatus->setToolTip("Качество можно изменить в настройках «Звук и видео». Чтобы завершить "
+                                 "показ, нажмите на значок монитора.");
+        screenStatus->hide();
+        v->addWidget(screenStatus);
         auto tools = box();
         auto controls = row(tools, 0, 0, 7);
         mic = tool("mic", "Микрофон", weak, 42);
@@ -864,6 +870,21 @@ class Window : public QWidget {
     void updatePeople(Array all) {
         const auto old = users;
         users = all;
+        // An older server omits screenHD, so it and mixed rooms stay at 720p.
+        if (room) {
+            const auto self = user(me);
+            bool hd = self["room"].toInt() == room && self["screenHD"].toBool();
+            bool newViewer = false;
+            for (const auto& item : users) {
+                const auto peer = item.toObject();
+                if (peer["room"].toInt() != room || peer["id"].toInt() == me)
+                    continue;
+                hd = hd && peer["screenHD"].toBool();
+                if (find(old, peer["id"].toInt())["room"].toInt() != room)
+                    newViewer = true;
+            }
+            media.setScreenPeers(hd, self["room"].toInt() == room && self["screen"].toBool(), newViewer);
+        }
         bool changed = old.size() != users.size();
         for (auto v : old) {
             auto u = v.toObject();
@@ -1017,6 +1038,7 @@ class Window : public QWidget {
                            {"deaf", deaf},
                            {"muted", muted},
                            {"camera", videoOn[1]},
+                           {"screenHD", true},
                            {"screen", videoOn[2]}})) {
                 leave();
                 notice("Не удалось подключиться к звонку.");
@@ -1026,6 +1048,7 @@ class Window : public QWidget {
     }
     void drawCall() {
         voicePanel->setVisible(room || pending);
+        screenStatus->setVisible(room && videoOn[2]);
         if (!room && !pending)
             return;
         voiceTitle->setText(pending ? "Подключение…" : "На связи");
@@ -1090,8 +1113,8 @@ class Window : public QWidget {
         id = id ? id : me;
         // Voice state and video use different sockets. Ignore a late image after a stop event.
         const auto peer = user(id);
-        if (!mediaReady || (id != me && (peer["room"].toInt() != room ||
-                                         !peer[kind == 1 ? "camera" : "screen"].toBool())))
+        if (!mediaReady ||
+            (id != me && (peer["room"].toInt() != room || !peer[kind == 1 ? "camera" : "screen"].toBool())))
             return;
         auto& tile = tiles[id * 3 + kind];
         if (!tile) {
@@ -1155,6 +1178,10 @@ class Window : public QWidget {
         });
         connect(&media, &Media::audioOut, &net, &Transport::sendAudio);
         connect(&media, &Media::videoOut, &net, &Transport::sendVideo);
+        connect(&net, &Transport::videoCongested, &media, &Media::videoCongested);
+        connect(&media, &Media::screenSize, this, [this](QSize size) {
+            screenStatus->setText(QString("В эфире · %1 × %2").arg(size.width()).arg(size.height()));
+        });
         connect(&net, &Transport::audioIn, &media, &Media::receiveAudio);
         connect(&net, &Transport::videoIn, &media, &Media::receiveVideo);
         connect(&media, &Media::error, this, &Window::notice);
@@ -1173,6 +1200,8 @@ class Window : public QWidget {
         connect(&media, &Media::videoState, this, [this](int kind, bool on) {
             waiting[kind] = false;
             videoOn[kind] = on;
+            if (kind == 2 && on)
+                screenStatus->setText("Вы показываете экран");
             if (!on)
                 removeTile(me, kind);
             syncVoice();

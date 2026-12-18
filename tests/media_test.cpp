@@ -10,6 +10,80 @@
 #include "media.cpp"
 
 struct MediaTest {
+    static void screenShare() {
+        QImage still(1920, 1080, QImage::Format_RGB32);
+        still.fill(QColor(21, 22, 30));
+        for (int y = 16; y < still.height(); y += 25)
+            for (int x = 20; x < still.width() - 40; x += 11)
+                for (int row = 0; row < 12; ++row)
+                    still.setPixel(x + row % 3, y + row, qRgb(200, 210, 230));
+
+        screen::Encoder encoder;
+        auto initial = encoder.encode(still, 0, screen::Auto, true, 0);
+        assert(initial.resolution == still.size());
+        assert(readJpeg(initial.packet.mid(1), screenKind).size() == still.size());
+        auto repeated = encoder.encode(still, 60, screen::Auto, true, 0);
+        assert(repeated.duplicate && repeated.packet == initial.packet);
+
+        QImage changed(still.size(), still.format());
+        changed.fill(Qt::cyan);
+        auto moving = encoder.encode(changed, 100, screen::Auto, true, 0);
+        assert(moving.resolution == QSize(1280, 720) && moving.interval == 33);
+        auto settled = encoder.encode(changed, 450, screen::Auto, true, 0);
+        assert(!settled.duplicate && settled.resolution == still.size());
+        auto legacy = encoder.encode(changed, 500, screen::Auto, false, 0);
+        assert(!legacy.duplicate && legacy.resolution == QSize(1280, 720));
+        auto detail = encoder.encode(still, 600, screen::Detail, true, 0);
+        assert(detail.resolution == still.size() && detail.interval >= 50);
+        auto congested = encoder.encode(still, 700, screen::Detail, true, 2);
+        assert(congested.resolution == QSize(800, 450));
+        assert(encoder.encode(still, 800, screen::Economy, true, 0).interval >= 66);
+        assert(encoder.encode({}, 900, screen::Auto, true, 0).packet.isEmpty());
+        assert(screen::validProfile(9999) == screen::Auto);
+        auto invalid = makeJpeg(QImage(1921, 200, QImage::Format_RGB32), screenKind);
+        assert(readJpeg(invalid.mid(1), screenKind).isNull());
+
+        // The first complete frame waits for the server to acknowledge /ws.
+        Media m;
+        m.d->running = true;
+        m.setScreenPeers(true, false, false);
+        auto c = m.d->prepare(screenKind);
+        m.d->createSession(c);
+        c->sink->setVideoFrame(QVideoFrame(still));
+        int announced = 0, sent = 0;
+        QSize size;
+        QObject::connect(&m, &Media::videoState, [&](int kind, bool active) {
+            if (active && kind == screenKind)
+                ++announced;
+        });
+        QObject::connect(&m, &Media::videoOut, [&](QByteArray data) {
+            ++sent;
+            size = readJpeg(data.mid(1), screenKind).size();
+        });
+        auto capture = [&](qint64 now) {
+            m.d->capture(screenKind, c, now);
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        capture(0);
+        assert(announced == 1 && sent == 0);
+        m.setScreenPeers(true, true, false);
+        capture(50);
+        assert(sent == 1 && size == still.size());
+        capture(100);
+        assert(sent == 1);
+        m.setScreenPeers(false, true, true);
+        capture(110);
+        assert(sent == 2 && size == QSize(1280, 720));
+        m.setScreenPeers(true, true, false);
+        capture(200);
+        assert(sent == 3 && size == still.size());
+        m.videoCongested();
+        assert(m.d->pressure == 1);
+        m.stop();
+        assert(!m.d->screenHD && !m.d->screenConfirmed);
+        puts("Screen: motion, detail, congestion, stationary frames, startup, legacy mode OK");
+    }
     static void run() {
 
         for (int hz : {8000, 16000, 22050, 24000, 44100, 48000, 88200, 96000}) {
@@ -146,4 +220,5 @@ struct MediaTest {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     MediaTest::run();
+    MediaTest::screenShare();
 }

@@ -347,8 +347,14 @@ void Transport::sendAudio(QByteArray data) {
 }
 
 void Transport::sendVideo(QByteArray data) {
-    if (videoReady_ && video_->bytesToWrite() < 128 * 1024)
-        video_->sendBinaryMessage(data);
+    if (!videoReady_ || data.isEmpty())
+        return;
+    if (video_->bytesToWrite() >= 64 * 1024) {
+        if (data.at(0) == 2)
+            emit videoCongested();
+        return;
+    }
+    video_->sendBinaryMessage(data);
 }
 
 void Transport::upload(int channel, QString path, QString body, QString nonce, int reply) {

@@ -32,6 +32,7 @@ class Transport : public QObject {
     void eventReceived(QJsonObject obj);
     void audioIn(QByteArray data);
     void videoIn(QByteArray data);
+    void videoCongested();
     void error(QString message);
     void disconnected();
     void signedOut();

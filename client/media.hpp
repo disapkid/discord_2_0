@@ -23,6 +23,8 @@ class Media final : public QObject {
     void receiveAudio(const QByteArray& data);
     void receiveVideo(const QByteArray& data);
     void removePeer(int id, int kind = 0);
+    void setScreenPeers(bool hd, bool confirmed, bool newViewer);
+    void videoCongested();
     void startCamera();
     void startScreen(QWidget* parent);
     void stopVideo(int kind);
@@ -36,6 +38,7 @@ class Media final : public QObject {
     void started();
     void stopped();
     void videoState(int kind, bool active);
+    void screenSize(QSize resolution);
 
   private:
     friend struct MediaTest;
