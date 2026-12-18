@@ -1,16 +1,19 @@
 #include "network/transport.hpp"
+#include "network/udp_media_client.hpp"
 #include "protocol/video_packet.hpp"
 
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QHttpMultiPart>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkCookie>
 #include <QNetworkReply>
 #include <QPointer>
 #include <QSaveFile>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QUrl>
 #include <QWebSocket>
 #include <algorithm>
@@ -80,6 +83,17 @@ Transport::Transport(QObject* parent) : QObject(parent) {
     retryVideo_.setSingleShot(true);
     connect(&retryChat_, &QTimer::timeout, this, [this] { verify(true); });
     connect(&retryVideo_, &QTimer::timeout, this, [this] { open(true); });
+    udp_ = new UdpMediaClient(this);
+    connect(udp_, &UdpMediaClient::audioIn, this, [this](QByteArray data) {
+        if (chatReady_)
+            emit audioIn(std::move(data));
+    });
+    connect(udp_, &UdpMediaClient::videoIn, this, [this](QByteArray data) {
+        if (chatReady_)
+            emit videoIn(std::move(data));
+    });
+    connect(udp_, &UdpMediaClient::videoCongested, this, &Transport::videoCongested);
+    connect(udp_, &UdpMediaClient::stateChanged, this, &Transport::syncMediaReady);
 }
 
 Transport::~Transport() {
@@ -123,11 +137,39 @@ void Transport::watch(QNetworkReply* reply, std::function<void(QNetworkReply*)> 
     });
 }
 
+void Transport::syncMediaReady() {
+    const bool ready = videoReady_ || (udp_ && udp_->videoReady());
+    if (ready != mediaEmitted_) {
+        mediaEmitted_ = ready;
+        emit mediaReady(ready);
+    }
+}
+
+bool Transport::udpAudioReady() const {
+    return udp_ && udp_->audioReady();
+}
+
+bool Transport::udpVideoReady() const {
+    return udp_ && udp_->videoReady();
+}
+
+quint16 Transport::udpAudioPort() const {
+    return udp_ ? udp_->audioPort() : 0;
+}
+
+quint16 Transport::udpVideoPort() const {
+    return udp_ ? udp_->videoPort() : 0;
+}
+
 void Transport::clear() {
     retryChat_.stop();
     retryVideo_.stop();
     backoff_ = 1000;
-    chatReady_ = videoReady_ = false;
+    chatReady_ = videoReady_ = mediaEmitted_ = false;
+    if (udp_) {
+        QSignalBlocker block(udp_);
+        udp_->stop();
+    }
     drop(video_);
     drop(chat_);
     for (auto* reply : std::as_const(requests_)) {
@@ -145,7 +187,7 @@ void Transport::forget() {
     QSettings settings;
     if (settings.value(settingsKey()).toByteArray() == token_)
         settings.remove(settingsKey());
-    const bool media = videoReady_;
+    const bool media = mediaEmitted_;
     clear();
     if (media)
         emit mediaReady(false);
@@ -262,20 +304,23 @@ void Transport::lost(bool media) {
             return;
         drop(video_);
         retryVideo_.start(2500);
-        if (std::exchange(videoReady_, false))
-            emit mediaReady(false);
+        videoReady_ = false;
+        syncMediaReady();
         return;
     }
     if (!chat_)
         return;
     drop(chat_);
     drop(video_);
+    if (udp_) {
+        QSignalBlocker block(udp_);
+        udp_->stop();
+    }
     retryVideo_.stop();
     videoKey_.clear();
-    chatReady_ = false;
+    chatReady_ = videoReady_ = false;
     retry();
-    if (std::exchange(videoReady_, false))
-        emit mediaReady(false);
+    syncMediaReady();
     emit disconnected();
 }
 
@@ -318,7 +363,7 @@ void Transport::open(bool media) {
             deadline->start(35000);
             ping->start(12000);
             videoReady_ = true;
-            emit mediaReady(true);
+            syncMediaReady();
             return;
         }
         const auto event = QJsonDocument::fromJson(text.toUtf8()).object();
@@ -332,6 +377,18 @@ void Transport::open(bool media) {
             videoKey_ = event.value("videoKey").toString();
             if (validKey(videoKey_.toLatin1()))
                 open(true);
+            if (udp_) {
+                QVector<quint16> udpPorts;
+                for (const auto& entry : event.value("udpPorts").toArray()) {
+                    const int p = entry.toInt();
+                    if (p >= 1024 && p <= 65535)
+                        udpPorts.push_back(quint16(p));
+                }
+                const auto udpId = event.value("udpId").toString();
+                const auto udpKey = event.value("udpKey").toString();
+                if (!udpPorts.isEmpty() && !udpId.isEmpty() && validKey(udpKey.toLatin1()))
+                    udp_->configure(QUrl(origin_).host(), udpPorts, udpId, udpKey);
+            }
         }
         emit eventReceived(event);
     });
@@ -352,17 +409,27 @@ bool Transport::send(QJsonObject obj) {
 }
 
 void Transport::sendAudio(QByteArray data) {
+    if (!chatReady_ || data.isEmpty())
+        return;
+    if (udp_ && udp_->sendAudio(data))
+        return;
     // Give voice priority if a stream packet is already queued.
-    if (chatReady_ && chat_->bytesToWrite() < (data.size() == 960 ? 9 : 5) * 960)
+    if (chat_->bytesToWrite() < (data.size() == 960 ? 9 : 5) * 960)
         chat_->sendBinaryMessage(data);
 }
 
 qint64 Transport::videoBacklog() const {
+    if (udp_ && udp_->videoReady())
+        return udp_->videoBacklog();
     return videoReady_ ? video_->bytesToWrite() : 0;
 }
 
 void Transport::sendVideo(QByteArray data) {
-    if (!videoReady_ || data.isEmpty())
+    if (data.isEmpty())
+        return;
+    if (udp_ && udp_->sendVideo(data))
+        return;
+    if (!videoReady_)
         return;
     const bool predicted = screen::isPredictedVideo(data);
     if (video_->bytesToWrite() >= (predicted ? 192 : 64) * 1024) {

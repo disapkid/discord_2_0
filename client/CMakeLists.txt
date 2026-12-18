@@ -72,8 +72,11 @@ elseif(APPLE)
   set_source_files_properties(Krug.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 endif()
 # Every test links the same objects as the application, including Qt meta-object code.
-add_library(krug_network STATIC src/network/transport.cpp include/network/transport.hpp)
-target_link_libraries(krug_network PUBLIC krug_headers Qt6::Network Qt6::WebSockets)
+add_library(krug_network STATIC
+  src/protocol/udp_media.cpp
+  src/network/udp_media_client.cpp include/network/udp_media_client.hpp
+  src/network/transport.cpp include/network/transport.hpp)
+target_link_libraries(krug_network PUBLIC krug_headers Qt6::Network Qt6::WebSockets PRIVATE krug_verify)
 add_library(krug_media STATIC include/application/media.hpp src/application/media.cpp
   src/application/audio_session.cpp src/application/capture.cpp src/application/stream.cpp
   src/application/audience.cpp)
@@ -118,6 +121,7 @@ if(BUILD_TESTING)
     krug_test(h264 krug_video)
   endif()
   krug_test(update krug_updates krug_verify)
+  krug_test(udp_client krug_network krug_verify)
   krug_test(noise krug_audio)
   krug_test(media krug_media krug_video krug_audio)
   find_package(Qt6Test 6.8 QUIET)

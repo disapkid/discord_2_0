@@ -56,13 +56,16 @@ struct Server {
     string origin;
     std::unique_ptr<Process> process;
 
-    void start(string mode = "open") {
+    void start(string mode = "open", string udpPorts = "") {
         process.reset();
         const string port = std::to_string(freePort());
         origin = "http://127.0.0.1:" + port;
-        process = std::make_unique<Process>(tmp.path, Args{"/usr/bin/env", "-i", "KRUG_PORT=" + port,
-                                                           "KRUG_DB=" + db.string(), "KRUG_INVITE=" + invite,
-                                                           "KRUG_REGISTRATION=" + mode, KRUG_TEST_SERVER});
+        Args cmd{"/usr/bin/env", "-i", "KRUG_PORT=" + port, "KRUG_DB=" + db.string(),
+                 "KRUG_INVITE=" + invite, "KRUG_REGISTRATION=" + mode};
+        if (!udpPorts.empty())
+            cmd.push_back("KRUG_UDP_PORTS=" + udpPorts);
+        cmd.push_back(KRUG_TEST_SERVER);
+        process = std::make_unique<Process>(tmp.path, std::move(cmd));
         auto deadline = std::chrono::steady_clock::now() + 10s;
         while (std::chrono::steady_clock::now() < deadline) {
             const auto health = Client(origin).Get("/health");
@@ -842,6 +845,46 @@ TEST_F(Network, BanRevokesAllSessionsAndMediaAndSurvivesRestart) {
     a.send("ban", {{"id", target}, {"banned", false}});
     a.state(target, {{"banned", false}});
     server.auth("Пётр", false);
+}
+
+TEST_F(Network, AdvertisesMultiPortUdpAndDropsUnauthenticatedDatagrams) {
+    const auto session = server.auth("Иван");
+    {
+        Peer owner(server, session);
+        ASSERT_TRUE(owner.hello.contains("udpPorts"));
+        const auto& ports = owner.hello.at("udpPorts");
+        ASSERT_TRUE(ports.is_array() && ports.size() == 2u);
+        const int p0 = ports.at(0).get<int>();
+        const int p1 = ports.at(1).get<int>();
+        EXPECT_NE(p0, p1);
+        EXPECT_GE(p0, 1024);
+        EXPECT_LE(p0, 65535);
+        EXPECT_GE(p1, 1024);
+        EXPECT_LE(p1, 65535);
+        EXPECT_EQ(owner.hello.at("udpId").get<string>().size(), 16u);
+        EXPECT_EQ(owner.hello.at("udpKey").get<string>().size(), 64u);
+
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        ASSERT_GE(fd, 0);
+        timeval tv{};
+        tv.tv_usec = 150000;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(static_cast<uint16_t>(p0));
+        const string garbage = "KU" + string(60, '\x5a');
+        ASSERT_EQ(::sendto(fd, garbage.data(), garbage.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                           sizeof dst),
+                  static_cast<ssize_t>(garbage.size()));
+        char reply[128]{};
+        EXPECT_LT(::recvfrom(fd, reply, sizeof reply, 0, nullptr, nullptr), 0);
+        ::close(fd);
+    }
+    server.start("open", "off");
+    Peer owner(server, session);
+    EXPECT_FALSE(owner.hello.contains("udpPorts"));
+    EXPECT_FALSE(owner.hello.contains("udpKey"));
 }
 
 } // namespace

@@ -65,7 +65,9 @@ fi
 docker info >/dev/null 2>&1 || fail 'Docker недоступен. Проверьте запуск службы и права текущего пользователя.'
 command -v curl >/dev/null 2>&1 || fail 'Для проверки HTTPS нужен curl.'
 
-export KRUG_DOMAIN="$domain" KRUG_HTTPS_PORT="$port" KRUG_TLS_MODE="$mode"
+saved_udp=$(setting KRUG_UDP_PORTS)
+udp_ports=${KRUG_UDP_PORTS:-${saved_udp:-8788-8795}}
+export KRUG_DOMAIN="$domain" KRUG_HTTPS_PORT="$port" KRUG_TLS_MODE="$mode" KRUG_UDP_PORTS="$udp_ports"
 if [ ! -f .env ]; then
     printf 'KRUG_DOMAIN=%s\nKRUG_NAME="Доскорд"\n' "$domain" > .env
 fi
@@ -79,7 +81,7 @@ if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ]; then
     trap - EXIT
 fi
 origin="https://$domain:$port"
-echo "Доскорд · $origin · TLS $mode · входящие порты TCP $ports"
+echo "Доскорд · $origin · TLS $mode · входящие порты TCP $ports · UDP $udp_ports"
 "$@" config --quiet
 [ -d download ] || mkdir -m 755 download
 if ! "$@" up -d --build; then

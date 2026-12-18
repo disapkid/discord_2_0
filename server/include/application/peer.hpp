@@ -3,11 +3,13 @@
 #include "application/ports.hpp"
 #include "application/protocol.hpp"
 #include "domain/call.hpp"
+#include <cstdint>
 
 struct Peer {
     Peer(Outbox& out, std::string sessionId);
     Outbox& out;
-    const std::string sessionId, videoKey;
+    const std::string sessionId, videoKey, udpKey;
+    const std::uint64_t udpId;
     int id = 0;
     std::int64_t recheck = 0;
     Outbox* video = nullptr;

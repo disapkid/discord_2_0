@@ -164,6 +164,13 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     ASSERT_TRUE(a.client.send(join) && b.client.send(join)) << "Join not queued";
     ASSERT_TRUE(wait([&] { return b.inVoice(a.id) && b.inVoice(b.id); }))
         << "Voice presence" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(wait([&] {
+        return a.client.udpAudioReady() && a.client.udpVideoReady() && b.client.udpAudioReady() &&
+               b.client.udpVideoReady();
+    })) << "Encrypted multi-port UDP ready";
+    ASSERT_TRUE(a.client.udpAudioPort() != a.client.udpVideoPort() &&
+                b.client.udpAudioPort() != b.client.udpVideoPort())
+        << "Audio and video did not separate across UDP ports";
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());
@@ -175,6 +182,7 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
 
     auto present = join;
     present.insert("screen", true);
+    present.insert("screenAudio", true);
     ASSERT_TRUE(a.client.send(present)) << "Screen start not queued";
     ASSERT_TRUE(wait([&] {
         return a.member(a.id).value("screen").toBool() && b.member(a.id).value("screen").toBool();
@@ -199,6 +207,11 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     a.client.sendVideo(desktop);
     ASSERT_TRUE(wait([&] { return b.video == sender + desktop; }))
         << "Subscribed screen delivery" << (a.error + b.error).toStdString();
+    const QByteArray stereo = QByteArray("KSA1", 4) + QByteArray(3840, 's');
+    b.audio.clear();
+    a.client.sendAudio(stereo);
+    ASSERT_TRUE(wait([&] { return b.audio == sender + stereo; }))
+        << "Fragmented screen audio over UDP" << (a.error + b.error).toStdString();
     ASSERT_TRUE(b.watch(0)) << "Unwatch not queued";
     ASSERT_TRUE(wait([&] { return a.member(a.id).value("screenViewers") == QJsonArray{}; }))
         << "Viewer left" << (a.error + b.error).toStdString();

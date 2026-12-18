@@ -1,0 +1,223 @@
+#include "monocypher/monocypher.h"
+#include "network/udp_media_client.hpp"
+#include <gtest/gtest.h>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QHostAddress>
+#include <QNetworkDatagram>
+#include <QTimer>
+#include <QUdpSocket>
+#include <array>
+#include <set>
+#include <string>
+
+namespace {
+using namespace protocol::udp;
+
+QByteArray sealServer(Channel channel, std::uint64_t id, std::uint64_t counter,
+                      const std::array<std::uint8_t, keySize>& key, std::string_view plaintext) {
+    QByteArray out(int(overhead + plaintext.size()), Qt::Uninitialized);
+    auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+    writeEnvelopeHeader(bytes, {channel, Direction::ServerToClient, id, counter});
+    std::uint8_t nonce[nonceSize]{};
+    buildNonce(nonce, bytes);
+    crypto_aead_lock(bytes + overhead, bytes + headerSize, key.data(), nonce, bytes, headerSize,
+                     reinterpret_cast<const std::uint8_t*>(plaintext.data()), plaintext.size());
+    return out;
+}
+
+bool openClient(const QByteArray& raw, const std::array<std::uint8_t, keySize>& key, EnvelopeHeader& header,
+                std::string& plaintext) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(raw.constData());
+    const auto parsed = parseEnvelopeHeader(bytes, std::size_t(raw.size()));
+    if (!parsed || parsed->direction != Direction::ClientToServer)
+        return false;
+    header = *parsed;
+    std::uint8_t nonce[nonceSize]{};
+    buildNonce(nonce, bytes);
+    const std::size_t plainSize = std::size_t(raw.size()) - overhead;
+    plaintext.resize(plainSize);
+    return crypto_aead_unlock(reinterpret_cast<std::uint8_t*>(plaintext.data()), bytes + headerSize,
+                              key.data(), nonce, bytes, headerSize, bytes + overhead, plainSize) == 0;
+}
+
+std::string buildPong(std::uint32_t token) {
+    std::string out(5, '\0');
+    out[0] = static_cast<char>(PacketType::Pong);
+    for (int i = 0; i < 4; ++i)
+        out[1 + i] = static_cast<char>((token >> (8 * i)) & 0xffu);
+    return out;
+}
+
+template <class Pred> bool waitUntil(Pred pred, int timeoutMs = 4000) {
+    QEventLoop loop;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (pred())
+            loop.quit();
+    });
+    poll.start(10);
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    loop.exec();
+    return pred();
+}
+
+TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
+    // Bind two local server sockets: blocked drops everything, working replies with valid AEAD Pongs.
+    QUdpSocket blocked, working;
+    ASSERT_TRUE(blocked.bind(QHostAddress::LocalHost, 0));
+    ASSERT_TRUE(working.bind(QHostAddress::LocalHost, 0));
+    const quint16 blockedPort = blocked.localPort();
+    const quint16 workingPort = working.localPort();
+
+    const QString udpIdHex = QStringLiteral("1122334455667788");
+    const QString udpKeyHex =
+        QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    const auto parsedId = parseUdpId(udpIdHex.toStdString());
+    ASSERT_TRUE(parsedId.has_value());
+    const auto udpId = *parsedId;
+    std::array<std::uint8_t, keySize> key{};
+    ASSERT_TRUE(decodeHex(udpKeyHex.toStdString(), key.data(), key.size()));
+
+    std::uint64_t serverAudioCounter = 1, serverVideoCounter = 1;
+    QHostAddress clientAudioAddr, clientVideoAddr;
+    quint16 clientAudioPort = 0, clientVideoPort = 0;
+    QByteArray rxAudioFromClient, rxVideoFromClient;
+    Reassembler serverAudioRx, serverVideoRx;
+    RetransmitCache serverVideoCache;
+    int nacksReceived = 0;
+
+    QObject::connect(&working, &QUdpSocket::readyRead, &working, [&] {
+        while (working.hasPendingDatagrams()) {
+            const auto dgram = working.receiveDatagram();
+            EnvelopeHeader hdr;
+            std::string plain;
+            if (!openClient(dgram.data(), key, hdr, plain) || hdr.id != udpId)
+                continue;
+            if (hdr.channel == Channel::Audio) {
+                clientAudioAddr = dgram.senderAddress();
+                clientAudioPort = quint16(dgram.senderPort());
+            } else {
+                clientVideoAddr = dgram.senderAddress();
+                clientVideoPort = quint16(dgram.senderPort());
+            }
+            const auto type = static_cast<PacketType>(plain[0]);
+            if (type == PacketType::Ping) {
+                const auto tok = parseProbe(plain, PacketType::Ping);
+                if (!tok)
+                    continue;
+                auto& ctr = hdr.channel == Channel::Audio ? serverAudioCounter : serverVideoCounter;
+                working.writeDatagram(sealServer(hdr.channel, udpId, ctr++, key, buildPong(*tok)),
+                                      dgram.senderAddress(), quint16(dgram.senderPort()));
+            } else if (type == PacketType::Audio) {
+                rxAudioFromClient = QByteArray(plain.data() + 1, int(plain.size() - 1));
+            } else if (type == PacketType::Fragment) {
+                auto view = parseFragment(plain);
+                if (!view)
+                    continue;
+                auto& rx = hdr.channel == Channel::Audio ? serverAudioRx : serverVideoRx;
+                if (auto msg = rx.push(*view, 100)) {
+                    if (hdr.channel == Channel::Audio)
+                        rxAudioFromClient = QByteArray(msg->payload.data(), int(msg->payload.size()));
+                    else
+                        rxVideoFromClient = QByteArray(msg->payload.data(), int(msg->payload.size()));
+                }
+            } else if (type == PacketType::Nack) {
+                auto nack = parseNack(plain);
+                if (!nack)
+                    continue;
+                ++nacksReceived;
+                for (auto idx : nack->missing) {
+                    if (auto chunk = serverVideoCache.fragment(nack->msgId, idx, 200)) {
+                        working.writeDatagram(
+                            sealServer(Channel::Video, udpId, serverVideoCounter++, key, *chunk),
+                            clientVideoAddr, clientVideoPort);
+                    }
+                }
+            }
+        }
+    });
+
+    UdpMediaClient client;
+    QByteArray clientGotAudio, clientGotVideo;
+    QObject::connect(&client, &UdpMediaClient::audioIn, &client,
+                     [&](QByteArray d) { clientGotAudio = std::move(d); });
+    QObject::connect(&client, &UdpMediaClient::videoIn, &client,
+                     [&](QByteArray d) { clientGotVideo = std::move(d); });
+
+    client.configure(QStringLiteral("127.0.0.1"), {blockedPort, workingPort}, udpIdHex, udpKeyHex);
+    ASSERT_TRUE(waitUntil([&] { return client.audioReady() && client.videoReady(); }, 5000));
+    EXPECT_EQ(client.audioPort(), workingPort);
+    EXPECT_EQ(client.videoPort(), workingPort);
+
+    const QByteArray voice(960, 'v');
+    ASSERT_TRUE(client.sendAudio(voice));
+    ASSERT_TRUE(waitUntil([&] { return rxAudioFromClient == voice; }));
+
+    const QByteArray ksa = QByteArray("KSA1", 4) + QByteArray(3840, 's');
+    ASSERT_TRUE(client.sendAudio(ksa));
+    ASSERT_TRUE(waitUntil([&] { return rxAudioFromClient == ksa; }));
+
+    // Tampered MAC and wrong direction (reflection) must be silently rejected.
+    QByteArray bogus = sealServer(Channel::Audio, udpId, serverAudioCounter, key, buildAudioPacket("bad!"));
+    bogus[int(headerSize)] = char(bogus[int(headerSize)] ^ 0x55);
+    working.writeDatagram(bogus, clientAudioAddr, clientAudioPort);
+    {
+        QByteArray reflected(int(overhead + 5), Qt::Uninitialized);
+        auto* bytes = reinterpret_cast<std::uint8_t*>(reflected.data());
+        writeEnvelopeHeader(bytes, {Channel::Audio, Direction::ClientToServer, udpId, serverAudioCounter});
+        std::uint8_t nonce[nonceSize]{};
+        buildNonce(nonce, bytes);
+        const auto plain = buildAudioPacket("echo");
+        crypto_aead_lock(bytes + overhead, bytes + headerSize, key.data(), nonce, bytes, headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        working.writeDatagram(reflected, clientAudioAddr, clientAudioPort);
+    }
+
+    const auto validDownlink =
+        sealServer(Channel::Audio, udpId, serverAudioCounter++, key, buildAudioPacket("good-audio"));
+    working.writeDatagram(validDownlink, clientAudioAddr, clientAudioPort);
+    ASSERT_TRUE(waitUntil([&] { return clientGotAudio == "good-audio"; }));
+    clientGotAudio.clear();
+    working.writeDatagram(validDownlink, clientAudioAddr, clientAudioPort); // replay
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(clientGotAudio.isEmpty());
+
+    // Downlink fragmented H.264 keyframe with simulated packet loss -> recovered via NACK.
+    std::string videoFrame(25000, '\0');
+    videoFrame[4] = 2;
+    videoFrame[5] = 'K';
+    videoFrame[6] = 'H';
+    videoFrame[7] = '2';
+    videoFrame[8] = '6';
+    videoFrame[9] = 1;
+    for (std::size_t i = 10; i < videoFrame.size(); ++i)
+        videoFrame[i] = static_cast<char>((i * 17 + 3) & 0xff);
+    const auto sharedFrame = std::make_shared<const std::string>(videoFrame);
+    const auto frags = fragmentCountFor(videoFrame.size());
+    ASSERT_GT(frags, 10u);
+    serverVideoCache.store(77, flagNackable | flagKey, streamScreen, sharedFrame, 150);
+    const std::set<std::uint16_t> dropped{2, 9};
+    for (std::uint16_t i = 0; i < frags; ++i) {
+        if (dropped.count(i))
+            continue;
+        const auto chunk =
+            buildFragment(77, flagNackable | flagKey, streamScreen, i, frags, *sharedFrame);
+        working.writeDatagram(sealServer(Channel::Video, udpId, serverVideoCounter++, key, chunk),
+                              clientVideoAddr, clientVideoPort);
+    }
+    ASSERT_TRUE(waitUntil([&] { return clientGotVideo.size() == int(videoFrame.size()); }, 3000));
+    EXPECT_GE(nacksReceived, 1);
+    EXPECT_EQ(std::string(clientGotVideo.constData(), std::size_t(clientGotVideo.size())), videoFrame);
+
+    QByteArray upVideo(18000, 'q');
+    upVideo[0] = 1;
+    ASSERT_TRUE(client.sendVideo(upVideo));
+    ASSERT_TRUE(waitUntil([&] { return rxVideoFromClient == upVideo; }));
+
+    client.stop();
+    EXPECT_FALSE(client.audioReady());
+    EXPECT_FALSE(client.videoReady());
+}
+
+} // namespace

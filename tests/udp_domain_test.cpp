@@ -1,0 +1,175 @@
+#include "domain/udp_media.hpp"
+#include <gtest/gtest.h>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace domain::udp;
+
+TEST(UdpMedia, ParsesSingleRangeListAndDisabledPortConfigs) {
+    const auto autoCfg = parseUdpPorts("");
+    EXPECT_TRUE(autoCfg.enabled);
+    EXPECT_TRUE(autoCfg.ports.empty());
+
+    for (auto disabled : {"0", "off", "OFF", "none", "NONE", " off "}) {
+        const auto cfg = parseUdpPorts(disabled);
+        EXPECT_FALSE(cfg.enabled) << disabled;
+        EXPECT_TRUE(cfg.ports.empty()) << disabled;
+    }
+
+    const auto single = parseUdpPorts("8788");
+    EXPECT_TRUE(single.enabled);
+    EXPECT_EQ(single.ports, std::vector<std::uint16_t>({8788}));
+
+    const auto range = parseUdpPorts("8788-8795");
+    EXPECT_TRUE(range.enabled);
+    EXPECT_EQ(range.ports, std::vector<std::uint16_t>({8788, 8789, 8790, 8791, 8792, 8793, 8794, 8795}));
+
+    const auto mixed = parseUdpPorts("8443, 8788-8790, 8789");
+    EXPECT_TRUE(mixed.enabled);
+    EXPECT_EQ(mixed.ports, std::vector<std::uint16_t>({8443, 8788, 8789, 8790}));
+
+    for (auto bad : {"80", "443", "1023", "65536", "08788", "8790-8788", "8788-8820", "8788-8790-8792",
+                     "abc", "8788,", ",8788"})
+        EXPECT_THROW((void)parseUdpPorts(bad), std::runtime_error) << bad;
+}
+
+TEST(UdpMedia, ValidatesEnvelopeHeaderNonceAndReplayWindow) {
+    const std::uint64_t id = 0x0123456789abcdefULL;
+    EXPECT_EQ(parseUdpId(formatUdpId(id)), id);
+    EXPECT_FALSE(parseUdpId("0000000000000000").has_value());
+    EXPECT_FALSE(parseUdpId("1234").has_value());
+    EXPECT_FALSE(parseUdpId("zzzzzzzzzzzzzzzz").has_value());
+
+    std::uint8_t wire[overhead + 10]{};
+    writeEnvelopeHeader(wire, {Channel::Video, Direction::ClientToServer, id, 42});
+    const auto parsed = parseEnvelopeHeader(wire, sizeof wire);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->channel, Channel::Video);
+    EXPECT_EQ(parsed->direction, Direction::ClientToServer);
+    EXPECT_EQ(parsed->id, id);
+    EXPECT_EQ(parsed->counter, 42u);
+
+    std::uint8_t nonce[nonceSize]{};
+    buildNonce(nonce, wire);
+    for (std::size_t i = 0; i < headerSize; ++i)
+        EXPECT_EQ(nonce[i], wire[i]);
+    for (std::size_t i = headerSize; i < nonceSize; ++i)
+        EXPECT_EQ(nonce[i], 0u);
+
+    wire[0] = 'X';
+    EXPECT_FALSE(parseEnvelopeHeader(wire, sizeof wire).has_value());
+    writeEnvelopeHeader(wire, {Channel::Audio, Direction::ServerToClient, 0, 1});
+    EXPECT_FALSE(parseEnvelopeHeader(wire, sizeof wire).has_value());
+    writeEnvelopeHeader(wire, {Channel::Audio, Direction::ServerToClient, 1, 0});
+    EXPECT_FALSE(parseEnvelopeHeader(wire, sizeof wire).has_value());
+    EXPECT_FALSE(parseEnvelopeHeader(wire, overhead).has_value());
+
+    ReplayWindow w;
+    EXPECT_FALSE(w.check(0));
+    EXPECT_TRUE(w.check(1));
+    // check() must not mutate state before accept().
+    EXPECT_TRUE(w.check(1));
+    w.accept(1);
+    EXPECT_FALSE(w.check(1));
+
+    EXPECT_TRUE(w.check(260));
+    w.accept(260);
+    EXPECT_FALSE(w.check(4));
+    EXPECT_TRUE(w.check(5));
+    w.accept(5);
+    EXPECT_FALSE(w.check(5));
+    EXPECT_TRUE(w.check(200));
+    w.accept(200);
+    EXPECT_FALSE(w.check(200));
+    EXPECT_TRUE(w.check(324));
+    w.accept(324);
+    EXPECT_FALSE(w.check(260));
+    EXPECT_TRUE(w.check(259));
+    EXPECT_TRUE(w.check(10000));
+    w.accept(10000);
+    EXPECT_FALSE(w.check(9744));
+    EXPECT_TRUE(w.check(9745));
+}
+
+TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
+    std::string big(70000, '\0');
+    for (std::size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<char>((i * 31 + 7) & 0xff);
+    const auto count = fragmentCountFor(big.size());
+    ASSERT_EQ(count, 62u);
+
+    auto shared = std::make_shared<const std::string>(big);
+    RetransmitCache cache;
+    cache.store(10, flagNackable | flagKey, streamScreen, shared, 1000);
+
+    Reassembler rx;
+    for (int i = count - 1; i >= 0; --i) {
+        if (i == 3 || i == 17)
+            continue;
+        const auto chunk = buildFragment(10, flagNackable | flagKey, streamScreen,
+                                         static_cast<std::uint16_t>(i), count, big);
+        const auto view = parseFragment(chunk);
+        ASSERT_TRUE(view.has_value());
+        EXPECT_FALSE(rx.push(*view, 1005).has_value());
+    }
+
+    const auto nacks = rx.collectNacks(1012);
+    ASSERT_EQ(nacks.size(), 1u);
+    EXPECT_EQ(nacks[0].msgId, 10u);
+    EXPECT_EQ(nacks[0].missing, std::vector<std::uint16_t>({3, 17}));
+
+    const auto wireNack = buildNack(nacks[0]);
+    const auto parsedNack = parseNack(wireNack);
+    ASSERT_TRUE(parsedNack.has_value());
+    EXPECT_EQ(parsedNack->msgId, 10u);
+    EXPECT_EQ(parsedNack->missing, nacks[0].missing);
+
+    std::optional<AssembledMessage> completed;
+    for (const auto idx : parsedNack->missing) {
+        const auto recovered = cache.fragment(parsedNack->msgId, idx, 1020);
+        ASSERT_TRUE(recovered.has_value());
+        const auto view = parseFragment(*recovered);
+        ASSERT_TRUE(view.has_value());
+        completed = rx.push(*view, 1020);
+    }
+    ASSERT_TRUE(completed.has_value());
+    EXPECT_EQ(completed->msgId, 10u);
+    EXPECT_EQ(completed->streamKind, streamScreen);
+    EXPECT_EQ(completed->payload, big);
+
+    // Late duplicate fragment of completed msgId must be ignored.
+    const auto dup = buildFragment(10, flagNackable | flagKey, streamScreen, 0, count, big);
+    EXPECT_FALSE(rx.push(*parseFragment(dup), 1025).has_value());
+
+    // Non-nackable screen audio never emits NACKs and expires cleanly.
+    const std::string audio(3844, 's');
+    const auto audioCount = fragmentCountFor(audio.size());
+    ASSERT_EQ(audioCount, 4u);
+    for (std::uint16_t i = 0; i < audioCount; ++i) {
+        if (i == 1)
+            continue;
+        auto f = buildFragment(11, flagScreenAudio, streamScreenAudio, i, audioCount, audio);
+        EXPECT_FALSE(rx.push(*parseFragment(f), 2000).has_value());
+    }
+    EXPECT_TRUE(rx.collectNacks(2050).empty());
+    EXPECT_TRUE(rx.collectNacks(2200).empty());
+
+    // Keyframe completion evicts older incomplete deltas of the same stream.
+    const std::string delta(3000, 'd');
+    const auto deltaCount = fragmentCountFor(delta.size());
+    auto d0 = buildFragment(20, flagNackable, streamScreen, 0, deltaCount, delta);
+    EXPECT_FALSE(rx.push(*parseFragment(d0), 3000).has_value());
+    const std::string key(500, 'k');
+    auto k0 = buildFragment(21, flagNackable | flagKey, streamScreen, 0, 1, key);
+    auto keyDone = rx.push(*parseFragment(k0), 3005);
+    ASSERT_TRUE(keyDone.has_value());
+    EXPECT_EQ(keyDone->payload, key);
+    EXPECT_TRUE(rx.collectNacks(3050).empty());
+
+    // Expired retransmit cache entries must not be served.
+    EXPECT_FALSE(cache.fragment(10, 3, 1500).has_value());
+}
+
+} // namespace

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "application/ports.hpp"
+#include "domain/udp_media.hpp"
 
 class Hub;
 
@@ -8,6 +9,7 @@ struct Settings {
     std::string host, origin, database, name;
     int port;
     bool closed;
+    domain::udp::PortConfig udpPorts;
 };
 
 Settings readSettings();

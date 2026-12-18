@@ -10,8 +10,14 @@ set(tests "${CMAKE_CURRENT_SOURCE_DIR}/../tests")
 add_library(krug_domain STATIC
     src/domain/call.cpp
     src/domain/queues.cpp
-    src/domain/rules.cpp)
+    src/domain/rules.cpp
+    src/domain/udp_media.cpp)
 target_include_directories(krug_domain PUBLIC include)
+
+enable_language(C)
+add_library(krug_aead STATIC "${vendor}/monocypher/monocypher.c")
+set_target_properties(krug_aead PROPERTIES C_STANDARD 99)
+target_include_directories(krug_aead SYSTEM PUBLIC "${vendor}")
 
 add_library(krug_application STATIC
     src/application/accounts.cpp
@@ -38,8 +44,9 @@ target_link_libraries(krug_identity PRIVATE krug_domain OpenSSL::Crypto)
 add_executable(krug
     src/main.cpp
     src/infrastructure/network.cpp
-    src/infrastructure/runtime.cpp)
-target_link_libraries(krug PRIVATE krug_application store krug_identity)
+    src/infrastructure/runtime.cpp
+    src/infrastructure/udp_server.cpp)
+target_link_libraries(krug PRIVATE krug_application store krug_identity krug_aead)
 foreach(target krug krug_domain krug_application krug_identity store)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
 endforeach()
@@ -48,7 +55,7 @@ if(BUILD_TESTING)
   add_executable(store_test "${tests}/store_test.cpp")
   target_link_libraries(store_test PRIVATE store GTest::gtest_main)
   gtest_discover_tests(store_test PROPERTIES LABELS integration)
-  add_executable(domain_test "${tests}/domain_test.cpp" "${tests}/outbox_test.cpp")
+  add_executable(domain_test "${tests}/domain_test.cpp" "${tests}/outbox_test.cpp" "${tests}/udp_domain_test.cpp")
   target_link_libraries(domain_test PRIVATE krug_domain GTest::gtest_main)
   gtest_discover_tests(domain_test PROPERTIES LABELS unit)
   add_executable(hub_test "${tests}/hub_test.cpp")

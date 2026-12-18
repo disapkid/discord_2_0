@@ -1,11 +1,21 @@
 #include "application/hub.hpp"
+#include "domain/udp_media.hpp"
 
 #include <ctime>
 #include <utility>
 
 using std::string;
 
-Peer::Peer(Outbox& out, string sid) : out(out), sessionId(std::move(sid)), videoKey(identity::token()) {}
+namespace {
+std::uint64_t makeUdpId() {
+    const auto id = domain::udp::parseUdpId(identity::token().substr(0, 16));
+    return id ? *id : 1;
+}
+} // namespace
+
+Peer::Peer(Outbox& out, string sid)
+    : out(out), sessionId(std::move(sid)), videoKey(identity::token()), udpKey(identity::token()),
+      udpId(makeUdpId()) {}
 void Peer::send(const Json& json) {
     out.push(json.dump());
 }
@@ -14,8 +24,12 @@ bool Peer::videoReady() const {
     return video && !video->done() && !out.done();
 }
 
-Hub::Hub(Store& store, Attachments& files, string name, string invite, bool closed)
-    : db(store), files(files), name(std::move(name)), invite(std::move(invite)), closed(closed) {}
+Hub::Hub(Store& store, Attachments& files, string name, string invite, bool closed, UdpTransport* udp)
+    : db(store), files(files), udp(udp), name(std::move(name)), invite(std::move(invite)), closed(closed) {}
+
+bool Hub::mediaReady(const Peer& peer) const {
+    return peer.videoReady() || (!peer.out.done() && udp && udp->videoActive(peer.udpId));
+}
 
 std::int64_t Hub::now() {
     return std::time(nullptr);
@@ -58,7 +72,7 @@ Json Hub::presence(const Peer& viewer) {
         if (active == &viewer) {
             std::set<int> audience;
             for (auto* p : peers)
-                if (p->watching == active && p->videoReady())
+                if (p->watching == active && mediaReady(*p))
                     audience.insert(p->id);
             u["screenViewers"] = audience;
         }
@@ -98,16 +112,26 @@ bool Hub::join(Peer& p) {
     if (!p.id || peers.size() >= 24)
         return false;
     peers.insert(&p);
-    p.send({{"type", "hello"},
-            {"me", p.id},
-            {"users", presence(p)},
-            {"screenWatch", true},
-            {"screenRepair", true},
-            {"screenAudio", true},
-            {"name", name},
-            {"channels", db.channelsFor(p.id)},
-            {"voiceRooms", db.voiceRooms()},
-            {"videoKey", p.videoKey}});
+    Json hello{{"type", "hello"},
+               {"me", p.id},
+               {"users", presence(p)},
+               {"screenWatch", true},
+               {"screenRepair", true},
+               {"screenAudio", true},
+               {"name", name},
+               {"channels", db.channelsFor(p.id)},
+               {"voiceRooms", db.voiceRooms()},
+               {"videoKey", p.videoKey}};
+    if (udp) {
+        const auto udpPorts = udp->ports();
+        if (!udpPorts.empty()) {
+            udp->registerPeer(p.udpId, p.udpKey);
+            hello["udpPorts"] = udpPorts;
+            hello["udpId"] = domain::udp::formatUdpId(p.udpId);
+            hello["udpKey"] = p.udpKey;
+        }
+    }
+    p.send(hello);
     usersChanged();
 
     p.recheck = now() + 5;
@@ -132,6 +156,8 @@ bool Hub::receive(Peer& p, Input kind, string& data) {
 
 void Hub::leave(Peer& p) {
     std::lock_guard lock(mutex);
+    if (udp)
+        udp->unregisterPeer(p.udpId);
     disconnectVideo(p);
     peers.erase(&p);
     usersChanged();
@@ -176,4 +202,25 @@ void Hub::detach(const VideoConnection& video) {
         disconnectVideo(*p);
         usersChanged();
     }
+}
+
+bool Hub::receiveUdp(std::uint64_t udpId, string data, bool video) {
+    std::lock_guard lock(mutex);
+    Peer* sender = nullptr;
+    for (auto* p : peers)
+        if (p->udpId == udpId && !p->out.done()) {
+            sender = p;
+            break;
+        }
+    if (!sender)
+        return false;
+    if (now() >= sender->recheck) {
+        if (!db.lookupSession(sender->sessionId, now())) {
+            disconnectPeer(*sender);
+            return false;
+        }
+        sender->recheck = now() + 5;
+    }
+    relay(*sender, std::move(data), video);
+    return true;
 }

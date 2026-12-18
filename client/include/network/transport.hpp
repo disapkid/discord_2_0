@@ -10,6 +10,7 @@
 #include <functional>
 
 class QWebSocket;
+class UdpMediaClient;
 
 class Transport : public QObject {
     Q_OBJECT
@@ -29,6 +30,10 @@ class Transport : public QObject {
     void download(QString id, QString path);
     void invite();
     QString origin() const { return origin_; }
+    bool udpAudioReady() const;
+    bool udpVideoReady() const;
+    quint16 udpAudioPort() const;
+    quint16 udpVideoPort() const;
 
   signals:
     void eventReceived(QJsonObject obj);
@@ -51,9 +56,11 @@ class Transport : public QObject {
     QString videoKey_;
     QWebSocket* chat_ = nullptr;
     QWebSocket* video_ = nullptr;
+    UdpMediaClient* udp_ = nullptr;
     bool remember_ = false;
     bool chatReady_ = false;
     bool videoReady_ = false;
+    bool mediaEmitted_ = false;
     QTimer retryChat_, retryVideo_;
     int backoff_ = 1000;
 
@@ -68,4 +75,5 @@ class Transport : public QObject {
     void retry();
     void clear();
     void forget();
+    void syncMediaReady();
 };

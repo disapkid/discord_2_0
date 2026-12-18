@@ -22,7 +22,8 @@ struct RequestError : UserError {
 // clients. Private operations assume that the caller already holds the lock.
 class Hub {
   public:
-    Hub(Store& store, Attachments& files, std::string name, std::string invite, bool closed);
+    Hub(Store& store, Attachments& files, std::string name, std::string invite, bool closed,
+        UdpTransport* udp = nullptr);
     Session authenticate(const Json& request, bool create);
     int currentUser(const std::string& sid);
     std::string invitation(const std::string& sid);
@@ -38,11 +39,13 @@ class Hub {
     bool attach(const VideoConnection& video);
     bool receive(const VideoConnection& video, std::string data);
     void detach(const VideoConnection& video);
+    bool receiveUdp(std::uint64_t udpId, std::string data, bool video);
 
   private:
     std::mutex mutex;
     Store& db;
     Attachments& files;
+    UdpTransport* udp = nullptr;
     const std::string name, invite;
     const bool closed;
     std::set<Peer*> peers;
@@ -63,6 +66,7 @@ class Hub {
     void manageChannel(Peer& actor, const std::string& type, int id, const Json& cmd);
 
     Peer* lookup(const VideoConnection& video);
+    bool mediaReady(const Peer& peer) const;
     void disconnectPeer(Peer& peer);
     void disconnectVideo(Peer& peer);
     void leaveVideoRoom(Peer& peer);
