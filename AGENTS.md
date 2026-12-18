@@ -18,6 +18,7 @@
 | GoogleTest, проверка покрытия, E2E и ручная приёмка | [doscord-testing](.agents/skills/doscord-testing/SKILL.md) |
 | Ревью входящих PR, веток и локальных изменений | [doscord-pr-review](.agents/skills/doscord-pr-review/SKILL.md) |
 | Оценка багов в PR по ZBP и обоснование приоритета P0–P4 | [doscord-zbp-review](.agents/skills/doscord-zbp-review/SKILL.md) |
+| Слияние PR после ревью по ZBP с общим лимитом в два бага P3 и P4 | [doscord-pr-merge](.agents/skills/doscord-pr-merge/SKILL.md) |
 | Заголовок и описание PR по изменениям | [doscord-pr-description](.agents/skills/doscord-pr-description/SKILL.md) |
 | Обновления, упаковка и публикация | [doscord-release](.agents/skills/doscord-release/SKILL.md) |
 | Сверка и обновление карты модулей и порядка работы | [doscord-memory-bank](.agents/skills/doscord-memory-bank/SKILL.md) |
