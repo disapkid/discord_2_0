@@ -42,7 +42,7 @@ jobs:
           id=$(docker run --rm -d -p 127.0.0.1::8787 -e KRUG_BIND=0.0.0.0 -e KRUG_ORIGIN=https://chat.example.org doscord:test)
           trap 'docker stop "$id" >/dev/null' EXIT
           address=$(docker port "$id" 8787/tcp)
-          curl -fsS --retry 6 --retry-connrefused --retry-delay 1 -D headers "http://$address/health"
+          curl -fsS --retry 6 --retry-all-errors --retry-delay 1 --max-time 5 -D headers "http://$address/health" || { docker logs "$id"; exit 1; }
           grep -i '^X-Krug: 1' headers
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -94,7 +94,12 @@ jobs:
           curl --fail --location --retry 3 -o noise.tar.gz https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
           echo '90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37  noise.tar.gz' | shasum -a 256 -c -
           tar -xzf noise.tar.gz
-          (cd rnnoise-0.2 && ./configure --disable-shared --prefix="$RUNNER_TEMP/deps" && make -j3 && make install)
+          # The 0.2 tarball omits the Opus helper used by vec_neon.h on arm64.
+          printf '%s\n' '#include <string.h>' '#define OPUS_CLEAR(dst,n) memset((dst), 0, (n) * sizeof(*(dst)))' > rnnoise-0.2/src/os_support.h
+          (cd rnnoise-0.2 && ./configure --disable-shared && make -j3)
+          mkdir -p deps/include deps/lib
+          cp rnnoise-0.2/include/rnnoise.h deps/include/
+          cp rnnoise-0.2/.libs/librnnoise.a deps/lib/
           git init yuv
           git -C yuv fetch --depth=1 https://chromium.googlesource.com/libyuv/libyuv 21e4fed99f7985967d2f41349e6492a20ef7eef0
           git -C yuv checkout --detach FETCH_HEAD
