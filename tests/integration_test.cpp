@@ -1044,7 +1044,7 @@ TEST_F(Network, DelayedUdpVoiceFromPrivateCallIsDroppedInPublicRoom) {
     const string privateVoice(960, 'x');
     const string publicVoice(960, 'o');
     const auto oldDgram = sealClient(1, domain::udp::buildAudioPacket(dmCallId, privateVoice));
-    const auto newDgram = sealClient(2, domain::udp::buildAudioPacket(publicCallId, publicVoice));
+    const auto newDgram = sealClient(2, domain::udp::buildAudioPacket(pubCallId, publicVoice));
     ASSERT_EQ(::sendto(fd, oldDgram.data(), oldDgram.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
                        sizeof dst),
               static_cast<ssize_t>(oldDgram.size()));
