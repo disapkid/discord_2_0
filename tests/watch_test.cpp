@@ -269,10 +269,15 @@ struct WatchTest {
         ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == 0; }, 8000));
         EXPECT_TRUE(cues.isEmpty());
         w.deafen->click();
+        fourth.pending = -2;
+        MediaTest::enable(fourth.media);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == -2; }, 8000));
+        EXPECT_TRUE(cues.isEmpty());
         w.leave();
         w.leave();
         ASSERT_EQ(cues.size(), 1);
         EXPECT_EQ(cues.first().first().value<Media::Cue>(), Media::Cue::Leave);
+        fourth.leave();
         first.leave();
         second.leave();
     }

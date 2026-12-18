@@ -80,5 +80,14 @@ TEST(Chat, InviteRegisterDeliverAndReloadHistory) {
     ASSERT_NO_FATAL_FAILURE(selectChannel(*reader, "общий"));
     EXPECT_TRUE(QTest::qWaitFor([&] { return hasMessage(*reader, text); }, 8000));
     EXPECT_TRUE(readerCues.isEmpty());
+
+    ASSERT_NO_FATAL_FAILURE(selectChannel(*sender, "Борис"));
+    const QString direct = "Это личное сообщение";
+    input->setPlainText(direct);
+    QTest::keyClick(input, Qt::Key_Return);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return input->toPlainText().isEmpty() && hasMessage(*sender, direct); }));
+    ASSERT_NO_FATAL_FAILURE(selectChannel(*sender, "общий"));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return hasMessage(*sender, text); }, 8000));
+    EXPECT_EQ(senderCues.size(), 1);
 }
 } // namespace
