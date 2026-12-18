@@ -36,14 +36,31 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=OFF -DKRUG_SERVER=ON -DBUILD_TESTING=ON
           cmake --build build
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
-      - name: Сборка и запуск контейнера
+      - name: Упаковка исходников и сервера
         run: |
-          docker build -t doscord:test .
+          tag=""
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          bash packaging/source-archives.sh dist "$tag"
+          tar -xzf dist/Krug-Server.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/krug"
+          test -x start.sh
+          test -x download-clients.sh
+          KRUG_DOMAIN=chat.example.org docker compose config --quiet
+          KRUG_DOMAIN=chat.example.org KRUG_TLS_MODE=cert docker compose config --quiet
+      - name: Сборка и запуск контейнера из архива
+        run: |
+          docker build -t doscord:test "$RUNNER_TEMP/krug"
           id=$(docker run --rm -d -p 127.0.0.1::8787 -e KRUG_BIND=0.0.0.0 -e KRUG_ORIGIN=https://chat.example.org doscord:test)
           trap 'docker stop "$id" >/dev/null' EXIT
           address=$(docker port "$id" 8787/tcp)
           curl -fsS --retry 6 --retry-all-errors --retry-delay 1 --max-time 5 -D headers "http://$address/health" || { docker logs "$id"; exit 1; }
           grep -i '^X-Krug: 1' headers
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payload-server
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -71,6 +88,23 @@ jobs:
           cmake --build build
           cmake --build build --target chat_e2e_test watch_test transport_test h264_test
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+      - name: Сборка пакета и установочного архива Arch Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home --user-group builder
+          src=$(mktemp -d)
+          git archive HEAD CMakeLists.txt client vendor licenses packaging/arch | tar -x -C "$src"
+          chown -R builder:builder "$src"
+          runuser -u builder -- bash -c 'cd "$1/packaging/arch" && makepkg --noconfirm' _ "$src"
+          cp "$src"/packaging/arch/*.pkg.tar.zst packaging/arch/
+          bash packaging/arch/bundle.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: payload-arch
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -80,7 +114,7 @@ jobs:
 
   macos:
     name: macOS · Qt, VP8 и E2E
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -149,3 +183,72 @@ jobs:
           name: windows-junit
           path: build/results.xml
           retention-days: 7
+
+  artifacts:
+    name: Комплект выпуска и SHA-256
+    needs: [server, linux, macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: payload-*
+          merge-multiple: true
+          path: dist
+      - name: Проверка архивов и вычисление контрольных сумм
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          packages=(krug-desktop-*-x86_64.pkg.tar.zst)
+          [[ ${#packages[@]} == 1 ]]
+          test -s "${packages[0]}"
+          unzip -tq Krug-source.zip
+          tar -tzf Krug-Server.tar.gz > /dev/null
+          tar -xzf Krug-Arch-Setup.tar.gz -C "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP/Krug-Arch-Setup" && sha256sum -c SHA256SUMS)
+          cmp "${packages[0]}" "$RUNNER_TEMP/Krug-Arch-Setup/${packages[0]}"
+          sha256sum Krug-Server.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz "${packages[0]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: |
+            dist/Krug-Server.tar.gz
+            dist/Krug-source.zip
+            dist/Krug-Arch-Setup.tar.gz
+            dist/*.pkg.tar.zst
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Черновик GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: dist
+      - name: Сверка тега и создание черновика
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum -c SHA256SUMS.txt
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          [[ "$commit" == "$GITHUB_SHA" ]]
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Для $GITHUB_REF_NAME уже есть выпуск или черновик." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "Доскорд $GITHUB_REF_NAME" --generate-notes \
+            Krug-Server.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz *.pkg.tar.zst SHA256SUMS.txt
