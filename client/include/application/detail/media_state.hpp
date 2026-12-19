@@ -185,6 +185,9 @@ struct Media::Impl {
     QThreadPool pool;
     quint64 generation = 0;
     bool listenOnly = false;
+    bool rtc = false;
+    // NetEq already handles jitter. This FIFO only bridges SDK and device callbacks.
+    QHash<int, QByteArray> playout;
     bool nativeAuto = false;
     bool screenHD = false, screenConfirmed = false, screenVP8 = false, screenH264 = false,
          screenHasViewers = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "application/ports.hpp"
+#include <memory>
 
 class Hub;
 
@@ -11,6 +12,8 @@ struct Settings {
 };
 
 Settings readSettings();
+std::unique_ptr<RtcControl> readLiveKit();
+std::unique_ptr<RtcControl> makeLiveKit(std::string url, std::string key, std::string secret, std::string api);
 std::string invitation(const std::string& database);
 
 class FileStorage final : public Attachments {

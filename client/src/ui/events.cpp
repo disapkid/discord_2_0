@@ -44,9 +44,11 @@ void Window::receive(Object event) {
         }
         updatePeople(event["users"].toArray());
         select(!channel(current).isEmpty() ? current : firstPublic());
-    } else if (type == "users")
-        updatePeople(event["users"].toArray());
-    else if (type == "channels") {
+    } else if (type == "users") {
+        const auto roster = event["users"].toArray();
+        if (roster != users)
+            updatePeople(roster);
+    } else if (type == "channels") {
         const auto before = channel(current);
         readChannels(event);
         unread.removeIf([this](int id) { return channel(id).isEmpty(); });
@@ -262,26 +264,37 @@ void Window::connectSignals() {
     });
     connect(&media, &Media::audioOut, &net, &Transport::sendAudio);
     media.setVideoBacklog([this] { return net.videoBacklog(); });
+    connect(&net, &Transport::rtcChanged, &media, &Media::setRtc);
+    connect(&media, &Media::rtcVideoOut, &net, &Transport::sendRtcVideo);
+    connect(&net, &Transport::rtcVideoIn, this, &Window::display);
+    connect(&net, &Transport::rtcAudioIn, this, [this](int id, bool share, QByteArray pcm) {
+        const auto peer = user(id);
+        if (room && id != me && peer["room"].toInt() == room &&
+            (share ? id == watching && peer["screenAudio"].toBool() : !peer["muted"].toBool()))
+            media.receiveRtcAudio(id, share, std::move(pcm));
+    });
     connect(&media, &Media::videoOut, &net, &Transport::sendVideo);
     connect(&net, &Transport::videoCongested, &media, &Media::videoCongested);
     connect(&media, &Media::screenSize, this, [this](QSize size) {
         screenStatus->setText(QString("В эфире · %1 × %2").arg(size.width()).arg(size.height()));
     });
-    connect(&media, &Media::screenRate, this,
-            [this](QSize size, int fps, QString codec, int sourceFps, int encodeMs, bool congested) {
-                screenStatus->setText(
-                    QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
-                auto info = QString("%1\nЗахват %2 к/с · Кодирование %3 к/с · %4 мс/кадр")
-                                .arg(codec)
-                                .arg(sourceFps)
-                                .arg(fps)
-                                .arg(encodeMs);
-                if (congested)
-                    info += "\nОчередь отправки заполнена. Проверьте скорость отдачи.";
-                if (codec == "JPEG")
-                    info += "\nДля 60 к/с выберите Full HD в настройках звука и видео.";
-                screenStatus->setToolTip(info);
-            });
+    connect(
+        &media, &Media::screenRate, this,
+        [this](QSize size, int fps, QString codec, int sourceFps, int encodeMs, bool congested) {
+            screenStatus->setText(QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
+            auto info = QString("%1\nЗахват %2 к/с · Кодирование %3 к/с · %4 мс/кадр")
+                            .arg(codec)
+                            .arg(sourceFps)
+                            .arg(fps)
+                            .arg(encodeMs);
+            if (codec == "WebRTC")
+                info = QString("WebRTC · Захват %1 к/с · Подготовка %2 мс/кадр").arg(sourceFps).arg(encodeMs);
+            if (congested)
+                info += "\nОчередь отправки заполнена. Проверьте скорость отдачи.";
+            if (codec == "JPEG")
+                info += "\nДля 60 к/с выберите Full HD в настройках звука и видео.";
+            screenStatus->setToolTip(info);
+        });
     connect(&net, &Transport::audioIn, this, [this](const QByteArray& data) {
         if (room && data.size() >= 4) {
             const int id = qFromLittleEndian<qint32>(data.constData());

@@ -14,6 +14,11 @@ static std::string env(const char* key, std::string fallback = {}) {
     return value && *value ? value : fallback;
 }
 
+std::unique_ptr<RtcControl> readLiveKit() {
+    return makeLiveKit(env("KRUG_LIVEKIT_URL"), env("KRUG_LIVEKIT_KEY"), env("KRUG_LIVEKIT_SECRET"),
+                       env("KRUG_LIVEKIT_API"));
+}
+
 std::string invitation(const std::string& db) {
     auto code = env("KRUG_INVITE");
     if (code.empty()) {

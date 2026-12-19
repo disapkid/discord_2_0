@@ -15,6 +15,9 @@ def manifest(root):
     files = sorted(path for path in root.rglob('*') if path.is_file())
     if not (root / 'Krug.exe').is_file() or not (root / 'platforms/qwindows.dll').is_file():
         raise ValueError('Expected Krug.exe and platforms/qwindows.dll in the deployment folder')
+    for name in ('livekit.dll', 'livekit_ffi.dll', 'licenses/LiveKit.txt'):
+        if not (root / name).is_file():
+            raise ValueError(f'В каталоге клиента отсутствует {name}')
     install, remove, folders = [], [], set()
     paths = []
     for path in files:

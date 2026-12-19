@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QByteArray>
+#include <QImage>
+#include <memory>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QObject>
@@ -10,6 +12,7 @@
 #include <functional>
 
 class QWebSocket;
+class RtcSession;
 
 class Transport : public QObject {
     Q_OBJECT
@@ -24,6 +27,7 @@ class Transport : public QObject {
     bool send(QJsonObject obj);
     void sendAudio(QByteArray data);
     qint64 videoBacklog() const;
+    void sendRtcVideo(int kind, QImage image);
     void sendVideo(QByteArray data);
     void upload(int channel, QString path, QString body, QString nonce, int reply);
     void download(QString id, QString path);
@@ -33,6 +37,9 @@ class Transport : public QObject {
   signals:
     void eventReceived(QJsonObject obj);
     void audioIn(QByteArray data);
+    void rtcChanged(bool active);
+    void rtcAudioIn(int id, bool share, QByteArray pcm);
+    void rtcVideoIn(int id, int kind, QImage image);
     void videoIn(QByteArray data);
     void videoCongested();
     void error(QString message);
@@ -44,6 +51,7 @@ class Transport : public QObject {
     void mediaReady(bool ready);
 
   private:
+    std::unique_ptr<RtcSession> rtc_;
     QNetworkAccessManager net_;
     QSet<QNetworkReply*> requests_;
     QString origin_;

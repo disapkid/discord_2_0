@@ -285,6 +285,7 @@ void Media::Impl::collect() {
 }
 
 void Media::Impl::mix() {
+    std::array<float, 480> decoded{};
     std::array<float, block> samples{};
     const auto now = clock.elapsed();
     QList<int> loud;
@@ -293,13 +294,36 @@ void Media::Impl::mix() {
         if (it->mix(samples, now, gain))
             loud.append(it.key());
     }
+    for (auto it = playout.begin(); it != playout.end(); ++it) {
+        auto& pcm = it.value();
+        if (pcm.isEmpty())
+            continue;
+        const float gain = voiceGain * (peerVolumes.value(it.key(), 100) / 100.f);
+        qint64 power = 0;
+        for (size_t i = 0; i < decoded.size(); ++i) {
+            int value = qFromLittleEndian<qint16>(pcm.constData() + 2 * i);
+            power += value * value;
+            decoded[i] += (value / 32768.f) * gain;
+        }
+        pcm.remove(0, 960);
+        if (power > 480 * 600 * 600)
+            loud.append(it.key());
+    }
     for (int id : loud)
         mark(id);
     pending.reserve(outputFormat.bytesForDuration(11000));
-    const auto audio = stream.take(now);
+    QByteArray audio;
+    if (rtc) {
+        audio = stream.queue.left(StreamAudio::half);
+        stream.queue.remove(0, audio.size());
+    } else {
+        audio = stream.take(now);
+    }
     int index = 0;
-    for (float value : samples) {
-        up.push(value, rate, outputFormat.sampleRate(), [&](float x) {
+    const int sourceRate = rtc ? 48000 : rate;
+    const float* input = rtc ? decoded.data() : samples.data();
+    for (int i = 0; i < sourceRate / 100; ++i) {
+        up.push(input[i], sourceRate, outputFormat.sampleRate(), [&](float x) {
             if (audio.isEmpty())
                 return appendSample(pending, outputFormat, softLimit(x));
             const int at = std::min(479, index++ * 48000 / outputFormat.sampleRate());

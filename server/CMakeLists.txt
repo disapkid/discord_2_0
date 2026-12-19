@@ -19,6 +19,7 @@ add_library(krug_application STATIC
     src/application/commands.cpp
     src/application/hub.cpp
     src/application/protocol.cpp
+    src/application/rtc.cpp
     src/application/relay.cpp)
 target_include_directories(krug_application SYSTEM PUBLIC "${vendor}")
 target_link_libraries(krug_application PUBLIC krug_domain Threads::Threads)
@@ -32,8 +33,11 @@ else()
   target_link_libraries(store PUBLIC SQLite::SQLite3)
 endif()
 
-add_library(krug_identity STATIC src/infrastructure/identity.cpp)
-target_link_libraries(krug_identity PRIVATE krug_domain OpenSSL::Crypto)
+add_library(krug_identity STATIC
+    src/infrastructure/identity.cpp
+    src/infrastructure/livekit.cpp)
+target_include_directories(krug_identity SYSTEM PRIVATE "${vendor}")
+target_link_libraries(krug_identity PRIVATE krug_domain OpenSSL::Crypto Threads::Threads)
 
 add_executable(krug
     src/main.cpp
@@ -66,7 +70,7 @@ if(BUILD_TESTING)
   endif()
   gtest_discover_tests(scripts_test PROPERTIES LABELS integration TIMEOUT 45)
   add_executable(integration_test "${tests}/integration_test.cpp")
-  target_link_libraries(integration_test PRIVATE krug_application krug_identity GTest::gtest_main)
+  target_link_libraries(integration_test PRIVATE krug_application krug_identity OpenSSL::Crypto GTest::gtest_main)
   target_compile_definitions(integration_test PRIVATE KRUG_TEST_SERVER="$<TARGET_FILE:krug>")
   add_dependencies(integration_test krug)
   gtest_discover_tests(integration_test PROPERTIES LABELS integration TIMEOUT 90)

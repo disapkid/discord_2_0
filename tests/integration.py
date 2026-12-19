@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def run(server, client, directory):
+def run(server, client, directory, server_env=None):
     host = "127.0.0.1"
     with socket.socket() as probe:
         probe.bind((host, 0))
@@ -20,6 +20,7 @@ def run(server, client, directory):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KRUG_")}
     env.update(KRUG_PORT=str(port), KRUG_DB=str(directory / "test.sqlite"), KRUG_INVITE=invite,
                KRUG_NAME="Тестовый сервер")
+    env.update(server_env or {})
     proc = subprocess.Popen([server], cwd=directory, env=env)
     try:
         deadline = time.monotonic() + 10

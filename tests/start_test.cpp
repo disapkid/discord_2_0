@@ -70,6 +70,25 @@ TEST_F(Launcher, DefaultAndCustomPortSurviveRestart) {
     check(9443);
 }
 
+TEST_F(Launcher, LiveKitSecretIsPrivateStableAndUnique) {
+    check(8443, {domain});
+    const std::string key = "KRUG_LIVEKIT_SECRET=";
+    const auto first = read(config);
+    const auto pos = first.find(key);
+    ASSERT_NE(pos, std::string::npos);
+    const auto value = first.substr(pos + key.size(), 64);
+    ASSERT_EQ(value.size(), 64u);
+    EXPECT_EQ(value.find_first_not_of("0123456789abcdef"), std::string::npos);
+    EXPECT_EQ(output.find(value), std::string::npos);
+    check(9443, {domain, "9443"});
+    EXPECT_NE(read(config).find(key + value), std::string::npos);
+    EXPECT_EQ(output.find(value), std::string::npos);
+    write(config, "KRUG_DOMAIN=" + domain + "\n");
+    check(8443);
+    EXPECT_EQ(read(config).find(value), std::string::npos);
+    EXPECT_NE(read(config).find(key), std::string::npos);
+}
+
 TEST_F(Launcher, ParsesHttpsWithPort) {
     check(9443, {"https://" + domain + ":9443/"});
 }

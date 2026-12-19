@@ -23,11 +23,13 @@ pattern='^(0|[1-9][0-9]{0,9})([.](0|[1-9][0-9]{0,9})){2}$'
     echo 'Unexpected app identifier or version.' >&2
     exit 1
 }
-archs=" $(lipo -archs "$app/Contents/MacOS/Krug") "
-[[ "$archs" == *" x86_64 "* && "$archs" == *" arm64 "* ]] || {
-    echo 'Expected a universal Intel and Apple Silicon app.' >&2
-    exit 1
-}
+for name in MacOS/Krug Frameworks/liblivekit.dylib Frameworks/liblivekit_ffi.dylib; do
+    archs=" $(lipo -archs "$app/Contents/$name") "
+    [[ "$archs" == *" x86_64 "* && "$archs" == *" arm64 "* ]] || {
+        echo "Для $name ожидается универсальная сборка Intel и Apple Silicon." >&2
+        exit 1
+    }
+done
 mkdir -p "$tmp/root" "$tmp/resources" "$tmp/scripts"
 sed "s/@PACKAGE_VERSION@/$version/g" "$project/packaging/macos/preinstall.in" > "$tmp/scripts/preinstall"
 chmod 755 "$tmp/scripts/preinstall"
@@ -74,7 +76,7 @@ cat > "$tmp/distribution.xml" <<XML
   <welcome file="welcome.html" mime-type="text/html"/>
   <options customize="always" require-scripts="false" hostArchitectures="x86_64,arm64"/>
   <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
-  <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
+  <volume-check><allowed-os-versions><os-version min="12.3"/></allowed-os-versions></volume-check>
   <choices-outline><line choice="client"/></choices-outline>
   <choice id="client" visible="true" start_selected="true" customLocation="/Applications"
           customLocationAllowAlternateVolumes="true" title="Доскорд $version"

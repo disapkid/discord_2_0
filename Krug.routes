@@ -5,6 +5,12 @@ handle @installers {
 	header X-Content-Type-Options nosniff
 	file_server
 }
+@signal path /rtc /rtc/*
+handle @signal {
+	reverse_proxy livekit:7880 {
+		header_up -Cookie
+	}
+}
 handle {
 	reverse_proxy krug:8787
 }

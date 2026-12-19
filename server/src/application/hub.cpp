@@ -14,8 +14,9 @@ bool Peer::videoReady() const {
     return video && !video->done() && !out.done();
 }
 
-Hub::Hub(Store& store, Attachments& files, string name, string invite, bool closed)
-    : db(store), files(files), name(std::move(name)), invite(std::move(invite)), closed(closed) {}
+Hub::Hub(Store& store, Attachments& files, string name, string invite, bool closed, RtcControl* rtcControl)
+    : db(store), files(files), name(std::move(name)), invite(std::move(invite)), closed(closed),
+      rtcControl(rtcControl) {}
 
 std::int64_t Hub::now() {
     return std::time(nullptr);
@@ -66,9 +67,12 @@ Json Hub::presence(const Peer& viewer) {
     return users;
 }
 
-void Hub::usersChanged() {
+void Hub::usersChanged(const Peer* selfUpdate) {
+    if (rtcControl)
+        updateRtcRooms(selfUpdate);
     for (auto* p : peers)
-        p->send({{"type", "users"}, {"users", presence(*p)}});
+        if (!p->out.done())
+            sendUsers(*p);
 }
 
 void Hub::channelsChanged(int channel, Peer* initiator) {
@@ -104,6 +108,7 @@ bool Hub::join(Peer& p) {
             {"screenWatch", true},
             {"screenRepair", true},
             {"screenAudio", true},
+            {"rtc", rtcControl != nullptr},
             {"name", name},
             {"channels", db.channelsFor(p.id)},
             {"voiceRooms", db.voiceRooms()},

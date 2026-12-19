@@ -2,6 +2,7 @@
 
 #include "domain/queues.hpp"
 #include <string>
+#include <vector>
 
 // Implemented by the system crypto provider. Session tokens never enter the database in plaintext.
 namespace identity {
@@ -10,6 +11,17 @@ std::string digest(const std::string& value);
 bool equal(const std::string& a, const std::string& b);
 std::string passwordHash(const std::string& password, const std::string& salt);
 } // namespace identity
+
+// Sign locally and enqueue room shutdown. Neither operation waits for a network response.
+class RtcControl {
+  public:
+    using Sources = std::vector<std::string>;
+    virtual ~RtcControl() = default;
+    virtual const std::string& url() const = 0;
+    virtual std::string issue(const std::string& room, int user, bool subscribe, const Sources& publish,
+                              std::int64_t now) const = 0;
+    virtual void retire(const std::string& room) = 0;
+};
 
 class Attachments {
   public:

@@ -45,6 +45,7 @@ jobs:
           cd "$RUNNER_TEMP/krug"
           test -x start.sh
           test -x download-clients.sh
+          export KRUG_LIVEKIT_SECRET="$(openssl rand -hex 32)"
           KRUG_DOMAIN=chat.example.org docker compose config --quiet
           KRUG_DOMAIN=chat.example.org KRUG_TLS_MODE=cert docker compose config --quiet
       - name: Сборка и запуск контейнера из архива
@@ -78,15 +79,22 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed git cmake ninja python gtest sqlite openssl \
             qt6-base qt6-svg qt6-websockets qt6-multimedia-ffmpeg qt6-wayland ttf-dejavu \
-            ffmpeg libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal
+            ffmpeg libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal openssl-3 curl patchelf
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: LiveKit Server для локального звонка
+        run: |
+          curl -fLSs --retry 3 -o "$RUNNER_TEMP/livekit.tar.gz" https://github.com/livekit/livekit/releases/download/v1.14.1/livekit_1.14.1_linux_amd64.tar.gz
+          echo "29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54  $RUNNER_TEMP/livekit.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/livekit.tar.gz" -C "$RUNNER_TEMP" livekit-server
+          "$RUNNER_TEMP/livekit-server" --version
       - name: Клиент и сервер с FFmpeg
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON \
+            -DKRUG_LIVEKIT_SERVER="$RUNNER_TEMP/livekit-server"
           cmake --build build
-          cmake --build build --target chat_e2e_test watch_test transport_test h264_test
+          cmake --build build --target chat_e2e_test watch_test transport_test h264_test rtc_test
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
       - name: Сборка пакета и установочного архива Arch Linux
         shell: bash
@@ -142,27 +150,20 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows · клиент Qt
+    name: Windows · клиент Qt и MSVC
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
-        with:
-          msystem: UCRT64
-          update: true
-          pacboy: >-
-            gcc:p cmake:p ninja:p gtest:p libvpx:p libyuv:p rnnoise:p ffmpeg:p
-            qt6-base:p qt6-multimedia:p qt6-svg:p qt6-websockets:p
       - name: Клиент без сервера
-        shell: msys2 {0}
+        shell: cmd
         run: |
-          set -euo pipefail
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=OFF -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON
-          cmake --build build
-          cmake --build build --target messages_test h264_test
+          call .github\scripts\windows-deps.cmd || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=OFF -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON -DCMAKE_PREFIX_PATH="%KRUG_PREFIX%" || exit /b 1
+          cmake --build build || exit /b 1
+          cmake --build build --target messages_test h264_test || exit /b 1
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

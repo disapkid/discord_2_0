@@ -41,18 +41,21 @@ launch() {
     printf '\nКлиент завершился с ошибкой. Проверьте вывод выше.\n'
     printf 'Недостающие зависимости по данным pacman (если есть)\n'
     pacman -T 'qt6-base>=6.12' qt6-svg qt6-websockets qt6-multimedia qt6-multimedia-ffmpeg qt6-wayland \
-        ffmpeg 'libavcodec.so=63-64' 'libavutil.so=61-64' libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal || true
+        ffmpeg 'libavcodec.so=63-64' 'libavutil.so=61-64' libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal curl openssl-3 || true
     finish 1 "Для установки с зависимостями выберите пункт 1 или выполните sudo pacman -U ./$package"
 }
 
 # A local receipt describes only files this installer owns. Never interpret file
 # names or execute commands from a receipt in the user-selected directory.
-files=(krug-desktop Lucide.txt libvpx-LICENSE.txt libvpx-PATENTS.txt libyuv-LICENSE.txt libyuv-PATENTS.txt RNNoise.txt Monocypher.txt)
+legacy_files=(krug-desktop Lucide.txt libvpx-LICENSE.txt libvpx-PATENTS.txt libyuv-LICENSE.txt libyuv-PATENTS.txt RNNoise.txt Monocypher.txt)
+rtc_files=(liblivekit.so liblivekit_ffi.so LiveKit.txt)
+files=("${legacy_files[@]}" "${rtc_files[@]}")
 receipt='.doscord-portable'
 manifest() (
     cd -P -- "$1" || exit 1
     printf 'doscord-portable %s\n' "$2"
-    sha256sum -- "${files[@]}"
+    shift 2
+    sha256sum -- "$@"
 )
 
 inspect_copy() {
@@ -74,7 +77,12 @@ inspect_copy() {
     [[ "$line" =~ ^doscord-portable[[:space:]]([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)$ ]] ||
         finish 1 'Не удалось определить версию. Выберите другую папку.'
     previous=${BASH_REMATCH[1]}
-    actual=$(manifest "$target" "$previous") && [[ "$actual" == "$(<"$target/$receipt")" ]] ||
+    # A pre-WebRTC receipt owns none of the new paths.
+    local owned=("${legacy_files[@]}")
+    for item in "${rtc_files[@]}"; do
+        if [[ -e "$target/$item" ]]; then owned=("${files[@]}"); break; fi
+    done
+    actual=$(manifest "$target" "$previous" "${owned[@]}") && [[ "$actual" == "$(<"$target/$receipt")" ]] ||
         finish 1 'Файлы установленной копии изменены. Чтобы сохранить их, выберите другую папку.'
 }
 
@@ -106,8 +114,8 @@ install_portable() {
         cp -- "portable/$item" "$stage/$item" || finish 1 'Не удалось скопировать файлы.'
     done
     chmod u+x "$stage/krug-desktop" || finish 1 'Не удалось разрешить запуск приложения.'
-    manifest "$stage" "$release" > "$stage/$receipt" || finish 1 'Не удалось проверить копию.'
-    [[ "$(<"$stage/$receipt")" == "$(manifest portable "$release")" ]] ||
+    manifest "$stage" "$release" "${files[@]}" > "$stage/$receipt" || finish 1 'Не удалось проверить копию.'
+    [[ "$(<"$stage/$receipt")" == "$(manifest portable "$release" "${files[@]}")" ]] ||
         finish 1 'Контрольные суммы копии не совпадают.'
     inspect_copy "$target"
     [[ "$previous" == "$was" ]] || finish 1 'Содержимое папки изменилось. Запустите установщик заново.'

@@ -12,7 +12,8 @@ int main() {
         const auto settings = readSettings();
         SqliteStore db(settings.database);
         FileStorage files(settings.database + ".files");
-        Hub hub(db, files, settings.name, invitation(settings.database), settings.closed);
+        const auto rtc = readLiveKit();
+        Hub hub(db, files, settings.name, invitation(settings.database), settings.closed, rtc.get());
         return serve(settings, hub, files) ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "Krug: " << e.what() << '\n';

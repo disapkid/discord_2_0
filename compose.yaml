@@ -1,10 +1,31 @@
 name: krug
 services:
+  livekit:
+    image: livekit/livekit-server:v1.14.1
+    restart: unless-stopped
+    environment:
+      LIVEKIT_KEYS: "krug: ${KRUG_LIVEKIT_SECRET:?Run ./start.sh to generate a secret}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          udp_port: 7882
+          tcp_port: 7881
+          use_external_ip: true
+    ports:
+      - "7882:7882/udp"
+      - "7881:7881/tcp"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
   krug:
     build: .
     restart: unless-stopped
     environment:
       KRUG_BIND: 0.0.0.0
+      KRUG_LIVEKIT_URL: "wss://${KRUG_DOMAIN}:${KRUG_HTTPS_PORT:-8443}"
+      KRUG_LIVEKIT_API: http://livekit:7880
+      KRUG_LIVEKIT_KEY: krug
+      KRUG_LIVEKIT_SECRET: "${KRUG_LIVEKIT_SECRET:?Run ./start.sh to generate a secret}"
       KRUG_REGISTRATION: "${KRUG_REGISTRATION:-open}"
       KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}:${KRUG_HTTPS_PORT:-8443}"
       KRUG_NAME: "${KRUG_NAME:-Доскорд}"
@@ -22,7 +43,7 @@ services:
       service: "${KRUG_TLS_MODE:-auto}"
     image: caddy:2-alpine
     restart: unless-stopped
-    depends_on: [krug]
+    depends_on: [krug, livekit]
     environment:
       KRUG_DOMAIN: "${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}"
     ports:

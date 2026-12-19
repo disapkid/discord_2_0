@@ -3,6 +3,7 @@
 #include "application/peer.hpp"
 #include "application/store.hpp"
 #include "domain/rules.hpp"
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -22,7 +23,8 @@ struct RequestError : UserError {
 // clients. Private operations assume that the caller already holds the lock.
 class Hub {
   public:
-    Hub(Store& store, Attachments& files, std::string name, std::string invite, bool closed);
+    Hub(Store& store, Attachments& files, std::string name, std::string invite, bool closed,
+        RtcControl* rtcControl = nullptr);
     Session authenticate(const Json& request, bool create);
     int currentUser(const std::string& sid);
     std::string invitation(const std::string& sid);
@@ -47,13 +49,22 @@ class Hub {
     const bool closed;
     std::set<Peer*> peers;
     domain::Rate auth, uploads;
+    RtcControl* rtcControl;
+    struct RtcRoom {
+        std::string name;
+        std::map<std::string, RtcControl::Sources> grants;
+    };
+    // Indexed by (call, screen host). Host zero denotes microphones and cameras.
+    std::map<std::pair<int, int>, RtcRoom> rtcRooms;
 
     static std::int64_t now();
     bool registrationClosed();
     std::string role(int user);
     void check(int user, int channel);
     Json presence(const Peer& viewer);
-    void usersChanged();
+    void updateRtcRooms(const Peer* selfUpdate);
+    void sendUsers(Peer& viewer);
+    void usersChanged(const Peer* selfUpdate = nullptr);
     void channelsChanged(int channel = 0, Peer* initiator = nullptr);
     void broadcast(int channel, const Json& event, Peer* skip = nullptr);
     void message(const Json& item);

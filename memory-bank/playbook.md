@@ -6,7 +6,7 @@
 
 [Назначение каждого набора GoogleTest](../tests/README.md). Python в каталоге тестов только запускает сборку или временный сервер для Qt.
 
-При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. CMake не скачивает зависимости. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
+При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. Для клиента CMake 3.25+ получает SDK LiveKit по закреплённой контрольной сумме либо использует каталог `KRUG_LIVEKIT_ROOT`. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
 
 ```sh
 python3 tests/architecture_test.py
@@ -37,6 +37,18 @@ ctest --test-dir build --output-on-failure
 На Windows укажи `-DKRUG_SERVER=OFF`. Для проверки без H.264 собери клиент в другом каталоге с `-DKRUG_FFMPEG=OFF`. При сборке обоих компонентов на macOS или Linux доступны сетевые проверки `transport` и, при наличии Qt Test, `watch`. Последняя проверяет переключение трансляций, смешанные возможности клиентов, восстановление после потери кадра и модерацию. Для автономной сборки сервера в архиве должны присутствовать `server/`, серверные тесты (включая `hub_test.cpp`), `vendor/httplib.h` и `vendor/nlohmann/`.
 
 Для проверки звуков на устройстве выбери наушники в разделе «Звук и видео». Войди в голосовой канал, попроси второго участника подключиться и выйти. Проверь восходящий и нисходящий сигналы. Отправь сообщение в общий канал и проверь одиночный щелчок. Выключи «Звуки входа, выхода и отправки сообщений» и повтори проверку. Голос собеседника должен остаться слышен. В E2E воспроизведение выключено, тесты отслеживают сигналы Qt.
+
+### WebRTC
+
+Для сетевой проверки нужен [livekit-server](https://github.com/livekit/livekit/releases/tag/v1.14.1) в дополнение к клиентскому SDK. Укажите абсолютный путь для установленного сервера. Python запускает два локальных процесса с отдельными портами, временной БД и ключами. На Arch в CI эта проверка обязательна.
+
+```sh
+cmake -S . -B build -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_LIVEKIT_SERVER="$(command -v livekit-server)"
+cmake --build build --target krug rtc_test media_test integration_test
+ctest --test-dir build -R '^(rtc|media|LiveKit.*)$' --no-tests=error -V
+```
+
+Для проверки на двух устройствах откройте UDP 7882 и TCP 7881. Включите камеру и микрофон, начните показ со звуком и подключите зрителя. Убедитесь, что после отписки остаются только голос и камера. Проверьте бан, отключение UDP и вход старого клиента. Сверьте журнал SFU и состояние окон. Локальный тест не проверяет NAT, реальный микрофон, акустику и графический драйвер.
 
 ## GPU и FPS
 
@@ -80,6 +92,6 @@ KRUG_REQUIRE_GPU_DECODE=1 ctest --test-dir build -R '^h264$' --no-tests=error -V
 
 ## GitHub Actions
 
-[Проверки](../.github/workflows/ci.yml) запускаются для pull request, при отправке в `main`, по тегу `v*` и вручную. Ubuntu проверяет сервер без Qt, обе конфигурации Compose, сборку Docker из архива и ответ `/health`. Arch Linux собирает сервер и клиент с FFmpeg. На macOS Intel проверяется совместная сборка без H.264 с [Qt 6.8.3 и зависимостями](../.github/scripts/macos-deps.sh), на Windows отдельный клиент. Проверка явных целей сборки не даёт пропустить E2E при отсутствии Qt Test. Отчёты JUnit и архивы хранятся в артефактах запуска семь дней.
+[Проверки](../.github/workflows/ci.yml) запускаются для pull request, при отправке в `main`, по тегу `v*` и вручную. Ubuntu проверяет сервер без Qt, обе конфигурации Compose, сборку Docker из архива и ответ `/health`. Arch Linux собирает сервер и клиент с FFmpeg. На macOS Intel проверяется совместная сборка без H.264 с [Qt 6.8.3 и зависимостями](../.github/scripts/macos-deps.sh), на Windows отдельный клиент MSVC x64. Проверка явных целей сборки не даёт пропустить E2E при отсутствии Qt Test. Отчёты JUnit и архивы хранятся в артефактах запуска семь дней.
 
 Перед отправкой изменений проверь синтаксис через `actionlint .github/workflows/ci.yml`. Локальный аналог прогона после сборки — `ctest --test-dir build --output-on-failure --no-tests=error --timeout 120`.

@@ -21,19 +21,34 @@ bool Call::canWatch(const Call& host) const {
     return room && room == host.room && host.screen;
 }
 
-bool Call::canReceive(const Call& sender, Stream stream, Codec codec, bool watching) const {
-    if (!room || room != sender.room)
+bool Call::canPublish(Stream stream) const {
+    if (!room)
         return false;
     switch (stream) {
     case Stream::Voice:
-        return !deaf && !sender.muted;
+        return !muted;
     case Stream::ScreenAudio:
-        return watching && sender.screen && sender.screenAudio && !sender.deaf && !deaf;
+        return screen && screenAudio && !deaf;
     case Stream::Camera:
-        return sender.camera;
+        return camera;
     case Stream::Screen:
-        return watching && sender.screen &&
-               (codec == Codec::Jpeg || (codec == Codec::H264 ? screenH264 : screenVP8));
+        return screen;
+    }
+    return false;
+}
+
+bool Call::canReceive(const Call& sender, Stream stream, Codec codec, bool watching) const {
+    if (room != sender.room || !sender.canPublish(stream))
+        return false;
+    switch (stream) {
+    case Stream::Voice:
+        return !deaf;
+    case Stream::ScreenAudio:
+        return watching && !deaf;
+    case Stream::Camera:
+        return true;
+    case Stream::Screen:
+        return watching && (codec == Codec::Jpeg || (codec == Codec::H264 ? screenH264 : screenVP8));
     }
     return false;
 }

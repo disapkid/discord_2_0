@@ -24,6 +24,7 @@ struct Call {
     bool screenHD = false, screenVP8 = false, screenH264 = false, screenAudio = false;
 
     bool canWatch(const Call& host) const;
+    bool canPublish(Stream stream) const;
     bool canReceive(const Call& sender, Stream stream, Codec codec, bool watching) const;
     bool allowRepair(Time now);
 

@@ -59,6 +59,17 @@ void Hub::dispatch(Peer& p, const Json& cmd) {
     int ch = number(cmd, "channel"), id = number(cmd, "id");
     if (type == "voice")
         return changeVoice(p, cmd);
+    if (type == "rtcRefresh")
+        return sendUsers(p);
+    if (type == "rtcFallback") {
+        if (p.call.room && !p.rtcId.empty() && text(cmd, "rtcId") == p.rtcId) {
+            if (!p.rtc)
+                return sendUsers(p);
+            p.rtc = false;
+            usersChanged();
+        }
+        return;
+    }
     if (type == "watch") {
         if (!cmd.contains("id") || id < 0)
             throw UserError("Укажите участника для просмотра.");

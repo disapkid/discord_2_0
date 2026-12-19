@@ -5,7 +5,7 @@ using domain::Stream;
 using std::string;
 
 void Hub::relay(Peer& sender, string frame, bool video) {
-    if (!sender.call.room)
+    if (!sender.call.room || rtcRooms.count({sender.call.room, 0}))
         return;
     using Frame = VideoQueue::Frame;
     Frame encoding = Frame::Jpeg;

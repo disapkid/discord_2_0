@@ -3,10 +3,16 @@
 #include "application/protocol.hpp"
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <ctime>
 #include <future>
+#include <map>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -56,13 +62,15 @@ struct Server {
     string origin;
     std::unique_ptr<Process> process;
 
-    void start(string mode = "open") {
+    void start(string mode = "open", const Args& extra = {}) {
         process.reset();
         const string port = std::to_string(freePort());
         origin = "http://127.0.0.1:" + port;
-        process = std::make_unique<Process>(tmp.path, Args{"/usr/bin/env", "-i", "KRUG_PORT=" + port,
-                                                           "KRUG_DB=" + db.string(), "KRUG_INVITE=" + invite,
-                                                           "KRUG_REGISTRATION=" + mode, KRUG_TEST_SERVER});
+        Args args{"/usr/bin/env", "-i", "KRUG_PORT=" + port, "KRUG_DB=" + db.string(),
+                  "KRUG_INVITE=" + invite, "KRUG_REGISTRATION=" + mode};
+        args.insert(args.end(), extra.begin(), extra.end());
+        args.emplace_back(KRUG_TEST_SERVER);
+        process = std::make_unique<Process>(tmp.path, args);
         auto deadline = std::chrono::steady_clock::now() + 10s;
         while (std::chrono::steady_clock::now() < deadline) {
             const auto health = Client(origin).Get("/health");
@@ -842,6 +850,336 @@ TEST_F(Network, BanRevokesAllSessionsAndMediaAndSurvivesRestart) {
     a.send("ban", {{"id", target}, {"banned", false}});
     a.state(target, {{"banned", false}});
     server.auth("Пётр", false);
+}
+
+class LiveKit : public testing::Test {
+  protected:
+    Server server;
+    const string secret = identity::token();
+    const string url = "ws://127.0.0.1:7880";
+    httplib::Server sfu;
+    std::thread listener;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<string, std::vector<string>> deletions;
+    string failOnce;
+
+    void SetUp() override {
+        sfu.new_task_queue = [] { return new httplib::ThreadPool(2); };
+        sfu.Post("/twirp/livekit.RoomService/DeleteRoom",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     const auto room = Json::parse(req.body).at("room").get<string>();
+                     const auto header = req.get_header_value("Authorization");
+                     std::lock_guard lock(mutex);
+                     auto& calls = deletions[room];
+                     calls.push_back(header);
+                     res.status = room == failOnce && calls.size() == 1 ? 503 : 200;
+                     res.set_content("{}", "application/json");
+                     changed.notify_all();
+                 });
+        const int port = sfu.bind_to_any_port("127.0.0.1");
+        ASSERT_GT(port, 0);
+        server.start("open",
+                     {"KRUG_LIVEKIT_URL=" + url, "KRUG_LIVEKIT_KEY=test", "KRUG_LIVEKIT_SECRET=" + secret,
+                      "KRUG_LIVEKIT_API=http://127.0.0.1:" + std::to_string(port)});
+        listener = std::thread([this] { sfu.listen_after_bind(); });
+        sfu.wait_until_ready();
+    }
+
+    void TearDown() override {
+        server.process.reset();
+        sfu.stop();
+        if (listener.joinable())
+            listener.join();
+    }
+
+    void expectDelete(const string& room, size_t minimum = 1) {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, 5s, [&] { return deletions[room].size() >= minimum; }));
+        const auto header = deletions[room].back();
+        lock.unlock();
+        ASSERT_TRUE(header.rfind("Bearer ", 0) == 0);
+        auto service = claimsFor(header.substr(7));
+        EXPECT_LE(service.at("exp"), std::time(nullptr) + 30);
+        EXPECT_EQ(service.at("video"), Json({{"roomCreate", true}}));
+    }
+
+    static void voice(Peer& peer, int room, Json options = Json::object()) {
+        options["rtc"] = true;
+        options["active"] = room != 0;
+        options["room"] = room;
+        peer.send("voice", options);
+        peer.history();
+    }
+
+    static Json refresh(Peer& peer) {
+        // Drain earlier presence events before checking this connection's reply.
+        peer.history();
+        peer.send("rtcRefresh");
+        return peer.wait("users");
+    }
+
+    static string decode(string data) {
+        std::replace(data.begin(), data.end(), '-', '+');
+        std::replace(data.begin(), data.end(), '_', '/');
+        const auto size = data.size() * 6 / 8;
+        while (data.size() % 4)
+            data += '=';
+        string result(data.size(), '\0');
+        if (EVP_DecodeBlock(reinterpret_cast<unsigned char*>(result.data()),
+                            reinterpret_cast<const unsigned char*>(data.data()), data.size()) < 0)
+            throw std::runtime_error("Invalid base64url");
+        result.resize(size);
+        return result;
+    }
+
+    Json claimsFor(const string& token) const {
+        const auto first = token.find('.'), last = token.rfind('.');
+        if (first >= last)
+            throw std::runtime_error("Invalid JWT");
+        EXPECT_EQ(Json::parse(decode(token.substr(0, first))).at("alg"), "HS256");
+        unsigned char mac[EVP_MAX_MD_SIZE];
+        unsigned size = 0;
+        if (!HMAC(EVP_sha256(), secret.data(), secret.size(),
+                  reinterpret_cast<const unsigned char*>(token.data()), last, mac, &size))
+            throw std::runtime_error("HMAC failed");
+        EXPECT_TRUE(decode(token.substr(last + 1)) == string(reinterpret_cast<char*>(mac), size));
+        const auto claims = Json::parse(decode(token.substr(first + 1, last - first - 1)));
+        EXPECT_EQ(claims.at("iss"), "test");
+        const auto now = std::time(nullptr);
+        EXPECT_LE(claims.at("nbf"), now);
+        EXPECT_GT(claims.at("exp"), now);
+        EXPECT_LE(claims.at("exp"), now + 120);
+        return claims;
+    }
+
+    Json grant(const Peer& peer, const Json& entry) const {
+        const auto claims = claimsFor(entry.at("token").get<string>());
+        EXPECT_EQ(claims.at("sub"), std::to_string(peer.id));
+        const auto& video = claims.at("video");
+        EXPECT_EQ(video.at("roomJoin"), true);
+        EXPECT_EQ(video.at("room"), entry.at("name"));
+        EXPECT_FALSE(video.value("roomAdmin", false));
+        EXPECT_FALSE(video.value("roomCreate", false));
+        EXPECT_FALSE(video.value("roomList", false));
+        EXPECT_EQ(video.at("canPublishData"), false);
+        return video;
+    }
+};
+
+TEST_F(LiveKit, DeleteRetiredScreenAndCallOnSfuAndRetryTransientFailure) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег"));
+    ASSERT_NO_FATAL_FAILURE(a.attach());
+    ASSERT_NO_FATAL_FAILURE(b.attach());
+    voice(a, -1, {{"screen", true}});
+    voice(b, -1);
+    b.watch(a, {b.id});
+    const auto active = refresh(a).at("rtc");
+    const auto call = active.at("call").at("name").get<string>();
+    const auto screen = active.at("publish").at("name").get<string>();
+    {
+        std::lock_guard lock(mutex);
+        failOnce = screen;
+    }
+    b.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array()}});
+    ASSERT_NO_FATAL_FAILURE(expectDelete(screen, 2));
+    EXPECT_EQ(refresh(a).at("rtc").at("call").at("name"), call);
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_FALSE(deletions.count(call));
+    }
+    a.send("ban", {{"id", b.id}, {"banned", true}});
+    a.state(b.id, {{"banned", true}});
+    ASSERT_NO_FATAL_FAILURE(expectDelete(call));
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), call);
+}
+
+TEST_F(LiveKit, IncrementalMuteAndCameraOnlyChangeTheRequestingPeerGrant) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), c(server, server.auth("Кирилл"));
+    ASSERT_NO_FATAL_FAILURE(c.attach());
+    voice(a, -1);
+    voice(b, -1);
+    voice(c, -1, {{"rtcId", "first"}});
+    const auto shared = refresh(a).at("rtc").at("call").at("name");
+    voice(c, -1, {{"rtcId", "second"}, {"rtcUpdate", "first"}, {"muted", true}});
+    const auto silent = refresh(c).at("rtc").at("call");
+    EXPECT_EQ(silent.at("name"), shared);
+    EXPECT_EQ(silent.at("sources"), Json::array());
+    EXPECT_EQ(grant(c, silent).at("canPublish"), false);
+    voice(c, -1, {{"rtcId", "third"}, {"rtcUpdate", "second"}, {"camera", true}});
+    const auto publishing = refresh(c).at("rtc").at("call");
+    EXPECT_EQ(publishing.at("name"), shared);
+    EXPECT_EQ(publishing.at("sources"), Json::array({"microphone", "camera"}));
+    EXPECT_EQ(grant(c, publishing).at("canPublishSources"), publishing.at("sources"));
+    for (auto* peer : {&a, &b}) {
+        const auto stable = refresh(*peer).at("rtc").at("call");
+        EXPECT_EQ(stable.at("name"), shared);
+        EXPECT_EQ(stable.at("sources"), Json::array({"microphone"}));
+    }
+    voice(c, -1, {{"rtcId", "fourth"}, {"rtcUpdate", "first"}, {"muted", true}});
+    const auto replacement = refresh(a).at("rtc").at("call").at("name");
+    EXPECT_NE(replacement, shared);
+    voice(c, -2, {{"rtcId", "fifth"}, {"rtcUpdate", "fourth"}});
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), replacement);
+}
+
+TEST_F(LiveKit, GrantsFollowConnectionRoomMuteAndBan) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), other(server, a.cookie);
+    ASSERT_EQ(a.hello.at("rtc"), true);
+    ASSERT_NO_FATAL_FAILURE(a.attach());
+    voice(a, -1, {{"camera", true}});
+    const auto initial = refresh(a).at("rtc");
+    EXPECT_EQ(initial.at("url"), url);
+    EXPECT_EQ(initial.at("room"), -1);
+    const auto av = grant(a, initial.at("call"));
+    EXPECT_EQ(av.at("canPublish"), true);
+    EXPECT_EQ(av.at("canSubscribe"), true);
+    EXPECT_EQ(av.at("canPublishSources"), Json::array({"microphone", "camera"}));
+    EXPECT_FALSE(refresh(other).contains("rtc"));
+    other.reject("voice", {{"rtc", true}, {"active", true}, {"room", -1}});
+    voice(b, -1);
+    const auto joined = refresh(b).at("rtc").at("call");
+    EXPECT_NE(initial.at("call").at("name"), joined.at("name"));
+    EXPECT_EQ(joined.at("name"), refresh(a).at("rtc").at("call").at("name"));
+    EXPECT_EQ(grant(b, joined).at("canPublishSources"), Json::array({"microphone"}));
+    voice(b, -1, {{"muted", true}});
+    const auto muted = refresh(b).at("rtc").at("call");
+    EXPECT_NE(muted.at("name"), joined.at("name"));
+    EXPECT_EQ(grant(b, muted).at("canPublish"), false);
+    voice(b, -2);
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), refresh(b).at("rtc").at("call").at("name"));
+    voice(b, -1);
+    const auto back = refresh(b).at("rtc").at("call");
+    EXPECT_NE(back.at("name"), joined.at("name"));
+    a.send("ban", {{"id", b.id}, {"banned", true}});
+    a.state(b.id, {{"banned", true}});
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), back.at("name"));
+    voice(a, 0);
+    const auto left = refresh(a);
+    EXPECT_EQ(left.at("rtcRoom"), 0);
+    EXPECT_FALSE(left.contains("rtc"));
+}
+
+TEST_F(LiveKit, OnlyCurrentSubscribersReceiveScreenGrants) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), c(server, server.auth("Пётр"));
+    for (auto* p : {&a, &b, &c}) {
+        ASSERT_NO_FATAL_FAILURE(p->attach());
+        voice(*p, -1, {{"screen", p == &a}, {"screenAudio", p == &a}});
+    }
+    EXPECT_FALSE(refresh(a).at("rtc").contains("publish"));
+    b.watch(a, {b.id});
+    const auto sender = refresh(a).at("rtc").at("publish");
+    const auto viewer = refresh(b).at("rtc").at("watch");
+    const auto outsider = refresh(c);
+    EXPECT_FALSE(outsider.at("rtc").contains("watch"));
+    EXPECT_EQ(outsider.dump().find(sender.at("name").get<string>()), string::npos);
+    EXPECT_EQ(viewer.at("name"), sender.at("name"));
+    EXPECT_EQ(viewer.at("host"), a.id);
+    const auto pub = grant(a, sender);
+    EXPECT_EQ(pub.at("canSubscribe"), false);
+    EXPECT_EQ(pub.at("canPublish"), true);
+    EXPECT_EQ(pub.at("canPublishSources"), Json::array({"screen_share", "screen_share_audio"}));
+    const auto sub = grant(b, viewer);
+    EXPECT_EQ(sub.at("canSubscribe"), true);
+    EXPECT_EQ(sub.at("canPublish"), false);
+    c.watch(a, {b.id, c.id});
+    const auto shared = refresh(c).at("rtc").at("watch").at("name");
+    b.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array({c.id})}});
+    EXPECT_FALSE(refresh(b).at("rtc").contains("watch"));
+    const auto remaining = refresh(c).at("rtc").at("watch").at("name");
+    EXPECT_NE(remaining, shared);
+    voice(a, -1, {{"screen", true}});
+    const auto videoOnly = refresh(a).at("rtc").at("publish");
+    EXPECT_NE(videoOnly.at("name"), remaining);
+    EXPECT_EQ(grant(a, videoOnly).at("canPublishSources"), Json::array({"screen_share"}));
+    c.video->close();
+    a.state(a.id, {{"screenViewers", Json::array()}});
+    EXPECT_FALSE(refresh(a).at("rtc").contains("publish"));
+}
+
+TEST_F(LiveKit, LegacyAndDeafUseWebSocketWithoutDuplicateMedia) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег"));
+    const string mic(960, 'a');
+    voice(a, -1);
+    b.voice();
+    const auto mixed = refresh(a);
+    EXPECT_FALSE(mixed.contains("rtc"));
+    EXPECT_EQ(mixed.at("rtcRoom"), -1);
+    a.binary(mic);
+    b.receive(a, mic);
+    voice(b, -1);
+    const auto first = refresh(a).at("rtc").at("call").at("name");
+    a.binary(mic);
+    a.history();
+    b.history();
+    voice(b, -1, {{"deaf", true}});
+    EXPECT_FALSE(refresh(a).contains("rtc"));
+    EXPECT_FALSE(refresh(b).contains("rtc"));
+    a.binary(mic);
+    a.history();
+    b.history();
+    voice(b, -1);
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), first);
+}
+
+TEST_F(LiveKit, OnlyCurrentVoiceRequestCanTriggerFallback) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег"));
+    voice(a, -1, {{"rtcId", "old"}});
+    voice(b, -1, {{"rtcId", "other"}});
+    voice(a, -2, {{"rtcId", "new"}});
+    a.send("rtcFallback", {{"rtcId", "old"}});
+    const auto current = refresh(a);
+    EXPECT_EQ(current.at("rtcId"), "new");
+    EXPECT_EQ(current.at("rtcRoom"), -2);
+    EXPECT_EQ(current.at("rtc").at("room"), -2);
+    a.reject("voice", {{"active", true}, {"rtc", true}, {"rtcId", string(37, 'x')}});
+    EXPECT_EQ(refresh(a).at("rtcId"), "new");
+    voice(a, -1, {{"rtcId", "back"}});
+    a.send("rtcFallback", {{"rtcId", "back"}});
+    const auto reply = a.wait("users");
+    EXPECT_EQ(reply.at("rtcId"), "back");
+    EXPECT_EQ(reply.at("rtcRoom"), -1);
+    EXPECT_FALSE(reply.contains("rtc"));
+    a.send("rtcFallback", {{"rtcId", "back"}});
+    a.send("history", {{"channel", 1}});
+    const auto repeated = a.wait("users");
+    EXPECT_EQ(repeated.at("rtcId"), "back");
+    EXPECT_FALSE(repeated.contains("rtc"));
+    a.wait("history");
+    const auto other = refresh(b);
+    EXPECT_EQ(other.at("rtcId"), "other");
+    EXPECT_FALSE(other.contains("rtc"));
+    const string mic(960, 'x');
+    b.binary(mic);
+    a.receive(b, mic);
+}
+
+TEST_F(LiveKit, PrivateCallSecretsRotateOnReconnectAndStayPrivate) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), c(server, server.auth("Пётр"));
+    a.send("dm", {{"id", b.id}});
+    const int dm = a.wait("channels").at("open");
+    ASSERT_GT(dm, 0);
+    b.wait("channels");
+    voice(a, dm);
+    b.wait("ring");
+    voice(b, dm);
+    const auto shared = refresh(a).at("rtc").at("call").at("name");
+    EXPECT_EQ(refresh(b).at("rtc").at("call").at("name"), shared);
+    c.reject("voice", {{"active", true}, {"rtc", true}, {"room", dm}});
+    const auto denied = refresh(c);
+    EXPECT_FALSE(denied.contains("rtc"));
+    EXPECT_EQ(denied.dump().find(shared.get<string>()), string::npos);
+    EXPECT_EQ(findItem(denied.at("users"), {{"id", a.id}}).at("room"), 0);
+    b.chat->close();
+    a.state(b.id, {{"voice", false}});
+    EXPECT_NE(refresh(a).at("rtc").at("call").at("name"), shared);
+    Peer reconnected(server, b.cookie);
+    voice(reconnected, dm);
+    const auto replacement = refresh(reconnected).at("rtc").at("call").at("name");
+    EXPECT_NE(replacement, shared);
+    EXPECT_EQ(refresh(a).at("rtc").at("call").at("name"), replacement);
 }
 
 } // namespace

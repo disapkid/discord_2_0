@@ -36,6 +36,7 @@ if [ -f .env ] && [ "$domain" != "$previous" ]; then
 fi
 saved_port=$(setting KRUG_HTTPS_PORT)
 port=${port:-${saved_port:-8443}}
+case "$port" in 7881) fail 'TCP 7881 занят резервным соединением WebRTC.' ;; esac
 case "$port" in 0*|*[!0-9]*|??????*) fail 'HTTPS-порт должен быть числом от 1024 до 65535.' ;; esac
 [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || fail 'Разрешены HTTPS-порты от 1024 до 65535.'
 
@@ -69,17 +70,24 @@ export KRUG_DOMAIN="$domain" KRUG_HTTPS_PORT="$port" KRUG_TLS_MODE="$mode"
 if [ ! -f .env ]; then
     printf 'KRUG_DOMAIN=%s\nKRUG_NAME="Доскорд"\n' "$domain" > .env
 fi
-if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ]; then
+secret=$(setting KRUG_LIVEKIT_SECRET)
+if [ "$saved_port" != "$port" ] || [ "$saved_mode" != "$mode" ] || [ -z "$secret" ]; then
     # Upgrade legacy settings without evaluating .env as shell code.
     tmp=$(mktemp ./.env.XXXXXX)
     trap 'rm -f "$tmp"' EXIT
-    awk '!/^(KRUG_HTTPS_PORT|KRUG_TLS_MODE)=/' .env > "$tmp"
+    awk '!/^(KRUG_HTTPS_PORT|KRUG_TLS_MODE)=/ && !/^KRUG_LIVEKIT_SECRET=$/' .env > "$tmp"
     printf 'KRUG_HTTPS_PORT=%s\nKRUG_TLS_MODE=%s\n' "$port" "$mode" >> "$tmp"
+    if [ -z "$secret" ]; then
+        # Read the OS random device. Never print the secret or pass it as an argument.
+        secret=$(/usr/bin/od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+        [ "${#secret}" = 64 ] || fail 'Не удалось создать ключ LiveKit.'
+        printf 'KRUG_LIVEKIT_SECRET=%s\n' "$secret" >> "$tmp"
+    fi
     mv "$tmp" .env
     trap - EXIT
 fi
 origin="https://$domain:$port"
-echo "Доскорд · $origin · TLS $mode · входящие порты TCP $ports"
+echo "Доскорд · $origin · TLS $mode · входящие порты TCP $ports, TCP 7881 и UDP 7882"
 "$@" config --quiet
 [ -d download ] || mkdir -m 755 download
 if ! "$@" up -d --build; then

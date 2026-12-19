@@ -27,6 +27,8 @@ class Media final : public QObject {
     void stop();
     void setMuted(bool muted);
     void setDeaf(bool deaf);
+    void setRtc(bool active);
+    void receiveRtcAudio(int id, bool share, QByteArray pcm);
     void receiveAudio(const QByteArray& data);
     void receiveVideo(const QByteArray& data);
     void removePeer(int id, int kind = 0);
@@ -52,6 +54,7 @@ class Media final : public QObject {
   signals:
     void chooseScreen(int profile);
     void audioOut(QByteArray data);
+    void rtcVideoOut(int kind, QImage image);
     void videoOut(QByteArray data);
     void frame(int id, int kind, QImage image);
     void screenPreview(QImage image);

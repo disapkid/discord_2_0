@@ -11,6 +11,84 @@
 #include "application/detail/media_state.hpp"
 
 struct MediaTest {
+    static void rtcPlayback() {
+        Media m;
+        m.d->running = true;
+        m.d->outputFormat.setChannelCount(2);
+        m.d->outputFormat.setSampleRate(48000);
+        m.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+        m.setRtc(true);
+        m.setStreamSource(8);
+        auto left = [&] {
+            m.d->pending.clear();
+            m.d->mix();
+            EXPECT_EQ(m.d->pending.size(), 480 * 2 * qsizetype(sizeof(float)));
+            return m.d->outputFormat.normalizedSampleValue(m.d->pending.constData());
+        };
+        QByteArray tone(960, 0);
+        for (int at = 0; at < 960; at += 2)
+            qToLittleEndian<qint16>(4096, tone.data() + at);
+        m.receiveRtcAudio(7, false, tone);
+        EXPECT_FLOAT_EQ(left(), 0.375f); // decoded NetEq output is immediately playable
+        EXPECT_FLOAT_EQ(left(), 0.f);
+        m.setPeerVolume(7, 50);
+        m.receiveRtcAudio(7, false, tone);
+        EXPECT_FLOAT_EQ(left(), 0.1875f);
+        m.receiveRtcAudio(7, true, tone + tone);
+        EXPECT_FLOAT_EQ(left(), 0.f);
+        m.receiveRtcAudio(8, true, tone + tone);
+        EXPECT_GT(left(), 0.f);
+        m.receiveRtcAudio(7, false, tone);
+        m.receiveRtcAudio(8, true, tone + tone);
+        m.setRtc(false);
+        m.setRtc(true);
+        EXPECT_FLOAT_EQ(left(), 0.f);
+        m.setDeaf(true);
+        m.receiveRtcAudio(7, false, tone);
+        EXPECT_FLOAT_EQ(left(), 0.f);
+    }
+    static void rtcShare() {
+        Media m;
+        m.d->running = true;
+        m.setRtc(true);
+        m.d->profile = screen::FullHD60;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        int rtc = 0, legacy = 0;
+        QObject::connect(&m, &Media::rtcVideoOut, [&](int kind, QImage image) {
+            EXPECT_EQ(kind, screenKind);
+            EXPECT_EQ(image.size(), QSize(1920, 1080));
+            ++rtc;
+        });
+        QObject::connect(&m, &Media::videoOut, [&] { ++legacy; });
+        QImage frame(2560, 1440, QImage::Format_RGB32);
+        frame.fill(Qt::red);
+        cast->sink->setVideoFrame(QVideoFrame(frame));
+        auto finish = [&] {
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        m.d->capture(screenKind, cast, 0);
+        finish();
+        EXPECT_TRUE(cast->announced);
+        EXPECT_EQ(rtc, 0);
+        m.setScreenPeers(true, true, true, true, true);
+        finish();
+        EXPECT_EQ(rtc, 1);
+        m.setScreenPeers(true, true, true, true, true);
+        m.setScreenPeers(true, true, false, true, false);
+        finish();
+        EXPECT_EQ(rtc, 1);
+        EXPECT_EQ(legacy, 0);
+
+        // DXGI desktop capture in Auto has the same 60 Hz budget as Full HD.
+        m.d->nativeAuto = true;
+        m.d->profile = screen::Auto;
+        m.setScreenPeers(true, true, true, true, true);
+        finish();
+        EXPECT_EQ(rtc, 2);
+        EXPECT_EQ(cast->next - cast->lastEncoded, 1000 / 60);
+    }
     static void multichannelStreamFrames() {
         QByteArray ksa = QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, 1);
         // Multichannel fallback output with stream audio must remain frame-aligned.
@@ -835,4 +913,12 @@ TEST(MediaPipeline, JpegAudience) {
 
 TEST(MediaPipeline, Vp8Audience) {
     MediaTest::screenAudience(true);
+}
+
+TEST(MediaPipeline, NetEqBlocksPlayImmediatelyAndRespectVolume) {
+    MediaTest::rtcPlayback();
+}
+
+TEST(MediaPipeline, RtcCaptureRequiresCurrentAudience) {
+    MediaTest::rtcShare();
 }

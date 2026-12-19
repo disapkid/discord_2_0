@@ -1,4 +1,5 @@
 #include "application/hub.hpp"
+#include "infrastructure/runtime.hpp"
 #include "infrastructure/sqlite_store.hpp"
 #include <gtest/gtest.h>
 #include <ctime>
@@ -86,5 +87,26 @@ TEST_F(AttachmentTest, InvalidReplyDoesNotLeaveAnOrphan) {
     EXPECT_EQ(storage.writes, 1);
     EXPECT_TRUE(storage.files.empty());
     EXPECT_TRUE(db.history(channel).empty());
+}
+
+TEST(LiveKitConfiguration, RequireCompleteCredentialsAndSecureRemoteTransport) {
+    const auto secret = identity::token();
+    const std::string api = "http://livekit:7880";
+    EXPECT_EQ(makeLiveKit("", "", "", ""), nullptr);
+    for (const auto* url : {"wss://rtc.example.org", "wss://rtc.example.org:8443/", "ws://localhost:7880",
+                            "ws://127.0.0.1:7880", "ws://[::1]"}) {
+        const auto signer = makeLiveKit(url, "test", secret, api);
+        ASSERT_TRUE(signer);
+        EXPECT_EQ(signer->url(), url);
+    }
+    for (const auto* url : {"", "ws://rtc.example.org", "ws://localhost.example.org", "ws://localhost@host",
+                            "wss://host:0", "wss://host:65536", "wss://host/x", "wss://host?key=abc"})
+        EXPECT_THROW(makeLiveKit(url, "test", secret, api), std::runtime_error) << url;
+    EXPECT_THROW(makeLiveKit("wss://host", "", secret, api), std::runtime_error);
+    EXPECT_THROW(makeLiveKit("wss://host", "test", "", api), std::runtime_error);
+    EXPECT_THROW(makeLiveKit("wss://host", "test", secret.substr(0, 31), api), std::runtime_error);
+    for (const auto* invalid : {"", "http://public.example:7880", "http://livekit:7880@another", "http://127.0.0.1:0",
+                                "http://127.0.0.1:65536", "http://127.0.0.1:7880/other"})
+        EXPECT_THROW(makeLiveKit("wss://host", "test", secret, invalid), std::runtime_error) << invalid;
 }
 } // namespace

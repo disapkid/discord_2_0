@@ -124,7 +124,7 @@ void Media::start() {
 
 void Media::stop() {
     const bool notify = d->running || d->joining;
-    d->running = d->joining = false;
+    d->running = d->joining = d->rtc = false;
     ++d->generation;
     d->timer.stop();
     d->screenWake.stop();
@@ -149,6 +149,7 @@ void Media::stop() {
     d->pending.clear();
     d->muted = d->deaf = false;
     d->screenH264 = d->screenVP8 = d->screenHD = d->screenConfirmed = d->screenHasViewers = false;
+    d->playout.clear();
     d->talkers.clear();
     for (int id : d->speakingUntil.keys())
         d->silence(id);
@@ -171,11 +172,42 @@ void Media::setDeaf(bool deaf) {
     if (deaf)
         d->desktop.reset();
     d->resetMic();
+    d->playout.clear();
     d->talkers.clear();
     d->pending.clear();
     d->up = {};
     for (int id : d->speakingUntil.keys())
         d->silence(id);
+}
+
+void Media::setRtc(bool active) {
+    if (d->rtc == active)
+        return;
+    d->rtc = active;
+    d->playout.clear();
+    d->talkers.clear();
+    d->pending.clear();
+    d->up = {};
+    d->stream.clear();
+    d->viewers.clear();
+    for (auto& cast : d->broadcasts) {
+        ++cast->audienceVersion;
+        cast->refresh = cast->forceKey = true;
+        cast->next = cast->dueNs = 0;
+    }
+}
+
+void Media::receiveRtcAudio(int id, bool share, QByteArray pcm) {
+    if (!d->rtc || !d->running || d->deaf || id <= 0 || pcm.size() != (share ? 1920 : 960))
+        return;
+    if (share && (id != d->stream.source || !d->stream.gain))
+        return;
+    if (!share && d->playout.size() >= 16 && !d->playout.contains(id))
+        return;
+    auto& queue = share ? d->stream.queue : d->playout[id];
+    if (queue.size() >= 3 * pcm.size())
+        queue.remove(0, pcm.size());
+    queue.append(pcm);
 }
 
 void Media::receiveAudio(const QByteArray& data) {
@@ -265,6 +297,7 @@ void Media::removePeer(int id, int kind) {
     d->viewers.remove(channel(id, cameraKind));
     d->viewers.remove(channel(id, screenKind));
     d->talkers.remove(id);
+    d->playout.remove(id);
     d->silence(id);
 }
 

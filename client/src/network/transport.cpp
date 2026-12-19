@@ -1,4 +1,5 @@
 #include "network/transport.hpp"
+#include "network/rtc_session.hpp"
 #include "protocol/video_packet.hpp"
 
 #include <QCryptographicHash>
@@ -71,7 +72,7 @@ void drop(QWebSocket*& socket) {
 }
 } // namespace
 
-Transport::Transport(QObject* parent) : QObject(parent) {
+Transport::Transport(QObject* parent) : QObject(parent), rtc_(std::make_unique<RtcSession>(*this)) {
     // Older versions saved every login without asking. Do not silently resume those tokens.
     QSettings settings;
     if (settings.childGroups().contains("sessions"))
@@ -124,6 +125,7 @@ void Transport::watch(QNetworkReply* reply, std::function<void(QNetworkReply*)> 
 }
 
 void Transport::clear() {
+    rtc_->clear();
     retryChat_.stop();
     retryVideo_.stop();
     backoff_ = 1000;
@@ -268,6 +270,7 @@ void Transport::lost(bool media) {
     }
     if (!chat_)
         return;
+    rtc_->clear();
     drop(chat_);
     drop(video_);
     retryVideo_.stop();
@@ -321,7 +324,7 @@ void Transport::open(bool media) {
             emit mediaReady(true);
             return;
         }
-        const auto event = QJsonDocument::fromJson(text.toUtf8()).object();
+        auto event = QJsonDocument::fromJson(text.toUtf8()).object();
         if (event.isEmpty())
             return;
         if (event.value("type") == "hello" && !chatReady_) {
@@ -333,9 +336,12 @@ void Transport::open(bool media) {
             if (validKey(videoKey_.toLatin1()))
                 open(true);
         }
+        rtc_->incoming(event);
         emit eventReceived(event);
     });
     connect(ws, &QWebSocket::binaryMessageReceived, this, [this, media](const QByteArray& data) {
+        if (!rtc_->legacy())
+            return;
         if (media && videoReady_)
             emit videoIn(data);
         if (!media && chatReady_)
@@ -347,11 +353,14 @@ void Transport::open(bool media) {
 bool Transport::send(QJsonObject obj) {
     if (!chatReady_ || chat_->bytesToWrite() > 256 * 1024)
         return false;
+    rtc_->outgoing(obj);
     const auto text = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     return chat_->sendTextMessage(QString::fromUtf8(text)) > 0;
 }
 
 void Transport::sendAudio(QByteArray data) {
+    if (!rtc_->legacy())
+        return rtc_->audio(std::move(data));
     // Give voice priority if a stream packet is already queued.
     if (chatReady_ && chat_->bytesToWrite() < (data.size() == 960 ? 9 : 5) * 960)
         chat_->sendBinaryMessage(data);
@@ -361,8 +370,12 @@ qint64 Transport::videoBacklog() const {
     return videoReady_ ? video_->bytesToWrite() : 0;
 }
 
+void Transport::sendRtcVideo(int kind, QImage image) {
+    rtc_->video(kind, std::move(image));
+}
+
 void Transport::sendVideo(QByteArray data) {
-    if (!videoReady_ || data.isEmpty())
+    if (!rtc_->legacy() || !videoReady_ || data.isEmpty())
         return;
     const bool predicted = screen::isPredictedVideo(data);
     if (video_->bytesToWrite() >= (predicted ? 192 : 64) * 1024) {

@@ -12,7 +12,12 @@ The Qt multimedia plugin uses dynamically linked FFmpeg libraries. See
 LGPL-2.1.txt and https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz .
 On Arch, Qt and FFmpeg are supplied by the distribution.
 The Lucide 0.468.0 icons are covered by Lucide.txt.
-Windows runtime libraries from LLVM-MinGW 20240619 are covered by LLVM.txt.
+Windows builds use the Microsoft Visual C++ runtime.
+
+WebRTC calls use LiveKit C++ SDK 1.13.2 and its matching LiveKit FFI 0.17.0
+(Copyright LiveKit, Apache License 2.0, see LiveKit.txt).
+https://github.com/livekit/client-sdk-cpp/tree/v1.13.2
+https://github.com/livekit/rust-sdks/tree/2a680901
 
 The server uses cpp-httplib 0.72.0 and nlohmann/json 3.12.0, both MIT.
 Source and notices are under vendor/ in the companion source archive.

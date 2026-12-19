@@ -124,6 +124,7 @@ void Window::syncVoice() {
     if (room && online) {
         if (!net.send({{"type", "voice"},
                        {"active", true},
+                       {"rtc", true},
                        {"room", room},
                        {"deaf", deaf},
                        {"muted", muted},

@@ -12,11 +12,15 @@ package=$(sed -n "s/^package='\(krug-desktop-[0-9.-]*-x86_64.pkg.tar.zst\)'$/\1/
 pacman -Qp "packaging/arch/$package"
 cp "packaging/arch/$package" "$out/"
 cp "$out/$package" "$bundle/"
-bsdtar -xf "$out/$package" -C "$stage" usr/bin/krug-desktop
+bsdtar -xf "$out/$package" -C "$stage" usr/bin/krug-desktop usr/lib/krug-desktop
+ldd "$stage/usr/bin/krug-desktop" > "$stage/dependencies"
+if grep -F 'not found' "$stage/dependencies"; then exit 1; fi
 install -m755 "$stage/usr/bin/krug-desktop" "$bundle/portable/"
+install -m644 "$stage/usr/lib/krug-desktop"/liblivekit{,_ffi}.so "$bundle/portable/"
+patchelf --set-rpath '$ORIGIN' "$bundle/portable/krug-desktop"
 ldd "$bundle/portable/krug-desktop" > "$stage/dependencies"
 if grep -F 'not found' "$stage/dependencies"; then exit 1; fi
-cp licenses/{Lucide,Monocypher,RNNoise,libvpx-{LICENSE,PATENTS},libyuv-{LICENSE,PATENTS}}.txt "$bundle/portable/"
+cp licenses/{LiveKit,Lucide,Monocypher,RNNoise,libvpx-{LICENSE,PATENTS},libyuv-{LICENSE,PATENTS}}.txt "$bundle/portable/"
 cp packaging/arch/{setup.sh,Setup.txt} "$bundle/"
 cp packaging/arch/Setup.desktop "$bundle/Установить Доскорд.desktop"
 (

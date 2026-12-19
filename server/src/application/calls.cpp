@@ -111,6 +111,15 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
     bool screenHD = cmd.value("screenHD", false), screenVP8 = cmd.value("screenVP8", false);
     const bool screenH264 = screenVP8 && cmd.value("screenH264", false);
     const bool screenAudio = cmd.value("screenAudio", false) && room && screen && !deaf && p.videoReady();
+    const bool rtc = rtcControl && cmd.value("rtc", false);
+    const auto rtcId = rtcControl ? protocol::text(cmd, "rtcId") : std::string{};
+    if (rtcId.size() > 36 ||
+        rtcId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+            std::string::npos)
+        throw UserError("Неверный идентификатор запроса звонка.");
+    const bool selfUpdate = rtc && p.rtc && room && p.call.room == room && !p.call.deaf && !deaf &&
+                            !rtcId.empty() && !p.rtcId.empty() && rtcId != p.rtcId &&
+                            protocol::text(cmd, "rtcUpdate") == p.rtcId;
     const bool codecRemoved = (p.call.screenVP8 && !screenVP8) || (p.call.screenH264 && !screenH264);
     const bool ring = room > 0 && p.call.room != room;
     if (p.call.room != room) {
@@ -130,6 +139,8 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
             p.video->discardVideo(0, 2);
     }
     p.call.room = room;
+    p.rtc = rtc;
+    p.rtcId = rtcId;
     p.call.deaf = room && deaf;
     p.call.muted = room && (muted || deaf);
     p.call.camera = room && p.video && camera;
@@ -138,7 +149,7 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
     p.call.screenHD = room && screenHD;
     p.call.screenVP8 = room && screenVP8;
     p.call.screenH264 = room && screenH264;
-    usersChanged();
+    usersChanged(selfUpdate ? &p : nullptr);
     if (ring)
         for (auto* other : peers) {
             if (other->id != p.id && other->call.room != room && db.canRead(other->id, room))

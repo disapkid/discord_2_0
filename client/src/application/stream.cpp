@@ -22,7 +22,8 @@ QByteArray makeJpeg(const QImage& image, int kind) {
 }
 
 bool Media::Impl::liveMode() const {
-    return (profile == screen::FullHD60 || (nativeAuto && profile == screen::Auto)) && screenHD && screenVP8;
+    return !rtc && (profile == screen::FullHD60 || (nativeAuto && profile == screen::Auto)) && screenHD &&
+           screenVP8;
 }
 
 bool Media::Impl::screenReady() const {
@@ -196,12 +197,21 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
     cast->busy = true;
     // A single worker owns this source's encoder. Never enqueue stale frames.
     const auto version = cast->audienceVersion;
-    pool.start([this, kind, cast, frame, now, version, preset = profile, hd = screenHD, load = pressure] {
+    pool.start([this, kind, cast, frame, now, version, preset = profile, hd = screenHD, load = pressure,
+                rawVideo = rtc, fullRate = nativeAuto && profile == screen::Auto] {
         QElapsedTimer latency;
         latency.start();
         auto image = frame.toImage();
         screen::Result encoded;
-        if (kind == screenKind) {
+        if (rawVideo) {
+            const auto& mode = screen::presets[fullRate ? screen::FullHD60 : screen::validProfile(preset)];
+            const QSize cap =
+                kind == cameraKind ? videoLimit(kind) : QSize(mode.stillWidth, mode.stillWidth * 9 / 16);
+            if (image.width() > cap.width() || image.height() > cap.height())
+                image = image.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            encoded.resolution = image.size();
+            encoded.interval = kind == cameraKind ? 56 : 1000 / mode.fps;
+        } else if (kind == screenKind) {
             encoded = cast->encoder.encode(std::move(image), now, preset, hd, load);
         } else {
             const auto limit = videoLimit(kind);
@@ -212,7 +222,8 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
         }
         QMetaObject::invokeMethod(
             q,
-            [this, kind, cast, image, encoded, now, hd, preset, version, elapsed = latency.nsecsElapsed()] {
+            [this, kind, cast, image, encoded, now, hd, preset, version, rawVideo,
+             elapsed = latency.nsecsElapsed()] {
                 if (broadcasts.value(kind) != cast)
                     return;
                 cast->busy = false;
@@ -223,7 +234,9 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
                     refreshScreen(cast);
                     return;
                 }
-                if (encoded.packet.isEmpty()) {
+                if (rtc != rawVideo || version != cast->audienceVersion)
+                    return;
+                if (rawVideo ? image.isNull() : encoded.packet.isEmpty()) {
                     // A single invalid frame can occur when a captured window resizes.
                     cast->next = now + 50;
                     if (++cast->failed >= 10)
@@ -232,7 +245,7 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
                 }
                 cast->failed = 0;
                 cast->deadline = now + 10000;
-                if (now - cast->next >= timer.interval())
+                if (!cast->next || now - cast->next >= timer.interval())
                     cast->next = now;
                 cast->next += encoded.interval;
                 if (kind == cameraKind && !cast->announced) {
@@ -250,13 +263,17 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
                     cast->repeatFirst = cast->refresh;
                     cast->refresh = false;
                     cast->lastSent = now;
-                    reportScreen(cast, now, encoded.resolution, "JPEG", elapsed);
+                    reportScreen(cast, now, encoded.resolution, rawVideo ? "WebRTC" : "JPEG", elapsed);
                 } else {
                     emit q->frame(0, kind, image);
                 }
-                if (broadcasts.value(kind) == cast &&
-                    (kind != screenKind || (version == cast->audienceVersion && screenReady())))
-                    emit q->videoOut(encoded.packet);
+                if (broadcasts.value(kind) == cast && version == cast->audienceVersion &&
+                    (kind != screenKind || screenReady())) {
+                    if (rawVideo)
+                        emit q->rtcVideoOut(kind, image);
+                    else
+                        emit q->videoOut(encoded.packet);
+                }
             },
             Qt::QueuedConnection);
     });
