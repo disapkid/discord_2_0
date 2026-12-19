@@ -113,8 +113,9 @@ void buildNonce(std::uint8_t nonce[nonceSize], const std::uint8_t header[headerS
     std::memset(nonce + headerSize, 0, nonceSize - headerSize);
 }
 
-std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken) {
-    std::string out(9, '\0');
+std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken, std::size_t paddedSize) {
+    const std::size_t size = std::clamp<std::size_t>(paddedSize, 9, maxPlaintext);
+    std::string out(size, '\0');
     auto* p = reinterpret_cast<std::uint8_t*>(out.data());
     p[0] = static_cast<std::uint8_t>(PacketType::Ping);
     writeLe32(p + 1, clientToken);
@@ -122,8 +123,9 @@ std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken) {
     return out;
 }
 
-std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken) {
-    std::string out(9, '\0');
+std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken, std::size_t paddedSize) {
+    const std::size_t size = std::clamp<std::size_t>(paddedSize, 9, maxPlaintext);
+    std::string out(size, '\0');
     auto* p = reinterpret_cast<std::uint8_t*>(out.data());
     p[0] = static_cast<std::uint8_t>(PacketType::Pong);
     writeLe32(p + 1, clientToken);
@@ -132,7 +134,8 @@ std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken) {
 }
 
 std::optional<ProbePacket> parseProbe(std::string_view plaintext, PacketType expected) {
-    if (plaintext.size() != 9 || static_cast<std::uint8_t>(plaintext[0]) != static_cast<std::uint8_t>(expected))
+    if (plaintext.size() < 9 || plaintext.size() > maxPlaintext ||
+        static_cast<std::uint8_t>(plaintext[0]) != static_cast<std::uint8_t>(expected))
         return std::nullopt;
     const auto* p = reinterpret_cast<const std::uint8_t*>(plaintext.data());
     return ProbePacket{readLe32(p + 1), readLe32(p + 5)};

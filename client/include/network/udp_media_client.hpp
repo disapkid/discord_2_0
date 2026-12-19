@@ -58,6 +58,7 @@ class UdpMediaClient final : public QObject {
         std::uint32_t pendingToken = 0;
         std::uint32_t serverToken = 0;
         std::int64_t lastProbeMs = -100000;
+        std::int64_t lastProbeRxMs = -100000;
         std::int64_t lastRxMs = -100000;
         std::uint64_t txCounter = 1;
         std::uint32_t nextMsgId = 1;

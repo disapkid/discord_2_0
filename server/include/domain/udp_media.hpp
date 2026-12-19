@@ -33,6 +33,7 @@ inline constexpr std::size_t maxDatagram = 1200;
 inline constexpr std::size_t maxPlaintext = maxDatagram - overhead;
 inline constexpr std::size_t fragmentHeaderSize = 15;
 inline constexpr std::size_t maxChunkSize = 1140;
+inline constexpr std::size_t videoProbePlainSize = fragmentHeaderSize + maxChunkSize;
 inline constexpr std::size_t maxMessageSize = 1024 * 1024 + 4;
 inline constexpr std::uint16_t maxFragments = 1024;
 inline constexpr std::size_t maxNackCount = 32;
@@ -112,8 +113,8 @@ void writeEnvelopeHeader(std::uint8_t out[headerSize], const EnvelopeHeader& hea
 std::optional<EnvelopeHeader> parseEnvelopeHeader(const std::uint8_t* data, std::size_t size);
 void buildNonce(std::uint8_t nonce[nonceSize], const std::uint8_t header[headerSize]);
 
-std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken = 0);
-std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken);
+std::string buildPing(std::uint32_t clientToken, std::uint32_t serverToken = 0, std::size_t paddedSize = 0);
+std::string buildPong(std::uint32_t clientToken, std::uint32_t serverToken, std::size_t paddedSize = 0);
 std::optional<ProbePacket> parseProbe(std::string_view plaintext, PacketType expected);
 std::string buildAck(std::uint32_t serverToken);
 std::optional<std::uint32_t> parseAck(std::string_view plaintext);

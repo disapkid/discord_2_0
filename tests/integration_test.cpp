@@ -1086,4 +1086,104 @@ TEST_F(Network, DelayedUdpVoiceFromPrivateCallIsDroppedInPublicRoom) {
     ::close(fd);
 }
 
+TEST_F(Network, VideoMtuBlackholeFallsBackToWebSocketKeepingWatch) {
+    Peer a(server, server.auth("Иван")), b(server, server.auth("Анна"));
+    a.attach();
+    b.attach();
+    a.voice(-1, {{"screen", true}});
+    b.voice(-1);
+    b.watch(a, {b.id});
+
+    const auto port = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(0).get<int>());
+    const auto udpId = domain::udp::parseUdpId(b.hello.at("udpId").get<string>());
+    ASSERT_TRUE(udpId.has_value());
+    std::array<std::uint8_t, domain::udp::keySize> key{};
+    ASSERT_TRUE(domain::udp::decodeHex(b.hello.at("udpKey").get<string>(), key.data(), key.size()));
+
+    auto sealClient = [&](std::uint64_t counter, std::string_view plain) {
+        string out(domain::udp::overhead + plain.size(), '\0');
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+        domain::udp::writeEnvelopeHeader(
+            bytes, {domain::udp::Channel::Video, domain::udp::Direction::ClientToServer, *udpId, counter});
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, bytes);
+        crypto_aead_lock(bytes + domain::udp::overhead, bytes + domain::udp::headerSize, key.data(), nonce,
+                         bytes, domain::udp::headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        return out;
+    };
+    auto openServer = [&](const std::uint8_t* raw, std::size_t size, string& plain) {
+        const auto hdr = domain::udp::parseEnvelopeHeader(raw, size);
+        if (!hdr || hdr->direction != domain::udp::Direction::ServerToClient ||
+            hdr->channel != domain::udp::Channel::Video || hdr->id != *udpId)
+            return false;
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, raw);
+        plain.resize(size - domain::udp::overhead);
+        return crypto_aead_unlock(reinterpret_cast<std::uint8_t*>(plain.data()),
+                                  raw + domain::udp::headerSize, key.data(), nonce, raw,
+                                  domain::udp::headerSize, raw + domain::udp::overhead, plain.size()) == 0;
+    };
+
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    timeval tv{};
+    tv.tv_sec = 2;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port);
+
+    // Confirm UDP video with full-size 1191-byte Ping/Pong probes matching a full video fragment.
+    std::uint64_t counter = 1;
+    const auto ping1 =
+        sealClient(counter++, domain::udp::buildPing(0x10101010u, 0, domain::udp::videoProbePlainSize));
+    ASSERT_EQ(ping1.size(), 1191u);
+    ASSERT_EQ(::sendto(fd, ping1.data(), ping1.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(ping1.size()));
+    std::uint8_t rxBuf[domain::udp::maxDatagram]{};
+    const ssize_t pongLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_EQ(pongLen, 1191);
+    string plain;
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(pongLen), plain));
+    const auto pong = domain::udp::parseProbe(plain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong.has_value());
+    ASSERT_NE(pong->serverToken, 0u);
+
+    const auto ack = sealClient(counter++, domain::udp::buildAck(pong->serverToken));
+    ASSERT_EQ(::sendto(fd, ack.data(), ack.size(), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst),
+              static_cast<ssize_t>(ack.size()));
+    const ssize_t ackLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(ackLen, 0);
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(ackLen), plain));
+    ASSERT_EQ(domain::udp::parseAck(plain), pong->serverToken);
+
+    // Before MTU restriction, screen frames arrive over UDP.
+    const string udpFrame = string("\2") + string(600, 'u');
+    a.binary(udpFrame, true);
+    const ssize_t fragLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(fragLen, 0);
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(fragLen), plain));
+    const auto frag = domain::udp::parseFragment(plain);
+    ASSERT_TRUE(frag.has_value());
+    EXPECT_EQ(frag->data, prefix(a.id) + udpFrame);
+
+    // Simulate MTU <= 1100 blackhole on S2C: full-size 1191-byte Pongs are dropped, client resets with
+    // echoedToken=0; server must fall back to /video WebSocket WITHOUT losing the watch subscription.
+    const auto resetPing =
+        sealClient(counter++, domain::udp::buildPing(0x20202020u, 0, domain::udp::videoProbePlainSize));
+    ASSERT_EQ(::sendto(fd, resetPing.data(), resetPing.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(resetPing.size()));
+    const ssize_t pongLen2 = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_EQ(pongLen2, 1191); // Would be dropped by >1100B MTU filter on S2C.
+
+    const string wsFrame = string("\2") + string(2400, 'w');
+    a.binary(wsFrame, true);
+    b.receive(a, wsFrame, true);
+    ::close(fd);
+}
+
 } // namespace

@@ -159,7 +159,7 @@ struct Endpoint {
     bool confirmed = false;
     std::int64_t confirmedAtMs = -100000;
     std::uint64_t confirmedCounter = 0;
-    static constexpr std::int64_t ttlMs = 15000;
+    static constexpr std::int64_t ttlMs = 11000;
 
     int candFd = -1;
     sockaddr_storage candAddr{};
@@ -464,8 +464,9 @@ struct UdpServer::Impl {
                         videoLost = true;
                         targetHub = hub;
                     }
+                    const std::size_t pongSize = header->channel == Channel::Video ? videoProbePlainSize : 0;
                     s.pushProbe(header->channel, fd, peerAddr, peerLen,
-                                buildPong(probe->clientToken, serverToken));
+                                buildPong(probe->clientToken, serverToken, pongSize));
                     notifyTx = true;
                 }
             } else if (type == PacketType::Ack) {

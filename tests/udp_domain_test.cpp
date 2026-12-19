@@ -105,6 +105,18 @@ TEST(UdpMedia, ValidatesEnvelopeHeaderNonceAndReplayWindow) {
     EXPECT_EQ(parsedPong->clientToken, 0x11223344u);
     EXPECT_EQ(parsedPong->serverToken, 0x99aabbccu);
 
+    const auto fullPing = buildPing(0x12345678u, 0, videoProbePlainSize);
+    EXPECT_EQ(fullPing.size(), videoProbePlainSize);
+    EXPECT_EQ(overhead + fullPing.size(), 1191u);
+    const auto parsedFullPing = parseProbe(fullPing, PacketType::Ping);
+    ASSERT_TRUE(parsedFullPing.has_value());
+    EXPECT_EQ(parsedFullPing->clientToken, 0x12345678u);
+    const auto fullPong = buildPong(0x12345678u, 0x87654321u, videoProbePlainSize);
+    EXPECT_EQ(fullPong.size(), videoProbePlainSize);
+    const auto parsedFullPong = parseProbe(fullPong, PacketType::Pong);
+    ASSERT_TRUE(parsedFullPong.has_value());
+    EXPECT_EQ(parsedFullPong->serverToken, 0x87654321u);
+
     EXPECT_TRUE(buildAck(0).empty());
     const auto ack = buildAck(0x99aabbccu);
     const auto parsedAck = parseAck(ack);

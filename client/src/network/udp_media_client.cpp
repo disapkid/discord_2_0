@@ -281,7 +281,8 @@ void UdpMediaClient::sendProbe(Channel channel, std::int64_t nowMs) {
     st.pendingToken = QRandomGenerator::global()->generate();
     st.lastProbeMs = nowMs;
     ++st.totalProbes;
-    sendDatagram(channel, buildPing(st.pendingToken, st.ready ? st.serverToken : 0));
+    const std::size_t pingSize = channel == Channel::Video ? videoProbePlainSize : 0;
+    sendDatagram(channel, buildPing(st.pendingToken, st.ready ? st.serverToken : 0, pingSize));
 }
 
 void UdpMediaClient::probeTick() {
@@ -293,7 +294,7 @@ void UdpMediaClient::probeTick() {
         if (!socket)
             return;
         if (st.ready) {
-            if (nowMs - st.lastRxMs > 12000) {
+            if (nowMs - st.lastProbeRxMs > 9000) {
                 st.ready = false;
                 st.confirmRetries = 0;
                 st.serverToken = 0;
@@ -313,7 +314,7 @@ void UdpMediaClient::probeTick() {
             } else if (st.confirmRetries > 0 && st.serverToken) {
                 --st.confirmRetries;
                 sendDatagram(channel, buildAck(st.serverToken));
-            } else if (nowMs - st.lastProbeMs >= 4000) {
+            } else if (nowMs - st.lastProbeMs >= 3000) {
                 sendProbe(channel, nowMs);
             }
             return;
@@ -481,6 +482,7 @@ void UdpMediaClient::readPending(Channel channel) {
                 if (probe->serverToken != 0 && (st.ready || probe->clientToken == st.pendingToken)) {
                     st.attemptsOnPort = 0;
                     st.totalProbes = 0;
+                    st.lastProbeRxMs = nowMs;
                     st.serverToken = probe->serverToken;
                     st.confirmRetries = 2;
                     sendDatagram(channel, buildAck(st.serverToken));
@@ -490,6 +492,7 @@ void UdpMediaClient::readPending(Channel channel) {
             if (const auto token = parseAck(plaintext)) {
                 if (*token == st.serverToken) {
                     st.confirmRetries = 0;
+                    st.lastProbeRxMs = nowMs;
                     if (!st.ready) {
                         st.ready = true;
                         emit stateChanged();
