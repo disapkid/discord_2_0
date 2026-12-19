@@ -105,6 +105,8 @@ struct Broadcast {
     qint64 next = 0, deadline = 0, lastSent = 0;
     screen::Encoder encoder;
     screen::LiveEncoder video;
+    screen::MotionDetector rtcMotion;
+    QImage lastRtcScreen;
     std::atomic_int captured{0};
     qint64 encodeNs = 0;
 #ifdef Q_OS_WIN

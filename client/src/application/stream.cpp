@@ -198,19 +198,25 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
     // A single worker owns this source's encoder. Never enqueue stale frames.
     const auto version = cast->audienceVersion;
     pool.start([this, kind, cast, frame, now, version, preset = profile, hd = screenHD, load = pressure,
-                rawVideo = rtc, fullRate = nativeAuto && profile == screen::Auto] {
+                rawVideo = rtc, fullRate = nativeAuto && profile == screen::Auto,
+                previous = cast->lastRtcScreen] {
         QElapsedTimer latency;
         latency.start();
         auto image = frame.toImage();
         screen::Result encoded;
         if (rawVideo) {
-            const auto& mode = screen::presets[fullRate ? screen::FullHD60 : screen::validProfile(preset)];
-            const QSize cap =
-                kind == cameraKind ? videoLimit(kind) : QSize(mode.stillWidth, mode.stillWidth * 9 / 16);
+            const int profile = fullRate ? screen::FullHD60 : screen::validProfile(preset);
+            const auto& mode = screen::presets[profile];
+            const bool moving = kind == screenKind && profile == screen::Auto && !image.isNull() &&
+                                cast->rtcMotion.moving(image, now);
+            const int width = moving ? mode.movingWidth : mode.stillWidth;
+            const QSize cap = kind == cameraKind ? videoLimit(kind) : QSize(width, width * 9 / 16);
             if (image.width() > cap.width() || image.height() > cap.height())
                 image = image.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             encoded.resolution = image.size();
             encoded.interval = kind == cameraKind ? 56 : 1000 / mode.fps;
+            // Compare all pixels on the worker. A small cursor or text edit must still get through.
+            encoded.duplicate = kind == screenKind && image == previous;
         } else if (kind == screenKind) {
             encoded = cast->encoder.encode(std::move(image), now, preset, hd, load);
         } else {
@@ -263,6 +269,8 @@ void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint
                     cast->repeatFirst = cast->refresh;
                     cast->refresh = false;
                     cast->lastSent = now;
+                    if (rawVideo)
+                        cast->lastRtcScreen = image;
                     reportScreen(cast, now, encoded.resolution, rawVideo ? "WebRTC" : "JPEG", elapsed);
                 } else {
                     emit q->frame(0, kind, image);

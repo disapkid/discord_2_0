@@ -195,6 +195,7 @@ void Media::setRtc(bool active) {
     d->viewers.clear();
     for (auto& cast : d->broadcasts) {
         ++cast->audienceVersion;
+        cast->lastRtcScreen = {};
         cast->refresh = cast->forceKey = true;
         cast->next = cast->dueNs = 0;
     }
@@ -353,6 +354,7 @@ void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8, bo
     if (cast->announced)
         cast->pauseSource(!d->sourceNeeded());
     if (!d->screenReady()) {
+        cast->lastRtcScreen = {};
         d->desktop.reset();
         cast->statsSince = -1;
         cast->sentFrames = 0;

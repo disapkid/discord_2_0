@@ -11,7 +11,7 @@ QByteArray jpeg(const QImage& image, int kind, int quality) {
     return packet;
 }
 
-bool Encoder::moved(const QImage& frame) {
+bool MotionDetector::moving(const QImage& frame, qint64 now) {
     auto small = frame.scaled(80, 45, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                      .convertToFormat(QImage::Format_RGB32);
     int changed = 0;
@@ -25,7 +25,9 @@ bool Encoder::moved(const QImage& frame) {
         }
     }
     sample = std::move(small);
-    return changed > 108; // ignore a blinking caret or cursor motion
+    if (changed > 108) // ignore a blinking caret or cursor motion
+        motionUntil = now + 240;
+    return now < motionUntil;
 }
 
 Result Encoder::encode(QImage image, qint64 now, int profile, bool hd, int pressure) {
@@ -40,9 +42,7 @@ Result Encoder::encode(QImage image, qint64 now, int profile, bool hd, int press
         lastProfile = profile;
         previous = {};
     }
-    if (moved(image))
-        motionUntil = now + 240;
-    const bool moving = now < motionUntil;
+    const bool moving = motion.moving(image, now);
     pressure = std::clamp(pressure, 0, 2);
     int width = std::min(hd ? 1920 : 1280, moving ? p.movingWidth : p.stillWidth);
     if (moving && penalty >= 15 && (profile == Motion || pressure > 0))

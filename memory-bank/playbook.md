@@ -59,11 +59,13 @@ ctest --test-dir build --output-on-failure
 
 ```sh
 cmake -S . -B build -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_LIVEKIT_SERVER="$(command -v livekit-server)"
-cmake --build build --target krug rtc_test media_test integration_test
-ctest --test-dir build -R '^(rtc|media|LiveKit.*)$' --no-tests=error -V
+cmake --build build --target krug rtc_test rtc_video_test media_test integration_test
+ctest --test-dir build -R '^(rtc|rtc_video|media|LiveKit.*)$' --no-tests=error -V
 ```
 
 Для проверки на двух устройствах откройте UDP 7882 и TCP 7881. Включите камеру и микрофон, начните показ со звуком и подключите зрителя. Убедитесь, что после отписки остаются только голос и камера. Проверьте бан, отключение UDP и вход старого клиента. Сверьте журнал SFU и состояние окон. Локальный тест не проверяет NAT, реальный микрофон, акустику и графический драйвер.
+
+Для сравнения нагрузки на Linux зафиксируйте профиль, источник, разрешение и состояние предпросмотра. В звонке на двоих сравните голос без показа, неподвижный рабочий стол и один и тот же движущийся фрагмент. Отдельно замерьте CPU ведущего и зрителя, например командой `pidstat -u -p PID 1 30` из пакета sysstat, подставив PID приложения. Убедитесь, что в подсказке ведущего указан WebRTC. Сверьте фактическое разрешение и частоту у зрителя, первый кадр при повторной подписке и возврат детализации «Авто» после остановки движения. Частота на неподвижном экране специально снижена.
 
 ## GPU и FPS
 

@@ -105,9 +105,9 @@ void Window::mediaSettings() {
     form.addRow(sounds);
     auto quality = profilePicker(prefs.value("screen/profile", int(screen::FullHD60)).toInt());
     form.addRow("Показ экрана", quality);
-    auto guide = new QLabel("Для игр выберите Full HD. В Windows и Linux ускорение включается автоматически, "
-                            "если его поддерживают драйвер и кодек. Наведите курсор на частоту кадров, "
-                            "чтобы узнать, какой кодировщик используется.");
+    auto guide =
+        new QLabel("Если при показе растёт нагрузка на процессор, выберите «Движение» (720p, 30 к/с) "
+                   "или «Экономия» (720p, 15 к/с). В WebRTC кодировщик выбирает LiveKit.");
     guide->setWordWrap(true);
     guide->setStyleSheet("color:#a5a7b5");
     form.addRow(guide);

@@ -38,16 +38,22 @@ struct Result {
     bool duplicate = false;
 };
 
+class MotionDetector {
+    QImage sample;
+    qint64 motionUntil = 0;
+
+  public:
+    bool moving(const QImage& frame, qint64 now);
+};
+
 // One instance per capture, accessed only by the single in-flight encoder job.
 class Encoder {
-    QImage sample, previous;
+    MotionDetector motion;
+    QImage previous;
     QByteArray last;
-    qint64 motionUntil = 0;
     int lastProfile = -1, lastWidth = 0, lastPressure = -1;
     int penalty = 0, spare = 0;
     bool lastMotion = false;
-
-    bool moved(const QImage& frame);
 
   public:
     Result encode(QImage image, qint64 now, int profile, bool hd, int pressure);

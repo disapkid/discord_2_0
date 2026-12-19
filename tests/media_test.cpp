@@ -246,6 +246,58 @@ struct MediaTest {
         EXPECT_EQ(rtc, 2);
         EXPECT_EQ(cast->next - cast->lastEncoded, 1000 / 60);
     }
+    static void rtcScreenChanges() {
+        Media m;
+        m.d->running = true;
+        m.setRtc(true);
+        m.d->profile = screen::FullHD60;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        QList<QSize> sent;
+        QObject::connect(&m, &Media::rtcVideoOut, [&](int kind, QImage image) {
+            EXPECT_EQ(kind, screenKind);
+            sent.append(image.size());
+        });
+        auto finish = [&] {
+            m.d->pool.waitForDone();
+            QCoreApplication::processEvents();
+        };
+        const QSize hd(1920, 1080);
+        QImage frame(hd, QImage::Format_RGB32);
+        frame.fill(Qt::white);
+        auto capture = [&](qint64 now) {
+            cast->sink->setVideoFrame(QVideoFrame(frame.copy()));
+            m.d->capture(screenKind, cast, now);
+            finish();
+        };
+        capture(0);
+        m.setScreenPeers(true, true, true, true, true);
+        finish();
+        ASSERT_EQ(sent.size(), 1);
+        const auto start = cast->lastSent;
+        for (int i = 1; i <= 60; ++i)
+            capture(start + i * 17);
+        // Allow a short startup retry without feeding the codec at the capture rate.
+        EXPECT_EQ(sent.size(), 2);
+        capture(start + 2000);
+        EXPECT_EQ(sent.size(), 3);
+        frame.setPixelColor(12, 34, Qt::black);
+        capture(start + 2020);
+        EXPECT_EQ(sent.size(), 4);
+        EXPECT_EQ(sent.back(), hd);
+
+        // A new viewer must get the stationary image immediately.
+        m.setScreenPeers(true, true, true, true, true);
+        finish();
+        EXPECT_EQ(sent.size(), 5);
+        m.d->profile = screen::Auto;
+        capture(start + 2100);
+        frame.fill(Qt::black);
+        capture(start + 2150);
+        EXPECT_EQ(sent.back(), QSize(1280, 720));
+        capture(start + 2450);
+        EXPECT_EQ(sent.back(), hd);
+    }
     static void multichannelStreamFrames() {
         QByteArray ksa = QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, 1);
         // Multichannel fallback output with stream audio must remain frame-aligned.
@@ -1078,6 +1130,10 @@ TEST(MediaPipeline, NetEqBlocksPlayImmediatelyAndRespectVolume) {
 
 TEST(MediaPipeline, RtcCaptureRequiresCurrentAudience) {
     MediaTest::rtcShare();
+}
+
+TEST(MediaPipeline, RtcScreenSkipsExactRepeatsAndRestoresDetailAfterMotion) {
+    MediaTest::rtcScreenChanges();
 }
 
 TEST(MediaPipeline, WebRtcCancelsDelayedPlayback) {
