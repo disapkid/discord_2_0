@@ -37,6 +37,9 @@ class Media final : public QObject {
     void shareAudio(bool on);
     void setStreamSource(int id);
     void setStreamVolume(int percent);
+    void setPeerVolume(int id, int percent);
+    int peerVolume(int id) const;
+    void clearPeerVolumes();
     void setVideoBacklog(std::function<qint64()> queuedBytes);
     void clearViewers();
     void startCamera();

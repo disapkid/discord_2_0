@@ -157,6 +157,11 @@ void Window::drawChannels() {
             int uid = u["id"].toInt();
             auto item = box();
             item->setContextMenuPolicy(Qt::CustomContextMenu);
+            if (uid != me) {
+                const int vol = media.peerVolume(uid);
+                item->setToolTip(vol == 100 ? "Правая кнопка — громкость и меню"
+                                            : QString("Громкость: %1% · Правая кнопка для меню").arg(vol));
+            }
             connect(item, &QWidget::customContextMenuRequested, this,
                     [this, item, uid](QPoint p) { profileMenu(uid, item->mapToGlobal(p)); });
             const bool live = u["screen"].toBool();
@@ -169,6 +174,12 @@ void Window::drawChannels() {
             truncate(name, u["name"].toString(), 98);
             name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
             r->addWidget(name, 1);
+            if (uid != me && media.peerVolume(uid) == 0) {
+                auto i = label("");
+                i->setPixmap(icon("headphone-off", red, 14).pixmap(14, 14));
+                i->setToolTip("Вы заглушили этого участника");
+                r->addWidget(i);
+            }
             for (auto key : {"camera", "muted"})
                 if (u[key].toBool()) {
                     auto i = label("");
@@ -215,8 +226,14 @@ void Window::drawChannels() {
             continue;
         int id = ch["id"].toInt();
         n++;
-        auto b = nav(ch["name"].toString(), QIcon(avatar(user(ch["peer"].toInt()), 22)), current == id,
-                     unread.contains(id));
+        const int peerId = ch["peer"].toInt();
+        auto b =
+            nav(ch["name"].toString(), QIcon(avatar(user(peerId), 22)), current == id, unread.contains(id));
+        if (peerId > 0 && peerId != me) {
+            b->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(b, &QWidget::customContextMenuRequested, this,
+                    [this, b, peerId](QPoint p) { profileMenu(peerId, b->mapToGlobal(p)); });
+        }
         connect(b, &QPushButton::clicked, this, [this, id] { select(id); });
     }
     if (!n) {

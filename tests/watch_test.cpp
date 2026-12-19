@@ -61,6 +61,84 @@ struct WatchTest {
         })) << "Sidebar must show the application name";
         ASSERT_NO_FATAL_FAILURE(login(first, "Катя"));
         ASSERT_NO_FATAL_FAILURE(login(second, "Миша"));
+        // Exercise per-user volume slider (0..200%) inside profileMenu and QSettings persistence.
+        {
+            bool menuChecked = false;
+            QTimer::singleShot(0, &w, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu)
+                    return;
+                auto* slider = menu->findChild<QSlider*>("peerVolume");
+                auto* mute = menu->findChild<QToolButton*>("peerVolumeMute");
+                auto* percent = menu->findChild<QLabel*>("peerVolumeValue");
+                if (slider && mute && percent && slider->minimum() == 0 && slider->maximum() == 200 &&
+                    slider->value() == 100 && percent->text() == "100%") {
+                    slider->setValue(175);
+                    if (w.media.peerVolume(first.me) == 175 && percent->text() == "175%") {
+                        mute->click();
+                        if (w.media.peerVolume(first.me) == 0 && percent->text() == "0%") {
+                            mute->click();
+                            if (w.media.peerVolume(first.me) == 175 && percent->text() == "175%") {
+                                slider->setValue(145);
+                                menuChecked = (w.media.peerVolume(first.me) == 145);
+                            }
+                        }
+                    }
+                }
+                menu->close();
+            });
+            w.profileMenu(first.me, w.mapToGlobal(QPoint(20, 20)));
+            ASSERT_TRUE(menuChecked) << "Per-user volume slider menu check failed";
+            w.media.clearPeerVolumes();
+            w.loadPeerVolumes();
+            ASSERT_EQ(w.media.peerVolume(first.me), 145) << "Per-user volume did not persist";
+
+            // Set 25%, mute, close menu, reload QSettings, reopen menu and restore 25%.
+            bool mutedInFirstMenu = false;
+            QTimer::singleShot(0, &w, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu)
+                    return;
+                auto* slider = menu->findChild<QSlider*>("peerVolume");
+                auto* mute = menu->findChild<QToolButton*>("peerVolumeMute");
+                if (slider && mute) {
+                    slider->setValue(25);
+                    mute->click();
+                    mutedInFirstMenu = (w.media.peerVolume(first.me) == 0 && slider->value() == 0);
+                }
+                menu->close();
+            });
+            w.profileMenu(first.me, w.mapToGlobal(QPoint(20, 20)));
+            ASSERT_TRUE(mutedInFirstMenu) << "Failed to set 25% and mute in first menu";
+            w.media.clearPeerVolumes();
+            w.lastPeerVolumes.clear();
+            w.loadPeerVolumes();
+            ASSERT_EQ(w.media.peerVolume(first.me), 0);
+            ASSERT_EQ(w.lastPeerVolume(first.me), 25);
+            ASSERT_EQ(w.lastPeerVolume(second.me), 100);
+
+            bool restoredInSecondMenu = false;
+            QTimer::singleShot(0, &w, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu)
+                    return;
+                auto* slider = menu->findChild<QSlider*>("peerVolume");
+                auto* mute = menu->findChild<QToolButton*>("peerVolumeMute");
+                auto* percent = menu->findChild<QLabel*>("peerVolumeValue");
+                if (slider && mute && percent && slider->value() == 0 && percent->text() == "0%") {
+                    mute->click();
+                    restoredInSecondMenu = (w.media.peerVolume(first.me) == 25 && slider->value() == 25 &&
+                                            percent->text() == "25%");
+                }
+                menu->close();
+            });
+            w.profileMenu(first.me, w.mapToGlobal(QPoint(20, 20)));
+            ASSERT_TRUE(restoredInSecondMenu) << "Unmuting in reopened menu did not restore saved 25% volume";
+
+            w.setPeerVolume(first.me, 100);
+            ASSERT_EQ(w.media.peerVolume(first.me), 100);
+            ASSERT_EQ(w.lastPeerVolume(first.me), 100);
+        }
         auto click = [&](Window& host) {
             QPushButton* button = nullptr;
             ASSERT_TRUE(QTest::qWaitFor(

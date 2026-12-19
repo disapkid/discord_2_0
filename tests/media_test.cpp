@@ -5,6 +5,7 @@
 #include <QString>
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
@@ -24,6 +25,125 @@ struct MediaTest {
         multi.d->mix();
         ASSERT_EQ(multi.d->pending.size(), multi.d->outputFormat.bytesForDuration(10000));
         EXPECT_EQ(multi.d->pending.size() % multi.d->outputFormat.bytesPerFrame(), 0);
+    }
+
+    static void voiceGainAndPeerVolume() {
+        // Soft limiter is linear below the knee and bounded for loud inputs.
+        EXPECT_FLOAT_EQ(softLimit(0.5f), 0.5f);
+        EXPECT_FLOAT_EQ(softLimit(-0.75f), -0.75f);
+        EXPECT_GT(softLimit(2.0f), 0.95f);
+        EXPECT_LT(softLimit(2.0f), 1.0f);
+        EXPECT_FLOAT_EQ(softLimit(-2.0f), -softLimit(2.0f));
+        EXPECT_FLOAT_EQ(softLimit(std::numeric_limits<float>::quiet_NaN()), 0.0f);
+
+        auto makePacket = [](int id, float amp) {
+            QByteArray data(4 + packetSize, Qt::Uninitialized);
+            qToLittleEndian<qint32>(id, data.data());
+            for (int i = 0; i < packetSize / 2; ++i) {
+                const float s = amp * std::sin(2 * 3.141592653589793 * 440 * i / rate);
+                qToLittleEndian<qint16>(qint16(std::clamp(s, -1.0f, 1.0f) * 32767), data.data() + 4 + 2 * i);
+            }
+            return data;
+        };
+        auto measureRms = [&](Media& m, int id, float amp) {
+            const auto pkt = makePacket(id, amp);
+            for (int i = 0; i < 3; ++i)
+                m.receiveAudio(pkt);
+            m.d->up = {};
+            m.d->pending.clear();
+            m.d->mix();
+            double sumSq = 0;
+            const int frames = m.d->pending.size() / m.d->outputFormat.bytesPerFrame();
+            for (int i = 0; i < frames; ++i) {
+                const double x = m.d->outputFormat.normalizedSampleValue(
+                    m.d->pending.constData() + i * m.d->outputFormat.bytesPerFrame());
+                EXPECT_LE(std::abs(x), 1.0);
+                sumSq += x * x;
+            }
+            m.removePeer(id);
+            return std::sqrt(sumSq / frames);
+        };
+
+        Media m;
+        m.d->running = true;
+        m.d->outputFormat.setSampleRate(48000);
+        m.d->outputFormat.setChannelCount(2);
+        m.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+        EXPECT_EQ(m.peerVolume(42), 100);
+        m.setPeerVolume(42, -25);
+        EXPECT_EQ(m.peerVolume(42), 0);
+        m.setPeerVolume(42, 350);
+        EXPECT_EQ(m.peerVolume(42), 200);
+        m.setPeerVolume(42, 100);
+        EXPECT_EQ(m.peerVolume(42), 100);
+
+        // Quiet speech (0.08 amplitude) gets the default voiceGain boost cleanly.
+        const double at100 = measureRms(m, 42, 0.08f);
+        const double expected100 = 0.08 * voiceGain / std::sqrt(2.0);
+        EXPECT_NEAR(at100, expected100, 0.015);
+
+        m.setPeerVolume(42, 50);
+        const double at50 = measureRms(m, 42, 0.08f);
+        EXPECT_NEAR(at50, at100 * 0.5, 0.01);
+
+        m.setPeerVolume(42, 200);
+        const double at200 = measureRms(m, 42, 0.08f);
+        EXPECT_NEAR(at200, at100 * 2.0, 0.02);
+
+        // 0% silences audio while still reporting speaking activity on raw PCM.
+        int spoke = 0;
+        QObject::connect(&m, &Media::speaking, [&](int id, bool on) {
+            if (id == 42 && on)
+                ++spoke;
+        });
+        m.setPeerVolume(42, 0);
+        const double at0 = measureRms(m, 42, 0.25f);
+        EXPECT_DOUBLE_EQ(at0, 0.0);
+        EXPECT_EQ(spoke, 1);
+
+        // Loud peer at 200% stays bounded without wraparound.
+        m.setPeerVolume(42, 200);
+        const double loud200 = measureRms(m, 42, 0.60f);
+        EXPECT_GT(loud200, 0.70);
+        EXPECT_LE(loud200, 1.0);
+
+        // Silent KSA1 stream audio must not double-limit loud voice in mono or stereo.
+        const auto loudPkt = makePacket(42, 0.60f);
+        const QByteArray silentKsa =
+            QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, '\0');
+        for (int channels : {1, 2}) {
+            SCOPED_TRACE(channels);
+            auto render = [&](bool withStream) {
+                Media peer;
+                peer.d->running = true;
+                peer.d->outputFormat.setSampleRate(48000);
+                peer.d->outputFormat.setChannelCount(channels);
+                peer.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+                if (withStream) {
+                    peer.setStreamSource(7);
+                    peer.setStreamVolume(100);
+                    for (int i = 0; i < 3; ++i)
+                        peer.receiveAudio(silentKsa);
+                }
+                for (int i = 0; i < 3; ++i)
+                    peer.receiveAudio(loudPkt);
+                peer.d->mix();
+                return peer.d->pending;
+            };
+            const auto plain = render(false);
+            const auto withSilent = render(true);
+            ASSERT_EQ(plain.size(), withSilent.size());
+            EXPECT_EQ(plain, withSilent);
+        }
+
+        // Per-user volume survives peer leave/rejoin and stop(), cleared only explicitly.
+        m.setPeerVolume(42, 150);
+        m.removePeer(42);
+        EXPECT_EQ(m.peerVolume(42), 150);
+        m.stop();
+        EXPECT_EQ(m.peerVolume(42), 150);
+        m.clearPeerVolumes();
+        EXPECT_EQ(m.peerVolume(42), 100);
     }
 
     static void screenSound() {
@@ -532,7 +652,7 @@ struct MediaTest {
                     last = sample > 0;
                 }
                 rms = std::sqrt(rms / hz);
-                ASSERT_TRUE(rms > .37 && rms < .48);
+                ASSERT_TRUE(rms > .65 && rms <= 1.0);
                 ASSERT_TRUE(std::abs(rising - 440) <= 1);
                 b.setDeaf(true);
                 b.receiveAudio(packets[0]);
@@ -630,9 +750,10 @@ TEST(MediaPipeline, VoiceRebuffering) {
     QByteArray tone(packetSize, Qt::Uninitialized);
     for (int i = 0; i < packetSize; i += 2)
         qToLittleEndian<qint16>(8000, tone.data() + i);
+    const float expected = 8000.0f / 32768.0f;
     Talker talker;
     talker.accept(tone.constData(), 0);
-    std::array<int, block> sum{};
+    std::array<float, block> sum{};
     ASSERT_FALSE(talker.mix(sum, 10)); // initial 40 ms prebuffer
     ASSERT_TRUE(talker.mix(sum, 40));  // first 10 ms half
     sum.fill(0);
@@ -641,22 +762,22 @@ TEST(MediaPipeline, VoiceRebuffering) {
     talker.accept(tone.constData(), 51); // arrives on time before next mix
     sum.fill(0);
     ASSERT_TRUE(talker.mix(sum, 60)); // must play immediately without 40 ms dropout
-    EXPECT_EQ(sum.front(), 8000);
-    EXPECT_EQ(sum.back(), 8000);
+    EXPECT_NEAR(sum.front(), expected, 1e-5f);
+    EXPECT_NEAR(sum.back(), expected, 1e-5f);
 
     // Real underrun ramps down smoothly and rebuffers before resuming.
     sum.fill(0);
     ASSERT_TRUE(talker.mix(sum, 70)); // consumes second half
     sum.fill(0);
     ASSERT_FALSE(talker.mix(sum, 80)); // real underrun: queue empty on mix
-    EXPECT_TRUE(!talker.playing && sum[0] > 0 && sum[47] == 0);
+    EXPECT_TRUE(!talker.playing && sum[0] > 0.0f && sum[47] == 0.0f);
     talker.accept(tone.constData(), 85);
     sum.fill(0);
     ASSERT_FALSE(talker.mix(sum, 90)); // waits for 40 ms prebuffer after real stall
     sum.fill(0);
     ASSERT_TRUE(talker.mix(sum, 125)); // resumes with soft fade-in (no hard step)
-    EXPECT_EQ(sum.front(), 0);
-    EXPECT_EQ(sum.back(), 8000);
+    EXPECT_FLOAT_EQ(sum.front(), 0.0f);
+    EXPECT_NEAR(sum.back(), expected, 1e-5f);
 }
 
 TEST(MediaPipeline, StreamRebuffering) {
@@ -682,6 +803,10 @@ TEST(MediaPipeline, MultichannelStreamFrames) {
 
 TEST(MediaPipeline, VoiceAndJpeg) {
     MediaTest::run();
+}
+
+TEST(MediaPipeline, VoiceGainAndPeerVolume) {
+    MediaTest::voiceGainAndPeerVolume();
 }
 
 TEST(MediaPipeline, ScreenAudio) {

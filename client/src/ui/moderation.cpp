@@ -124,10 +124,61 @@ void Window::profileMenu(int id, QPoint pos) {
     const bool promote = other["role"] != "admin";
     const auto origin = net.origin();
     const int account = me;
+    const int initialVolume = media.peerVolume(id);
     QMenu menu(this);
     menu.addAction(roleName(other))->setEnabled(false);
     QAction *dm = nullptr, *role = nullptr, *block = nullptr;
     if (id != me && !banned) {
+        menu.addSeparator();
+        auto* volumeAction = new QWidgetAction(&menu);
+        auto* volumeBox = box();
+        auto* volumeCol = col(volumeBox, 12, 6, 6);
+        auto* header = box();
+        auto* headerRow = row(header, 0, 0, 8);
+        headerRow->addWidget(label("Громкость участника", 12, "#d4d5e0", 600), 1);
+        auto* percent = label(QString("%1%").arg(initialVolume), 12, accent, 650);
+        percent->setObjectName("peerVolumeValue");
+        headerRow->addWidget(percent);
+        volumeCol->addWidget(header);
+        auto* sliderRowBox = box();
+        auto* sliderRow = row(sliderRowBox, 0, 0, 8);
+        auto* muteBtn = tool(initialVolume ? "volume-2" : "headphone-off",
+                             initialVolume ? "Заглушить участника" : "Вернуть громкость",
+                             initialVolume ? weak : red, 24, 15);
+        muteBtn->setObjectName("peerVolumeMute");
+        auto* slider = new QSlider(Qt::Horizontal);
+        slider->setObjectName("peerVolume");
+        slider->setRange(0, 200);
+        slider->setSingleStep(5);
+        slider->setPageStep(10);
+        slider->setMinimumWidth(164);
+        slider->setValue(initialVolume);
+        slider->setAccessibleName("Громкость участника · " + other["name"].toString());
+        sliderRow->addWidget(muteBtn);
+        sliderRow->addWidget(slider, 1);
+        volumeCol->addWidget(sliderRowBox);
+        volumeAction->setDefaultWidget(volumeBox);
+        menu.addAction(volumeAction);
+
+        auto updateControls = [percent, muteBtn](int value) {
+            percent->setText(QString("%1%").arg(value));
+            muteBtn->setIcon(icon(value ? "volume-2" : "headphone-off", value ? weak : red, 15));
+            muteBtn->setToolTip(value ? "Заглушить участника" : "Вернуть громкость");
+        };
+        connect(slider, &QSlider::valueChanged, &menu,
+                [this, id, origin, account, updateControls](int value) {
+                    if (!online || me != account || net.origin() != origin)
+                        return;
+                    setPeerVolume(id, value);
+                    updateControls(value);
+                });
+        connect(muteBtn, &QToolButton::clicked, &menu, [this, id, origin, account, slider] {
+            if (!online || me != account || net.origin() != origin)
+                return;
+            slider->setValue(slider->value() ? 0 : lastPeerVolume(id));
+        });
+
+        menu.addSeparator();
         dm = menu.addAction(icon("message-circle"), "Написать лично");
         if (user(me)["role"] == "owner") {
             menu.addSeparator();
@@ -141,6 +192,8 @@ void Window::profileMenu(int id, QPoint pos) {
                                banned ? "Разблокировать" : "Заблокировать на сервере");
     }
     auto picked = menu.exec(pos);
+    if (online && me == account && net.origin() == origin && media.peerVolume(id) != initialVolume)
+        drawChannels();
     if (!picked || !online || me != account || net.origin() != origin || user(id).isEmpty())
         return;
     if (picked == block)
