@@ -91,6 +91,8 @@ void Window::join(int id) {
 void Window::leave() {
     resetWatch();
     bool wasInCall = room != 0;
+    if (wasInCall && online && !deaf && user(me)["room"].toInt() == room)
+        emit soundRequested(Media::Cue::Leave);
     room = pending = 0;
     muted = deaf = false;
     if (wasInCall && online)

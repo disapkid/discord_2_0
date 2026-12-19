@@ -16,6 +16,9 @@ class Media final : public QObject {
     explicit Media(QObject* parent = nullptr);
     ~Media() override;
 
+    enum class Cue { Join, Leave, Sent };
+    Q_ENUM(Cue)
+    void playCue(Cue cue);
     static bool supportsH264();
     void start();
     bool listeningOnly() const;

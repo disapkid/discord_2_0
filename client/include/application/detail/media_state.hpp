@@ -32,6 +32,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QSettings>
+#include <QSoundEffect>
 #include <QVideoFrame>
 #include <QVideoSink>
 #include <QWindowCapture>
@@ -62,6 +63,7 @@ constexpr int maxPacket = screen::packetLimit;
 constexpr int cameraKind = 1, screenKind = 2;
 
 QAudioFormat audioFormat(const QAudioDevice& device);
+qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizetype periodFrames = 0);
 void appendSample(QByteArray& out, const QAudioFormat& format, float x);
 void appendComponent(QByteArray& out, const QAudioFormat& format, float x);
 struct Resampler {
@@ -112,6 +114,8 @@ struct Talker {
     QByteArray queue;
     qint64 readyAt = 0;
     bool playing = false;
+    bool fadeIn = false;
+    int lastSample = 0;
 
     void accept(const char* pcm, qint64 now);
 
@@ -187,6 +191,8 @@ struct Media::Impl {
     bool joining = false, running = false, muted = false, deaf = false, preview = false;
     QAudioSource* source = nullptr;
     QAudioSink* sink = nullptr;
+    QAudioDevice callOutput;
+    QHash<Cue, QSoundEffect*> cues;
     QPointer<QIODevice> microphone, speakers;
     QAudioFormat inputFormat, outputFormat;
     Resampler down, up, toFilter;

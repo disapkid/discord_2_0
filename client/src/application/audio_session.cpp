@@ -17,6 +17,26 @@ QAudioFormat audioFormat(const QAudioDevice& device) {
     return native;
 }
 
+qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizetype periodFrames) {
+    const qsizetype frameBytes = std::max<qsizetype>(1, format.bytesPerFrame());
+    const qsizetype blockBytes = std::max<qsizetype>(frameBytes, format.bytesForDuration(10000));
+#ifdef Q_OS_LINUX
+    // PipeWire's default quantum on Linux is 1024 frames (~21.3 ms at 48 kHz)
+    // and can grow to 2048 frames. Keep more than two quanta queued so the
+    // realtime audio callback never underruns between 10 ms GUI ticks.
+    qsizetype target = std::max<qsizetype>(blockBytes, format.bytesForDuration(50000));
+#else
+    qsizetype target = std::max<qsizetype>(blockBytes, format.bytesForDuration(20000));
+#endif
+    if (periodFrames > 0)
+        target = std::max(target, periodFrames * frameBytes * 2 + blockBytes);
+    if (capacity > blockBytes)
+        target = std::min(target, std::max(blockBytes, capacity - blockBytes));
+    else if (capacity > 0)
+        target = std::min(target, capacity);
+    return target - target % frameBytes;
+}
+
 // Native Qt devices may use stereo float or integer samples. Only the wire
 // format is fixed. Keep fractional progress across reads, including at 44.1 kHz.
 void appendComponent(QByteArray& out, const QAudioFormat& format, float x) {
@@ -56,7 +76,7 @@ void StreamAudio::accept(const QByteArray& data, qint64 now) {
     if (!source || gain == 0 || data.size() != DesktopAudio::pcmBytes + 8 ||
         qFromLittleEndian<qint32>(data.constData()) != source || QByteArrayView(data).sliced(4, 4) != "KSA1")
         return;
-    if (queue.isEmpty())
+    if (!started && queue.isEmpty())
         playAt = now + 40;
     if (queue.size() >= 10 * half)
         queue = queue.right(4 * half);
@@ -64,43 +84,102 @@ void StreamAudio::accept(const QByteArray& data, qint64 now) {
 }
 
 QByteArray StreamAudio::take(qint64 now) {
-    if (queue.size() < half || (!started && now < playAt && queue.size() < 6 * half))
+    if (queue.size() < half) {
+        started = false;
+        return {};
+    }
+    if (!started && now < playAt && queue.size() < 6 * half)
         return {};
     auto block = queue.left(half);
     queue.remove(0, half);
-    started = !queue.isEmpty();
+    started = true;
     return block;
 }
 
 void Talker::accept(const char* pcm, qint64 now) {
-    if (queue.isEmpty())
+    if (!playing && queue.isEmpty())
         readyAt = now + 40;
     // Never replay seconds of delayed speech after a network stall.
-    if (queue.size() >= 7 * packetSize)
-        queue = queue.right(2 * packetSize);
+    if (queue.size() >= 7 * packetSize) {
+        queue = queue.right(3 * packetSize);
+        fadeIn = true;
+    }
     queue.append(pcm, packetSize);
 }
 
 bool Talker::mix(std::array<int, block>& sum, qint64 now) {
-    if (queue.isEmpty() || (!playing && now < readyAt && queue.size() < 3 * packetSize))
+    constexpr int ramp = 48; // 2 ms at 24 kHz
+    if (queue.isEmpty()) {
+        if (playing) {
+            playing = false;
+            fadeIn = true;
+        }
+        if (lastSample) {
+            for (int i = 0; i < ramp; ++i)
+                sum[i] += lastSample * (ramp - 1 - i) / ramp;
+            lastSample = 0;
+        }
+        return false;
+    }
+    if (!playing && now < readyAt && queue.size() < 3 * packetSize)
         return false;
     qint64 power = 0;
     for (int i = 0; i < block; ++i) {
         int value = qFromLittleEndian<qint16>(queue.constData() + 2 * i);
+        if (fadeIn && i < ramp)
+            value = value * i / ramp;
         power += value * value;
         sum[i] += value;
+        lastSample = value;
     }
+    fadeIn = false;
     queue.remove(0, block * 2);
-    playing = !queue.isEmpty();
+    playing = true;
     return power > block * 600 * 600;
+}
+
+static QAudioDevice playbackDevice() {
+    return preferred("devices/speakers", QMediaDevices::audioOutputs(), QMediaDevices::defaultAudioOutput());
+}
+
+static float playbackVolume() {
+    return qBound(0, QSettings().value("devices/volume", 100).toInt(), 100) / 100.f;
+}
+
+void Media::playCue(Cue cue) {
+    if (d->deaf || !QSettings().value("devices/eventSounds", true).toBool())
+        return;
+    const auto volume = playbackVolume();
+    if (volume == 0)
+        return;
+    const auto output = d->sink ? d->callOutput : playbackDevice();
+    if (output.isNull())
+        return;
+    auto& player = d->cues[cue];
+    if (!player) {
+        player = new QSoundEffect(output, this);
+        switch (cue) {
+        case Cue::Join:
+            player->setSource(QUrl("qrc:/sounds/join.wav"));
+            break;
+        case Cue::Leave:
+            player->setSource(QUrl("qrc:/sounds/leave.wav"));
+            break;
+        case Cue::Sent:
+            player->setSource(QUrl("qrc:/sounds/sent.wav"));
+            break;
+        }
+    } else if (player->audioDevice() != output)
+        player->setAudioDevice(output);
+    player->setVolume(volume);
+    player->play();
 }
 
 void Media::Impl::openAudio() {
     const auto mic = listenOnly ? QAudioDevice{}
                                 : preferred("devices/mic", QMediaDevices::audioInputs(),
                                             QMediaDevices::defaultAudioInput());
-    const auto output =
-        preferred("devices/speakers", QMediaDevices::audioOutputs(), QMediaDevices::defaultAudioOutput());
+    const auto output = playbackDevice();
     if ((!listenOnly && mic.isNull()) || output.isNull()) {
         fail("Проверьте аудиоустройства. В настройках можно выбрать вход без микрофона.");
         return;
@@ -116,13 +195,14 @@ void Media::Impl::openAudio() {
         emit q->error("Не удалось включить шумоподавление.");
     if (!listenOnly)
         source = new QAudioSource(mic, inputFormat, q);
+    callOutput = output;
     sink = new QAudioSink(output, outputFormat, q);
     if (source)
-        source->setBufferSize(inputFormat.bytesForDuration(60000));
-    sink->setBufferSize(outputFormat.bytesForDuration(60000));
+        source->setBufferSize(inputFormat.bytesForDuration(120000));
+    sink->setBufferSize(outputFormat.bytesForDuration(160000));
     if (source)
         microphone = source->start();
-    sink->setVolume(qBound(0, QSettings().value("devices/volume", 100).toInt(), 100) / 100.f);
+    sink->setVolume(playbackVolume());
     speakers = sink->start();
     if (!audioOk()) {
         fail("Не удалось открыть аудиоустройства. Проверьте доступ к микрофону.");
@@ -216,25 +296,42 @@ void Media::Impl::mix() {
             else {
                 appendComponent(pending, outputFormat, x + l);
                 appendComponent(pending, outputFormat, x + r);
+                for (int c = 2; c < outputFormat.channelCount(); ++c)
+                    appendComponent(pending, outputFormat, 0.0f);
             }
         });
     }
 }
 
 void Media::Impl::play() {
-    // Keep roughly two blocks queued, respecting short writes by native devices.
-    for (int i = 0; i < 3; ++i) {
+    const qsizetype frameBytes = std::max<qsizetype>(1, outputFormat.bytesPerFrame());
+    const qsizetype capacity = sink->bufferSize();
+    const qsizetype blockBytes = std::max<qsizetype>(frameBytes, outputFormat.bytesForDuration(10000));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const qsizetype periodFrames = sink->nativePeriodFrameCount();
+#else
+    const qsizetype periodFrames = 0;
+#endif
+    const qsizetype target = playbackTarget(outputFormat, capacity, periodFrames);
+    const int maxSteps = std::clamp(int((target + blockBytes - 1) / blockBytes) + 2, 4, 16);
+    for (int i = 0; i < maxSteps; ++i) {
         const auto free = sink->bytesFree();
-        if (free <= 0)
+        if (free < frameBytes)
             break;
+        const qsizetype queued = capacity > free ? capacity - free : 0;
         if (pending.isEmpty()) {
-            if (sink->bufferSize() - free >= outputFormat.bytesForDuration(20000))
+            if (queued >= target)
                 break;
             mix();
             if (!running)
                 return;
         }
-        auto n = speakers->write(pending.constData(), std::min(free, pending.size()));
+        qsizetype chunk = std::min(free, pending.size());
+        if (chunk >= frameBytes)
+            chunk -= chunk % frameBytes;
+        if (chunk <= 0)
+            break;
+        auto n = speakers->write(pending.constData(), chunk);
         if (n < 0)
             return fail("Не удалось воспроизвести звук. Проверьте наушники.");
         if (!n)

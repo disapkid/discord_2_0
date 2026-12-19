@@ -271,6 +271,7 @@ void MessagePane::State::finish(QString nonce, bool ok) {
         } else if (ok) {
             releaseImage(d.file);
             d = Draft{};
+            emit pane->messageSent(it.key());
         }
         if (it.key() == current()) {
             updateComposer(true);

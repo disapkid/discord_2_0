@@ -99,6 +99,16 @@ void Window::receive(Object event) {
         pane->handle(event);
 }
 
+static QSet<int> roomMembers(const Array& users, int room) {
+    QSet<int> members;
+    for (const auto& value : users) {
+        const auto user = value.toObject();
+        if (user["room"].toInt() == room)
+            members.insert(user["id"].toInt());
+    }
+    return members;
+}
+
 void Window::updatePeople(Array all) {
     const auto old = users;
     users = all;
@@ -109,6 +119,14 @@ void Window::updatePeople(Array all) {
     // Only actual viewers participate in codec negotiation on a watch-aware server.
     if (room) {
         const auto self = user(me);
+        if (!deaf && self["room"].toInt() == room) {
+            const auto before = roomMembers(old, room);
+            const auto after = roomMembers(users, room);
+            if (!(after - before).isEmpty())
+                emit soundRequested(Media::Cue::Join);
+            if (before.contains(me) && !(before - after).isEmpty())
+                emit soundRequested(Media::Cue::Leave);
+        }
         const auto group = screen::negotiate(users, old, self, room, screenWatch);
         const auto viewers = self["screenViewers"].toArray();
         const auto confirmed = group.confirmed;
@@ -177,6 +195,7 @@ void Window::notification(QString title, QString body) {
 }
 
 void Window::connectSignals() {
+    connect(this, &Window::soundRequested, &media, &Media::playCue);
     connect(&media, &Media::chooseScreen, this, &Window::pickSource);
     connect(&net, &Transport::eventReceived, this, &Window::receive);
     connect(&net, &Transport::error, this, &Window::notice);

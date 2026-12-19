@@ -8,4 +8,5 @@ PKGBUILD text eol=lf
 *.ico binary
 *.bmp binary
 *.png binary
+*.wav binary
 vendor/** linguist-vendored

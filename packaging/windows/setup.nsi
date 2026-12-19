@@ -7,7 +7,7 @@ Unicode true
 !include "Win\COM.nsh"
 !include "${PAYLOAD}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Krug"
-!define VERSION "1.1.4"
+!define VERSION "1.1.5"
 Var Updating
 Var Installed
 Var InstalledVersion

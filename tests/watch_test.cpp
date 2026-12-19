@@ -33,6 +33,7 @@ namespace ui {
 struct WatchTest {
     static void run(const QString& url, const QString& invite) {
         Window w, first, second;
+        QSignalSpy cues(&w, &Window::soundRequested);
         w.show();
         auto login = [&](Window& win, QString name) {
             win.net.login(url, name, QUuid::createUuid().toString(), invite);
@@ -52,6 +53,8 @@ struct WatchTest {
             w.grab().save(QDir(qEnvironmentVariable("KRUG_UI_TEST_DIR")).filePath("welcome.png"));
         }
         ASSERT_NO_FATAL_FAILURE(login(w, "Иван"));
+        ASSERT_EQ(cues.size(), 1);
+        EXPECT_EQ(cues.takeFirst().first().value<Media::Cue>(), Media::Cue::Join);
         const auto labels = w.sidebar->findChildren<QLabel*>();
         ASSERT_TRUE(std::any_of(labels.cbegin(), labels.cend(), [](const QLabel* label) {
             return label->isVisible() && label->text() == "Доскорд";
@@ -114,6 +117,10 @@ struct WatchTest {
         ASSERT_NO_FATAL_FAILURE(login(fourth, "Саша"));
         ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == -1; }, 8000))
             << "Fourth participant";
+        ASSERT_EQ(cues.size(), 3);
+        for (const auto& cue : cues)
+            EXPECT_EQ(cue.first().value<Media::Cue>(), Media::Cue::Join);
+        cues.clear();
         if (qEnvironmentVariableIsSet("KRUG_UI_TEST_DIR")) {
             fourth.net.send({{"type", "post"},
                              {"channel", w.current},
@@ -255,8 +262,22 @@ struct WatchTest {
         w.changeBan(target, false);
         ASSERT_TRUE(QTest::qWaitFor([&] { return !w.user(target)["banned"].toBool(); }, 8000)) << "Unban";
         ASSERT_TRUE(fourth.online && !w.user(fourth.me)["banned"].toBool()) << "Fourth user stayed connected";
+        ASSERT_EQ(cues.size(), 1);
+        EXPECT_EQ(cues.takeFirst().first().value<Media::Cue>(), Media::Cue::Leave);
+        w.deafen->click();
         fourth.leave();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == 0; }, 8000));
+        EXPECT_TRUE(cues.isEmpty());
+        w.deafen->click();
+        fourth.pending = -2;
+        MediaTest::enable(fourth.media);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.user(fourth.me)["room"].toInt() == -2; }, 8000));
+        EXPECT_TRUE(cues.isEmpty());
         w.leave();
+        w.leave();
+        ASSERT_EQ(cues.size(), 1);
+        EXPECT_EQ(cues.first().first().value<Media::Cue>(), Media::Cue::Leave);
+        fourth.leave();
         first.leave();
         second.leave();
     }
