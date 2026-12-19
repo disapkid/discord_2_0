@@ -4,12 +4,15 @@
 #include <QObject>
 #include <QString>
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <random>
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
+#include "domain/window_filter.hpp"
 
 struct MediaTest {
     static void downsampledStream() {
@@ -567,6 +570,29 @@ struct MediaTest {
         finish();
         pump();
         ASSERT_TRUE(sent == 3 && announced == 1 && !cast->busy && !m.d->screenWake.isActive());
+        m.stop();
+    }
+
+    static void qtWindowRetainsLastValidFrame() {
+        Media m;
+        m.d->running = true;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        cast->qtWindowCapture = true;
+
+        QImage source(320, 180, QImage::Format_RGB32);
+        source.fill(QColor(40, 180, 90));
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        auto first = cast->currentFrame();
+        ASSERT_TRUE(first.isValid());
+        EXPECT_GT(qGreen(first.toImage().pixel(16, 16)), 150);
+
+        // When a window capture temporarily emits an empty/invalid frame (e.g. minimized),
+        // currentFrame() must hold the last valid frame instead of turning black or failing.
+        cast->sink->setVideoFrame(QVideoFrame{});
+        auto held = cast->currentFrame();
+        ASSERT_TRUE(held.isValid());
+        EXPECT_GT(qGreen(held.toImage().pixel(16, 16)), 150);
         m.stop();
     }
 
@@ -1146,4 +1172,110 @@ TEST(AudioResampler, FragmentedInputPreservesPhaseAndFrameCount) {
 
 TEST(MediaPipeline, ScreenAudioDropsFilterHistoryOnSourceChangeOrMute) {
     MediaTest::streamFilterReset();
+}
+
+TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
+    using screen::picker::WindowCandidate;
+    using screen::picker::isCapturableTitle;
+    using screen::picker::isDesktopWindow;
+    using screen::picker::isPlaceholderTitle;
+
+    auto base = [] {
+        WindowCandidate w;
+        w.title = "Google Chrome";
+        w.className = "Chrome_WidgetWin_1";
+        w.visible = true;
+        w.width = 1280;
+        w.height = 720;
+        return w;
+    };
+
+    EXPECT_TRUE(isDesktopWindow(base()));
+
+    auto minimized = base();
+    minimized.title = "Zapret GUI";
+    minimized.iconic = true;
+    minimized.width = 160;
+    minimized.height = 28;
+    EXPECT_TRUE(isDesktopWindow(minimized));
+
+    auto openUwp = base();
+    openUwp.title = "Параметры";
+    openUwp.className = "ApplicationFrameWindow";
+    EXPECT_TRUE(isDesktopWindow(openUwp));
+
+    auto cloakedUwp = openUwp;
+    cloakedUwp.cloaked = true;
+    EXPECT_FALSE(isDesktopWindow(cloakedUwp));
+
+    auto coreWindow = base();
+    coreWindow.title = "Settings";
+    coreWindow.className = "Windows.UI.Core.CoreWindow";
+    EXPECT_FALSE(isDesktopWindow(coreWindow));
+
+    auto textInput = base();
+    textInput.title = "Microsoft Text Input Application";
+    EXPECT_FALSE(isDesktopWindow(textInput));
+
+    auto progman = base();
+    progman.title = "Program Manager";
+    progman.className = "Progman";
+    progman.shell = true;
+    EXPECT_FALSE(isDesktopWindow(progman));
+
+    auto tool = base();
+    tool.title = "app.skuza.vodka-siw";
+    tool.toolWindow = true;
+    tool.noActivate = true;
+    EXPECT_FALSE(isDesktopWindow(tool));
+
+    auto owned = base();
+    owned.hasOwner = true;
+    EXPECT_FALSE(isDesktopWindow(owned));
+    owned.appWindow = true;
+    EXPECT_TRUE(isDesktopWindow(owned));
+
+    auto tiny = base();
+    tiny.width = 1;
+    tiny.height = 1;
+    EXPECT_FALSE(isDesktopWindow(tiny));
+
+    auto invisible = base();
+    invisible.visible = false;
+    EXPECT_FALSE(isDesktopWindow(invisible));
+
+    auto child = base();
+    child.child = true;
+    EXPECT_FALSE(isDesktopWindow(child));
+
+    EXPECT_TRUE(isPlaceholderTitle("Window 0x30138"));
+    EXPECT_TRUE(isPlaceholderTitle("  window 0x7203fc "));
+    EXPECT_FALSE(isPlaceholderTitle("Window Manager"));
+    EXPECT_FALSE(isCapturableTitle("Window 0x450954"));
+    EXPECT_FALSE(isCapturableTitle("Program Manager"));
+    EXPECT_FALSE(isCapturableTitle("   "));
+    EXPECT_TRUE(isCapturableTitle("Steam"));
+}
+
+TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {
+    using screen::picker::hasNonBlackRgb;
+    using screen::picker::shouldHoldPreviousFrame;
+
+    std::array<std::uint32_t, 16> blackPixels{};
+    blackPixels.fill(0xFF000000u); // opaque black (alpha set, RGB == 0)
+    EXPECT_FALSE(hasNonBlackRgb(blackPixels.data(), 4, 0, 0, 4, 4));
+
+    auto mixed = blackPixels;
+    mixed[0] = 0xFF102030u; // outside crop [1..3, 1..3]
+    EXPECT_FALSE(hasNonBlackRgb(mixed.data(), 4, 1, 1, 2, 2));
+    mixed[5] = 0x00010000u; // inside crop [1..3, 1..3]
+    EXPECT_TRUE(hasNonBlackRgb(mixed.data(), 4, 1, 1, 2, 2));
+
+    EXPECT_TRUE(shouldHoldPreviousFrame(true, true, false, false));
+    EXPECT_TRUE(shouldHoldPreviousFrame(true, true, true, true));
+    EXPECT_FALSE(shouldHoldPreviousFrame(true, true, true, false));
+    EXPECT_FALSE(shouldHoldPreviousFrame(true, false, false, false));
+    EXPECT_FALSE(shouldHoldPreviousFrame(false, true, false, false));
+
+    MediaTest::qtWindowRetainsLastValidFrame();
 }

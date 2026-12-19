@@ -415,6 +415,10 @@ void Media::stopVideo(int kind) {
             cast->native->stop();
             cast->native.reset();
         }
+        if (cast->nativeWindow) {
+            cast->nativeWindow->stop();
+            cast->nativeWindow.reset();
+        }
 #endif
         d->desktop.reset();
         d->screenConfirmed = false;

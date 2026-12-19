@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "ui/messages.hpp"
+#include "ui/detail/source_picker.hpp"
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
@@ -247,4 +248,70 @@ TEST(Messages, HistoryComposerAndRowActions) {
     QTest::qWait(100);
     ASSERT_TRUE(pane.findChildren<QFrame*>("messageRow").size() == 2);
     qInfo() << "MessagePane tests passed";
+}
+
+TEST(SourcePicker, SeparatesScreensAndWindowsWithNumberedScreens) {
+    const QList<ui::PickerScreen> screens{
+        {"Mi Monitor", QSize(2560, 1440)},
+        {"PHL 243V7", QSize(1920, 1080)},
+    };
+    const QStringList windows{"Google Chrome", "Steam"};
+
+    ui::PickerChoice screenChoice;
+    auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                         [&](ui::PickerChoice picked) { screenChoice = picked; });
+    auto* tabs = dialog->findChild<QTabWidget*>("sourceTabs");
+    auto* screenList = dialog->findChild<QListWidget*>("screenList");
+    auto* windowList = dialog->findChild<QListWidget*>("windowList");
+    auto* buttons = dialog->findChild<QDialogButtonBox*>();
+    ASSERT_TRUE(tabs && screenList && windowList && buttons);
+
+    EXPECT_EQ(tabs->count(), 2);
+    EXPECT_EQ(tabs->tabText(0), "Экраны");
+    EXPECT_EQ(tabs->tabText(1), "Окна");
+    EXPECT_EQ(tabs->currentIndex(), 0);
+
+    ASSERT_EQ(screenList->count(), 2);
+    EXPECT_EQ(screenList->item(0)->text(), "Экран 1");
+    EXPECT_EQ(screenList->item(1)->text(), "Экран 2");
+    EXPECT_TRUE(screenList->item(0)->toolTip().contains("2560"));
+
+    ASSERT_EQ(windowList->count(), 2);
+    EXPECT_EQ(windowList->item(0)->text(), "Google Chrome");
+    EXPECT_EQ(windowList->item(1)->text(), "Steam");
+
+    screenList->setCurrentRow(1);
+    dialog->accept();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(screenChoice.accepted);
+    EXPECT_FALSE(screenChoice.isWindow);
+    EXPECT_EQ(screenChoice.index, 1);
+
+    ui::PickerChoice windowChoice;
+    auto* dialog2 = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                          [&](ui::PickerChoice picked) { windowChoice = picked; });
+    auto* tabs2 = dialog2->findChild<QTabWidget*>("sourceTabs");
+    auto* windowList2 = dialog2->findChild<QListWidget*>("windowList");
+    ASSERT_TRUE(tabs2 && windowList2);
+    tabs2->setCurrentIndex(1);
+    windowList2->setCurrentRow(1);
+    dialog2->accept();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(windowChoice.accepted);
+    EXPECT_TRUE(windowChoice.isWindow);
+    EXPECT_EQ(windowChoice.index, 1);
+
+    auto* emptyWindowsDialog = ui::buildSourceDialog(nullptr, screens, {}, 1, {});
+    auto* tabs3 = emptyWindowsDialog->findChild<QTabWidget*>("sourceTabs");
+    auto* buttons3 = emptyWindowsDialog->findChild<QDialogButtonBox*>();
+    ASSERT_TRUE(tabs3 && buttons3);
+    auto* ok3 = buttons3->button(QDialogButtonBox::Ok);
+    ASSERT_TRUE(ok3);
+    EXPECT_TRUE(ok3->isEnabled());
+    tabs3->setCurrentIndex(1);
+    EXPECT_FALSE(ok3->isEnabled());
+    tabs3->setCurrentIndex(0);
+    EXPECT_TRUE(ok3->isEnabled());
+    emptyWindowsDialog->reject();
+    QCoreApplication::processEvents();
 }

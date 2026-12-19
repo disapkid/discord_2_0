@@ -2,18 +2,32 @@
 
 Broadcast::Frame Broadcast::currentFrame() {
 #ifdef Q_OS_WIN
-    if (native) {
+    if (native || nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
         return {{}, latest};
     }
 #endif
-    return {sink->videoFrame(), {}};
+    auto frame = sink->videoFrame();
+    if (qtWindowCapture) {
+        if (frame.isValid())
+            lastWindowFrame = frame;
+        else if (lastWindowFrame.isValid())
+            frame = lastWindowFrame;
+    }
+    return {frame, {}};
 }
 
 void Broadcast::pauseSource(bool paused) {
 #ifdef Q_OS_WIN
     if (native) {
         native->setPaused(paused);
+        if (paused) {
+            std::lock_guard<std::mutex> lock(frameLock);
+            latest = {};
+        }
+    }
+    if (nativeWindow) {
+        nativeWindow->setPaused(paused);
         if (paused) {
             std::lock_guard<std::mutex> lock(frameLock);
             latest = {};
@@ -188,6 +202,52 @@ void Media::startScreen() {
     emit chooseScreen(d->profile);
 }
 
+#ifdef Q_OS_WIN
+void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId) {
+    nativeAuto = true;
+    cast->nativeWindow = std::make_unique<screen::WindowCaptureWin>();
+    cast->nativeWindow->start(
+        windowId,
+        [this, cast](QImage frame) {
+            {
+                std::lock_guard<std::mutex> lock(cast->frameLock);
+                cast->latest = std::move(frame);
+            }
+            ++cast->captured;
+            if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
+                return;
+            QMetaObject::invokeMethod(
+                q,
+                [this, cast] {
+                    cast->wakePosted.store(false);
+                    if (broadcasts.value(screenKind) == cast && cast->nativeWindow && liveMode())
+                        pumpScreen();
+                },
+                Qt::QueuedConnection);
+        },
+        [this, cast](QString message) {
+            QMetaObject::invokeMethod(
+                q,
+                [this, cast, message] {
+                    if (broadcasts.value(screenKind) != cast || !cast->nativeWindow)
+                        return;
+                    q->stopVideo(screenKind);
+                    emit q->error(message);
+                },
+                Qt::QueuedConnection);
+        });
+}
+#endif
+
+QList<Media::NativeWindow> Media::nativeWindows() {
+    QList<NativeWindow> result;
+#ifdef Q_OS_WIN
+    for (const auto& entry : screen::capturableWindowsWin())
+        result.append({entry.title, entry.id});
+#endif
+    return result;
+}
+
 void Media::selectSource(QScreen* display, const QCapturableWindow& window, int quality) {
     auto cast = d->broadcasts.value(screenKind);
     if (!cast || cast->session)
@@ -200,9 +260,28 @@ void Media::selectSource(QScreen* display, const QCapturableWindow& window, int 
     if (display) {
         d->openDisplay(cast, display);
     } else {
+        cast->qtWindowCapture = true;
         auto device = new QWindowCapture(cast->session);
         device->setWindow(window);
         cast->session->setWindowCapture(device);
         d->activate(device, screenKind, cast);
     }
+}
+
+void Media::selectWindow(quintptr nativeId, int quality) {
+    auto cast = d->broadcasts.value(screenKind);
+    if (!cast || cast->session)
+        return;
+#ifdef Q_OS_WIN
+    if (!nativeId)
+        return d->videoError(screenKind);
+    d->profile = screen::validProfile(quality);
+    QSettings().setValue("screen/profile", d->profile);
+    d->createSession(cast);
+    d->openWindow(cast, nativeId);
+#else
+    Q_UNUSED(nativeId)
+    Q_UNUSED(quality)
+    d->videoError(screenKind);
+#endif
 }

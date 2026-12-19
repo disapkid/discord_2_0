@@ -10,6 +10,7 @@
 #include "video/screen_h264.hpp"
 #ifdef Q_OS_WIN
 #include "platform/windows/hdr_capture_win.hpp"
+#include "platform/windows/window_capture_win.hpp"
 
 #include <mutex>
 #endif
@@ -111,9 +112,12 @@ struct Broadcast {
     // Ownership and control stay on the GUI thread. The capture callback replaces
     // one outstanding image instead of queueing a succession of full GPU readbacks.
     std::unique_ptr<screen::HdrCaptureWin> native;
+    std::unique_ptr<screen::WindowCaptureWin> nativeWindow;
     std::mutex frameLock;
     QImage latest;
 #endif
+    QVideoFrame lastWindowFrame;
+    bool qtWindowCapture = false;
     struct Frame {
         QVideoFrame qt;
         QImage native;
@@ -238,6 +242,9 @@ struct Media::Impl {
     void startQtScreen(const std::shared_ptr<Broadcast>& cast, QScreen* display);
 
     void openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* display);
+#ifdef Q_OS_WIN
+    void openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId);
+#endif
 
     void openCamera(const std::shared_ptr<Broadcast>& cast);
 
