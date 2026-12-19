@@ -170,5 +170,21 @@ TEST(Rtc, VoiceCameraSubscribedScreenAndLegacyTransition) {
     EXPECT_EQ(c.voice, left);
     EXPECT_EQ(b.screen, screens);
     EXPECT_EQ(b.desktop, sound);
+
+    // A stationary source can produce a single frame while the new LiveKit
+    // room is still connecting. The subscriber must still see that image.
+    timer.stop();
+    ASSERT_TRUE(b.net.send({{"type", "watch"}, {"id", a.id}}));
+    ASSERT_TRUE(wait([&] {
+        for (const auto& user : a.users) {
+            const auto peer = user.toObject();
+            if (peer["id"].toInt() == a.id)
+                return peer["screenViewers"].toArray().contains(b.id);
+        }
+        return false;
+    }));
+    a.net.sendRtcVideo(2, red);
+    EXPECT_TRUE(wait([&] { return b.screen > screens; }));
+    EXPECT_EQ(c.screen, 0);
 }
 } // namespace

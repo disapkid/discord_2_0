@@ -1,4 +1,5 @@
 #include <livekit/livekit.h>
+#include "network/detail/rtc_video.hpp"
 #include "network/livekit_room.hpp"
 #include "protocol/livekit_runtime.hpp"
 #include <QPointer>
@@ -28,10 +29,6 @@ struct Frames {
         audio.emplace_back(std::move(pcm));
     }
 };
-
-bool validSize(int width, int height) {
-    return width > 0 && height > 0 && width <= 1920 && height <= 1920 && width * height <= 1920 * 1080;
-}
 
 QByteArray playback(const livekit::AudioFrame& frame) {
     constexpr int samples = 480;
@@ -157,14 +154,13 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
                    name == videoName()) {
             livekit::VideoStream::Options options;
             options.capacity = 1;
-            options.format = Pixels::RGBA;
+            options.format = Pixels::I420;
             room.setOnVideoFrameCallback(
                 identity, name,
                 [this, id](const livekit::VideoFrame& frame, std::int64_t) {
-                    const int w = frame.width(), h = frame.height();
-                    if (validSize(w, h) && frame.type() == Pixels::RGBA &&
-                        frame.dataSize() == size_t(w * h * 4))
-                        receive(id, {}, QImage(frame.data(), w, h, w * 4, QImage::Format_RGBA8888).copy());
+                    auto image = rtc::readFrame(frame);
+                    if (!image.isNull())
+                        receive(id, {}, std::move(image));
                 },
                 options);
         }
@@ -201,15 +197,25 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
         std::array<AudioOutput, 2> audio;
         std::shared_ptr<livekit::VideoSource> video;
         std::shared_ptr<livekit::LocalVideoTrack> camera;
+        livekit::VideoFrame frame;
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point startupEnd{}, repeatAt{};
 
         for (;;) {
             QByteArray pcm;
             QImage image;
+            bool repeat = false;
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [this] {
+                const auto ready = [this] {
                     return !owner || disconnected || !outgoing.audio.empty() || !outgoing.video.isNull();
-                });
+                };
+                // A viewer can finish negotiating after the first stationary frame.
+                // Reuse the prepared frame briefly, only in this newly authorized room.
+                if (repeatAt < startupEnd && frame.dataSize())
+                    repeat = !changed.wait_until(lock, repeatAt, ready);
+                else
+                    changed.wait(lock, ready);
                 if (!owner || disconnected)
                     return;
                 if (!outgoing.audio.empty()) {
@@ -249,7 +255,7 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
                     }
                 }
             }
-            if (!image.isNull() && active()) {
+            if ((repeat || !image.isNull()) && active()) {
                 const int w = image.width(), h = image.height();
                 if (!video) {
                     video = std::make_shared<livekit::VideoSource>(w, h);
@@ -260,15 +266,13 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
                     settings.video_encoding = screenOwner ? livekit::VideoEncodingOptions{12000000, 60}
                                                           : livekit::VideoEncodingOptions{1800000, 30};
                     local->publishTrack(camera, settings);
+                    if (screenOwner)
+                        startupEnd = Clock::now() + 1s;
                 }
-                image = image.convertToFormat(QImage::Format_RGBA8888);
-                if (image.isNull())
-                    continue;
-                auto frame = livekit::VideoFrame::create(w, h, Pixels::RGBA);
-                for (int y = 0; y < h; ++y)
-                    std::memcpy(frame.data() + y * w * 4, image.constScanLine(y), size_t(w * 4));
-                if (active())
+                if ((repeat || rtc::prepareFrame(image, frame)) && active()) {
                     video->captureFrame(frame);
+                    repeatAt = Clock::now() + 150ms;
+                }
             }
         }
     }
@@ -314,7 +318,7 @@ void LiveKitRoom::sendAudio(QByteArray pcm) {
 }
 
 void LiveKitRoom::sendVideo(QImage image) {
-    if (!validSize(image.width(), image.height()))
+    if (!rtc::validSize(image.width(), image.height()))
         return;
     std::lock_guard lock(session_->mutex);
     session_->outgoing.video = std::move(image);
