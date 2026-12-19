@@ -216,7 +216,7 @@ void UdpMediaClient::startSockets(const QVector<QHostAddress>& addrs) {
 }
 
 void UdpMediaClient::openCurrentAddress() {
-    if (!configured_ || ports_.isEmpty() || addrIndex_ < 0 || addrIndex_ >= serverAddrs_.size())
+    if (!configured_ || ports_.isEmpty())
         return;
     auto closeSocket = [](QUdpSocket*& s) {
         if (auto* old = std::exchange(s, nullptr)) {
@@ -225,13 +225,21 @@ void UdpMediaClient::openCurrentAddress() {
             old->deleteLater();
         }
     };
-    closeSocket(audioSocket_);
-    closeSocket(videoSocket_);
-    serverAddr_ = serverAddrs_.at(addrIndex_);
-    bindSocket(audioSocket_, Channel::Audio);
-    bindSocket(videoSocket_, Channel::Video);
-    if (!audioSocket_ && !videoSocket_)
+    while (addrIndex_ >= 0 && addrIndex_ < serverAddrs_.size()) {
+        closeSocket(audioSocket_);
+        closeSocket(videoSocket_);
+        serverAddr_ = serverAddrs_.at(addrIndex_);
+        bindSocket(audioSocket_, Channel::Audio);
+        bindSocket(videoSocket_, Channel::Video);
+        if (audioSocket_ || videoSocket_)
+            break;
+        ++addrIndex_;
+    }
+    if (!audioSocket_ && !videoSocket_) {
+        probeTimer_.stop();
+        nackTimer_.stop();
         return;
+    }
     const auto nowMs = clock_.elapsed();
     if (audioSocket_)
         sendProbe(Channel::Audio, nowMs);
@@ -266,6 +274,10 @@ void UdpMediaClient::sendDatagram(Channel channel, std::string_view plaintext) {
 
 void UdpMediaClient::sendProbe(Channel channel, std::int64_t nowMs) {
     auto& st = channel == Channel::Audio ? audio_ : video_;
+    if (!st.ready) {
+        st.serverToken = 0;
+        st.confirmRetries = 0;
+    }
     st.pendingToken = QRandomGenerator::global()->generate();
     st.lastProbeMs = nowMs;
     ++st.totalProbes;
@@ -322,9 +334,12 @@ void UdpMediaClient::probeTick() {
         sendProbe(channel, nowMs);
     };
     const int fullSweep = int(ports_.size()) * 2;
+    const bool audioSwept =
+        !audioSocket_ || (audio_.totalProbes >= fullSweep && nowMs - audio_.lastProbeMs >= 700);
+    const bool videoSwept =
+        !videoSocket_ || (video_.totalProbes >= fullSweep && nowMs - video_.lastProbeMs >= 700);
     if (!audio_.ready && !video_.ready && serverAddrs_.size() > 1 && addrIndex_ + 1 < serverAddrs_.size() &&
-        audio_.totalProbes >= fullSweep && video_.totalProbes >= fullSweep &&
-        nowMs - audio_.lastProbeMs >= 700 && nowMs - video_.lastProbeMs >= 700) {
+        audioSwept && videoSwept) {
         ++addrIndex_;
         audio_.attemptsOnPort = audio_.totalProbes = audio_.confirmRetries = 0;
         video_.attemptsOnPort = video_.totalProbes = video_.confirmRetries = 0;

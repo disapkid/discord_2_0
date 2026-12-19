@@ -502,8 +502,9 @@ std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
     std::vector<NackPacket> requests;
     for (auto it = inFlight.begin(); it != inFlight.end();) {
         auto& slot = it->second;
-        const std::int64_t ttl = (slot.flags & flagKey) ? 220 : 110;
-        if (nowMs - slot.firstMs > ttl) {
+        const std::int64_t idleTtl = (slot.flags & flagKey) ? 220 : 120;
+        constexpr std::int64_t maxTtl = 1000;
+        if (nowMs - slot.lastMs > idleTtl || nowMs - slot.firstMs > maxTtl) {
             dropSlot(it++);
             continue;
         }

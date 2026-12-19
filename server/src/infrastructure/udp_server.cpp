@@ -240,7 +240,6 @@ struct ActiveVideoTx {
     socklen_t addrLen = 0;
     int sender = 0;
     int kind = 0;
-    std::uint64_t baseCounter = 0;
     std::uint32_t callId = 0;
     std::uint32_t msgId = 0;
     std::uint8_t flags = 0;
@@ -263,6 +262,7 @@ struct UdpSession {
     ChatQueue audioOut;
     VideoQueue videoOut;
     std::optional<ActiveVideoTx> activeVideo;
+    std::chrono::steady_clock::time_point nextVideoTx{};
     RetransmitCache videoCache;
     std::deque<ControlItem> probeOut;
     std::deque<ControlItem> nackOut;
@@ -272,11 +272,6 @@ struct UdpSession {
     UdpSession(const UdpSession&) = delete;
     UdpSession& operator=(const UdpSession&) = delete;
     ~UdpSession() { crypto_wipe(key.data(), key.size()); }
-
-    bool hasWork() const {
-        return !probeOut.empty() || !nackOut.empty() || !audioOut.empty() || activeVideo.has_value() ||
-               !videoOut.empty();
-    }
 
     void pushProbe(Channel ch, int fd, const sockaddr_storage& addr, socklen_t len, std::string plaintext) {
         if (fd < 0 || !len || plaintext.empty())
@@ -463,6 +458,7 @@ struct UdpServer::Impl {
                         s.videoWasAlive = false;
                         s.videoReassembler.clear();
                         s.activeVideo.reset();
+                        s.nextVideoTx = {};
                         s.videoOut.discard(0, 0);
                         s.videoCache.clear();
                         videoLost = true;
@@ -539,6 +535,7 @@ struct UdpServer::Impl {
                 if (!s.videoEp.alive(nowMs)) {
                     s.videoReassembler.clear();
                     s.activeVideo.reset();
+                    s.nextVideoTx = {};
                     if (s.videoWasAlive) {
                         s.videoWasAlive = false;
                         s.videoOut.discard(0, 0);
@@ -610,16 +607,32 @@ struct UdpServer::Impl {
         }
     }
 
-    bool anyWorkLocked() const {
+    bool anyReadyWorkLocked(std::chrono::steady_clock::time_point now) const {
         for (const auto& [id, ptr] : sessions) {
             (void)id;
-            if (ptr->hasWork())
+            const auto& s = *ptr;
+            if (!s.probeOut.empty() || !s.nackOut.empty() || !s.audioOut.empty())
+                return true;
+            if ((s.activeVideo.has_value() || !s.videoOut.empty()) && now >= s.nextVideoTx)
                 return true;
         }
         return false;
     }
 
-    TxTask takeNextLocked(std::int64_t nowMs) {
+    std::optional<std::chrono::steady_clock::time_point> nextVideoWakeLocked() const {
+        std::optional<std::chrono::steady_clock::time_point> earliest;
+        for (const auto& [id, ptr] : sessions) {
+            (void)id;
+            const auto& s = *ptr;
+            if (!s.activeVideo.has_value() && s.videoOut.empty())
+                continue;
+            if (!earliest || s.nextVideoTx < *earliest)
+                earliest = s.nextVideoTx;
+        }
+        return earliest;
+    }
+
+    TxTask takeNextLocked(std::chrono::steady_clock::time_point now, std::int64_t nowMs) {
         if (order.empty())
             return {};
         const std::size_t count = order.size();
@@ -711,8 +724,11 @@ struct UdpServer::Impl {
             auto& s = *it->second;
             if (!s.activeVideo.has_value() && s.videoOut.empty())
                 continue;
+            if (now < s.nextVideoTx)
+                continue;
             if (!s.downlinkCallId || !s.videoEp.alive(nowMs)) {
                 s.activeVideo.reset();
+                s.nextVideoTx = {};
                 s.videoOut.discard(0, 0);
                 continue;
             }
@@ -747,8 +763,6 @@ struct UdpServer::Impl {
                 av.streamKind = streamKind;
                 av.fragCount = frags;
                 av.nextIndex = 0;
-                av.baseCounter = s.videoTxCounter;
-                s.videoTxCounter += frags;
                 if (flags & flagNackable)
                     s.videoCache.store(av.callId, av.msgId, flags, streamKind, pkt, nowMs);
                 av.payload = std::move(pkt);
@@ -775,10 +789,15 @@ struct UdpServer::Impl {
             task.fragCount = av.fragCount;
             task.startIndex = start;
             task.batchCount = batch;
-            task.baseCounter = av.baseCounter;
+            task.baseCounter = s.videoTxCounter;
+            s.videoTxCounter += batch;
             task.video = av.payload;
-            if (av.nextIndex >= av.fragCount)
+            if (av.nextIndex >= av.fragCount) {
                 s.activeVideo.reset();
+                s.nextVideoTx = {};
+            } else {
+                s.nextVideoTx = now + std::chrono::microseconds(500);
+            }
             txCursor = (idx + 1) % count;
             return task;
         }
@@ -790,10 +809,26 @@ struct UdpServer::Impl {
             TxTask task;
             {
                 std::unique_lock lock(mutex);
-                txCv.wait(lock, [&] { return stopped || anyWorkLocked(); });
-                if (stopped)
-                    return;
-                task = takeNextLocked(monotonicMs());
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (stopped)
+                        return;
+                    if (anyReadyWorkLocked(now)) {
+                        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               now.time_since_epoch())
+                                               .count();
+                        task = takeNextLocked(now, nowMs);
+                        break;
+                    }
+                    if (const auto wake = nextVideoWakeLocked()) {
+                        txCv.wait_until(lock, *wake);
+                    } else {
+                        txCv.wait(lock, [&] {
+                            return stopped || anyReadyWorkLocked(std::chrono::steady_clock::now()) ||
+                                   nextVideoWakeLocked().has_value();
+                        });
+                    }
+                }
             }
             if (task.kind == TxTask::Kind::None)
                 continue;
@@ -810,12 +845,12 @@ struct UdpServer::Impl {
                     sendRaw(task.fd, task.addr, task.addrLen, datagram);
                 }
             } else if (task.kind == TxTask::Kind::Video && task.video) {
-                const auto end = static_cast<std::uint16_t>(task.startIndex + task.batchCount);
-                for (std::uint16_t i = task.startIndex; i < end; ++i) {
-                    const auto plain = buildFragment(task.callId, task.msgId, task.flags, task.streamKind, i,
-                                                     task.fragCount, *task.video);
+                for (std::uint16_t k = 0; k < task.batchCount; ++k) {
+                    const auto fragIdx = static_cast<std::uint16_t>(task.startIndex + k);
+                    const auto plain = buildFragment(task.callId, task.msgId, task.flags, task.streamKind,
+                                                     fragIdx, task.fragCount, *task.video);
                     auto datagram = sealDatagram(Channel::Video, Direction::ServerToClient, task.id,
-                                                 task.baseCounter + i, task.key, plain);
+                                                 task.baseCounter + k, task.key, plain);
                     sendRaw(task.fd, task.addr, task.addrLen, datagram);
                 }
             }
@@ -884,6 +919,7 @@ void UdpServer::resetCall(std::uint64_t udpId) {
     while (!s.audioOut.empty())
         s.audioOut.pop();
     s.activeVideo.reset();
+    s.nextVideoTx = {};
     s.videoOut.discard(0, 0);
     s.videoCache.clear();
 }
@@ -924,8 +960,10 @@ void UdpServer::discardVideo(std::uint64_t udpId, int sender, int kind) {
         auto& s = *it->second;
         s.videoOut.discard(sender, kind);
         if (s.activeVideo.has_value() && (!sender || s.activeVideo->sender == sender) &&
-            (!kind || s.activeVideo->kind == kind))
+            (!kind || s.activeVideo->kind == kind)) {
             s.activeVideo.reset();
+            s.nextVideoTx = {};
+        }
         if (!sender && !kind)
             s.videoCache.clear();
     }

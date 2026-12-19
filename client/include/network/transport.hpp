@@ -68,6 +68,7 @@ class Transport : public QObject {
     int desiredRoom_ = 0;
     int confirmedRoom_ = 0;
     quint32 confirmedCallId_ = 0;
+    quint32 blockedCallId_ = 0;
 
     QString settingsKey() const;
     QNetworkRequest request(const QString& path, bool authenticated = true) const;

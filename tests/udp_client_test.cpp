@@ -267,8 +267,11 @@ TEST(UdpClient, WaitsForServerAckConfirmationBeforeBecomingReady) {
     ASSERT_TRUE(decodeHex(udpKeyHex.toStdString(), key.data(), key.size()));
 
     std::uint64_t serverVideoCounter = 1;
-    constexpr std::uint32_t videoServerToken = 0x2468ace0u;
-    bool gotVideoAck = false;
+    constexpr std::uint32_t staleToken = 0x13579bdfu;
+    constexpr std::uint32_t freshToken = 0x2468ace0u;
+    int videoPings = 0;
+    bool gotStaleAck = false;
+    bool gotFreshAck = false;
     QHostAddress clientAddr;
     quint16 clientPort = 0;
 
@@ -283,15 +286,20 @@ TEST(UdpClient, WaitsForServerAckConfirmationBeforeBecomingReady) {
             const auto type = static_cast<PacketType>(plain[0]);
             if (type == PacketType::Ping) {
                 if (const auto probe = parseProbe(plain, PacketType::Ping)) {
+                    ++videoPings;
+                    const auto tok = videoPings == 1 ? staleToken : freshToken;
                     server.writeDatagram(sealServer(Channel::Video, udpId, serverVideoCounter++, key,
-                                                    buildPong(probe->clientToken, videoServerToken)),
+                                                    buildPong(probe->clientToken, tok)),
                                          dgram.senderAddress(), quint16(dgram.senderPort()));
                 }
             } else if (type == PacketType::Ack) {
-                if (const auto token = parseAck(plain); token && *token == videoServerToken) {
-                    gotVideoAck = true;
+                if (const auto token = parseAck(plain)) {
                     clientAddr = dgram.senderAddress();
                     clientPort = quint16(dgram.senderPort());
+                    if (*token == staleToken)
+                        gotStaleAck = true;
+                    else if (*token == freshToken)
+                        gotFreshAck = true;
                 }
             }
         }
@@ -299,14 +307,50 @@ TEST(UdpClient, WaitsForServerAckConfirmationBeforeBecomingReady) {
 
     UdpMediaClient client;
     client.configure(QStringLiteral("127.0.0.1"), {port}, udpIdHex, udpKeyHex);
-    ASSERT_TRUE(waitUntil([&] { return gotVideoAck; }, 3000));
+    ASSERT_TRUE(waitUntil([&] { return gotStaleAck; }, 3000));
     // Client must NOT report videoReady until the server confirms Ack back.
     EXPECT_FALSE(client.videoReady());
 
+    // Wait for client to exhaust Ack retries and send a second Ping, then deliver a late Ack for the
+    // superseded token — it must NOT mark videoReady.
+    ASSERT_TRUE(waitUntil([&] { return gotFreshAck; }, 4000));
     server.writeDatagram(
-        sealServer(Channel::Video, udpId, serverVideoCounter++, key, buildAck(videoServerToken)), clientAddr,
+        sealServer(Channel::Video, udpId, serverVideoCounter++, key, buildAck(staleToken)), clientAddr,
+        clientPort);
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(client.videoReady());
+
+    server.writeDatagram(
+        sealServer(Channel::Video, udpId, serverVideoCounter++, key, buildAck(freshToken)), clientAddr,
         clientPort);
     ASSERT_TRUE(waitUntil([&] { return client.videoReady(); }, 2000));
+}
+
+TEST(UdpClient, ReassemblesLargeSlowJpegWithPeriodicCollectNacks) {
+    std::string jpeg(396445, '\0');
+    for (std::size_t i = 0; i < jpeg.size(); ++i)
+        jpeg[i] = static_cast<char>((i * 23 + 5) & 0xff);
+    const auto count = fragmentCountFor(jpeg.size());
+    ASSERT_EQ(count, 348u);
+
+    Reassembler rx;
+    std::optional<AssembledMessage> done;
+    std::int64_t nextTick = 1010;
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::int64_t nowMs = 1000 + i;
+        const auto chunk = buildFragment(5, 200, 0, streamScreen, i, count, jpeg);
+        const auto view = parseFragment(chunk);
+        ASSERT_TRUE(view.has_value());
+        done = rx.push(*view, nowMs);
+        while (nextTick <= nowMs) {
+            EXPECT_TRUE(rx.collectNacks(nextTick).empty());
+            nextTick += 10;
+        }
+    }
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->callId, 5u);
+    EXPECT_EQ(done->msgId, 200u);
+    EXPECT_EQ(done->payload, jpeg);
 }
 
 } // namespace

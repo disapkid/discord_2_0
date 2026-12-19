@@ -240,4 +240,65 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
     EXPECT_TRUE(mixedStreams.collectNacks(5003).empty());
 }
 
+TEST(UdpMedia, ReassemblesLargeSlowJpegWhileTimingOutIdleAndOverlongFrames) {
+    // 396,445-byte JPEG (348 fragments) streamed continuously over ~348 ms (~9 Mbps) with collectNacks
+    // ticked every 10 ms must assemble completely instead of expiring at 110 ms from firstMs.
+    std::string jpeg(396445, '\0');
+    for (std::size_t i = 0; i < jpeg.size(); ++i)
+        jpeg[i] = static_cast<char>((i * 29 + 13) & 0xff);
+    const auto count = fragmentCountFor(jpeg.size());
+    ASSERT_EQ(count, 348u);
+
+    Reassembler rx;
+    std::optional<AssembledMessage> done;
+    std::int64_t nextTick = 1010;
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::int64_t nowMs = 1000 + i; // ~1 ms/fragment -> 347 ms total
+        const auto chunk = buildFragment(3, 100, 0, streamScreen, i, count, jpeg);
+        const auto view = parseFragment(chunk);
+        ASSERT_TRUE(view.has_value());
+        done = rx.push(*view, nowMs);
+        while (nextTick <= nowMs) {
+            EXPECT_TRUE(rx.collectNacks(nextTick).empty());
+            nextTick += 10;
+        }
+    }
+    ASSERT_TRUE(done.has_value());
+    EXPECT_EQ(done->callId, 3u);
+    EXPECT_EQ(done->msgId, 100u);
+    EXPECT_EQ(done->payload, jpeg);
+
+    // An idle incomplete JPEG with no new fragments must still be evicted after idleTtl.
+    const std::string stalled(5000, 'x');
+    const auto stalledCount = fragmentCountFor(stalled.size());
+    EXPECT_FALSE(
+        rx.push(*parseFragment(buildFragment(3, 101, 0, streamScreen, 0, stalledCount, stalled)), 2000)
+            .has_value());
+    EXPECT_TRUE(rx.collectNacks(2150).empty()); // evicted (> 120 ms idle)
+    for (std::uint16_t i = 1; i < stalledCount; ++i) {
+        EXPECT_FALSE(
+            rx.push(*parseFragment(buildFragment(3, 101, 0, streamScreen, i, stalledCount, stalled)), 2160)
+                .has_value());
+    }
+
+    // Even with continuous trickled fragments, a frame exceeding maxTtl (1000 ms) must be evicted.
+    const std::string trickle(30000, 't');
+    const auto trickleCount = fragmentCountFor(trickle.size());
+    ASSERT_GT(trickleCount, 15u);
+    for (std::uint16_t i = 0; i < 12; ++i) {
+        const std::int64_t t = 3000 + std::int64_t(i) * 100;
+        EXPECT_FALSE(
+            rx.push(*parseFragment(buildFragment(3, 102, 0, streamScreen, i, trickleCount, trickle)), t)
+                .has_value());
+        EXPECT_TRUE(rx.collectNacks(t).empty());
+    }
+    // After t=4100 (firstMs=3000 -> elapsed > 1000 ms), slot was dropped; pushing remaining fragments won't complete.
+    std::optional<AssembledMessage> trickleDone;
+    for (std::uint16_t i = 12; i < trickleCount; ++i) {
+        trickleDone =
+            rx.push(*parseFragment(buildFragment(3, 102, 0, streamScreen, i, trickleCount, trickle)), 4110);
+    }
+    EXPECT_FALSE(trickleDone.has_value());
+}
+
 } // namespace

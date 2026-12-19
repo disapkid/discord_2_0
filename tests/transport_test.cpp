@@ -183,6 +183,15 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
         return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
                a.client.udpCallId() != firstCallId;
     })) << "UDP callId did not rotate across room switch" << (a.error + b.error).toStdString();
+    // Rapid leave + rejoin to the same room before the intermediate leave reply arrives must keep
+    // outgoing audio and camera working without needing an extra voice command.
+    const auto switchedCallId = a.client.udpCallId();
+    const QJsonObject leaveVoice{{"type", "voice"}, {"active", false}};
+    ASSERT_TRUE(a.client.send(leaveVoice) && a.client.send(join)) << "Rapid rejoin not queued";
+    ASSERT_TRUE(wait([&] {
+        return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
+               a.client.udpCallId() != switchedCallId;
+    })) << "UDP callId did not recover after rapid leave+rejoin" << (a.error + b.error).toStdString();
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());
@@ -249,6 +258,13 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     a.client.sendVideo(desktopAfterReconnect);
     ASSERT_TRUE(wait([&] { return b.video == sender + desktopAfterReconnect; }))
         << "UDP screen delivery after /video WS reconnect" << (a.error + b.error).toStdString();
+    // Large (>256-fragment) non-predicted JPEG screen frame must assemble end-to-end over UDP.
+    QByteArray bigJpeg(396445, 'j');
+    bigJpeg[0] = screenKind;
+    b.video.clear();
+    a.client.sendVideo(bigJpeg);
+    ASSERT_TRUE(wait([&] { return b.video == sender + bigJpeg; }))
+        << "Large UDP JPEG screen delivery" << (a.error + b.error).toStdString();
     const QByteArray stereo = QByteArray("KSA1", 4) + QByteArray(3840, 's');
     b.audio.clear();
     a.client.sendAudio(stereo);
