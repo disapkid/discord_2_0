@@ -208,6 +208,24 @@ void Media::setStreamVolume(int percent) {
         d->stream.clear();
 }
 
+void Media::setPeerVolume(int id, int percent) {
+    if (id <= 0)
+        return;
+    percent = std::clamp(percent, 0, 200);
+    if (percent == 100)
+        d->peerVolumes.remove(id);
+    else
+        d->peerVolumes[id] = percent;
+}
+
+int Media::peerVolume(int id) const {
+    return d->peerVolumes.value(id, 100);
+}
+
+void Media::clearPeerVolumes() {
+    d->peerVolumes.clear();
+}
+
 void Media::receiveVideo(const QByteArray& data) {
     if (!d->running || data.size() < 7 || data.size() > maxPacket + 4)
         return;

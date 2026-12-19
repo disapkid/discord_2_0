@@ -59,11 +59,13 @@ template <class T> T preferred(const QString& key, const QList<T>& devices, T fa
 constexpr int rate = 24000;
 constexpr int block = rate / 100;         // 10 ms in mono samples
 constexpr int packetSize = block * 2 * 2; // 20 ms of signed 16-bit LE PCM
+constexpr float voiceGain = 3.0f;         // +9.5 dB default voice boost before soft limiting
 constexpr int maxPacket = screen::packetLimit;
 constexpr int cameraKind = 1, screenKind = 2;
 
 QAudioFormat audioFormat(const QAudioDevice& device);
 qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizetype periodFrames = 0);
+float softLimit(float x);
 void appendSample(QByteArray& out, const QAudioFormat& format, float x);
 void appendComponent(QByteArray& out, const QAudioFormat& format, float x);
 struct Resampler {
@@ -119,7 +121,7 @@ struct Talker {
 
     void accept(const char* pcm, qint64 now);
 
-    bool mix(std::array<int, block>& sum, qint64 now);
+    bool mix(std::array<float, block>& sum, qint64 now, float gain = 1.0f);
 };
 
 QSize videoLimit(int kind);
@@ -201,6 +203,7 @@ struct Media::Impl {
     std::unique_ptr<DesktopAudio> desktop;
     QByteArray raw, packet, pending;
     QHash<int, Talker> talkers;
+    QHash<int, int> peerVolumes;
     QHash<int, qint64> speakingUntil;
     QHash<int, std::shared_ptr<Broadcast>> broadcasts;
     QHash<quint64, std::shared_ptr<Viewer>> viewers;

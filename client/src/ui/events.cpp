@@ -21,6 +21,7 @@ void Window::receive(Object event) {
         if (!pane)
             buildChat();
         me = event["me"].toInt();
+        loadPeerVolumes();
         screenWatch = event["screenWatch"].toBool();
         screenAudio = event["screenAudio"].toBool();
         QSettings().setValue("lastServer", net.origin());
@@ -207,6 +208,7 @@ void Window::connectSignals() {
     connect(&net, &Transport::signedOut, this, [this] {
         online = mediaReady = false;
         leave();
+        media.clearPeerVolumes();
         current = me = 0;
         channels = users = Array{};
         ring = 0;

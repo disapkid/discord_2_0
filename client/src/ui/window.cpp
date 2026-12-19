@@ -60,6 +60,41 @@ QString Window::readKey(int id) const {
            "/" + QString::number(me) + "/" + QString::number(id);
 }
 
+QString Window::peerVolumeGroup() const {
+    return "peerVolume/" +
+           QString::fromLatin1(
+               QCryptographicHash::hash(net.origin().toUtf8(), QCryptographicHash::Sha256).toHex()) +
+           "/" + QString::number(me);
+}
+
+void Window::loadPeerVolumes() {
+    media.clearPeerVolumes();
+    if (!online || !me || net.origin().isEmpty())
+        return;
+    QSettings settings;
+    settings.beginGroup(peerVolumeGroup());
+    for (const auto& key : settings.childKeys()) {
+        bool ok = false;
+        const int id = key.toInt(&ok);
+        if (ok && id > 0 && id != me)
+            media.setPeerVolume(id, settings.value(key, 100).toInt());
+    }
+    settings.endGroup();
+}
+
+void Window::setPeerVolume(int id, int percent) {
+    if (!online || !me || net.origin().isEmpty() || id <= 0 || id == me)
+        return;
+    percent = std::clamp(percent, 0, 200);
+    media.setPeerVolume(id, percent);
+    QSettings settings;
+    const QString key = peerVolumeGroup() + "/" + QString::number(id);
+    if (percent == 100)
+        settings.remove(key);
+    else
+        settings.setValue(key, percent);
+}
+
 void Window::notice(QString text) {
     if (pages->currentIndex() == 0) {
         warning->setText(text);
@@ -110,9 +145,9 @@ Window::Window() {
             #watchBar {background:#191920;}
             #systemSound {font-size:12px; color:#d5e8e5; spacing:6px; padding:3px 0;}
             #systemSound:disabled {color:#839490;}
-            #streamVolume::groove:horizontal {height:4px; background:#494855; border-radius:2px;}
-            #streamVolume::sub-page:horizontal {background:#ad9bff; border-radius:2px;}
-            #streamVolume::handle:horizontal {background:#e2dbff; width:12px; margin:-4px 0; border-radius:6px;}
+            #streamVolume::groove:horizontal,#peerVolume::groove:horizontal {height:4px; background:#494855; border-radius:2px;}
+            #streamVolume::sub-page:horizontal,#peerVolume::sub-page:horizontal {background:#ad9bff; border-radius:2px;}
+            #streamVolume::handle:horizontal,#peerVolume::handle:horizontal {background:#e2dbff; width:12px; margin:-4px 0; border-radius:6px;}
             #watchStream,#leaveStream,#stopWatching {border:none; border-radius:7px; padding:0 7px; font-weight:600; font-size:12px;}
             #watchStream {background:#ab3453; color:white;}
             #watchStream:hover {background:#c43b5f;}

@@ -61,6 +61,40 @@ struct WatchTest {
         })) << "Sidebar must show the application name";
         ASSERT_NO_FATAL_FAILURE(login(first, "Катя"));
         ASSERT_NO_FATAL_FAILURE(login(second, "Миша"));
+        // Exercise per-user volume slider (0..200%) inside profileMenu and QSettings persistence.
+        {
+            bool menuChecked = false;
+            QTimer::singleShot(0, &w, [&] {
+                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                if (!menu)
+                    return;
+                auto* slider = menu->findChild<QSlider*>("peerVolume");
+                auto* mute = menu->findChild<QToolButton*>("peerVolumeMute");
+                auto* percent = menu->findChild<QLabel*>("peerVolumeValue");
+                if (slider && mute && percent && slider->minimum() == 0 && slider->maximum() == 200 &&
+                    slider->value() == 100 && percent->text() == "100%") {
+                    slider->setValue(175);
+                    if (w.media.peerVolume(first.me) == 175 && percent->text() == "175%") {
+                        mute->click();
+                        if (w.media.peerVolume(first.me) == 0 && percent->text() == "0%") {
+                            mute->click();
+                            if (w.media.peerVolume(first.me) == 175 && percent->text() == "175%") {
+                                slider->setValue(145);
+                                menuChecked = (w.media.peerVolume(first.me) == 145);
+                            }
+                        }
+                    }
+                }
+                menu->close();
+            });
+            w.profileMenu(first.me, w.mapToGlobal(QPoint(20, 20)));
+            ASSERT_TRUE(menuChecked) << "Per-user volume slider menu check failed";
+            w.media.clearPeerVolumes();
+            w.loadPeerVolumes();
+            ASSERT_EQ(w.media.peerVolume(first.me), 145) << "Per-user volume did not persist";
+            w.setPeerVolume(first.me, 100);
+            ASSERT_EQ(w.media.peerVolume(first.me), 100);
+        }
         auto click = [&](Window& host) {
             QPushButton* button = nullptr;
             ASSERT_TRUE(QTest::qWaitFor(
