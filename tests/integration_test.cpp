@@ -1232,6 +1232,109 @@ TEST_F(LiveKit, OnlyCurrentSubscribersReceiveScreenGrants) {
     EXPECT_FALSE(refresh(a).at("rtc").contains("publish"));
 }
 
+TEST_F(LiveKit, ScreenH264RequiresPublisherAndEveryCurrentSubscriber) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), c(server, server.auth("Пётр"));
+    for (auto* p : {&a, &b, &c})
+        ASSERT_NO_FATAL_FAILURE(p->attach());
+    voice(a, -1, {{"screen", true}, {"screenVP8", true}, {"screenH264", true}, {"rtcH264", true}});
+    voice(b, -1, {{"rtcH264", true}});
+    voice(c, -1, {{"screenVP8", true}, {"screenH264", true}});
+    b.watch(a, {b.id});
+    const auto old = refresh(a).at("rtc");
+    EXPECT_FALSE(old.at("call").contains("h264"));
+    EXPECT_EQ(old.at("publish").at("h264"), false);
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("h264"), false);
+
+    voice(a, -1, {{"screen", true}, {"rtcH264Send", true}});
+    const auto first = refresh(a).at("rtc").at("publish");
+    ASSERT_EQ(first.at("h264"), true);
+    EXPECT_NE(first.at("name"), old.at("publish").at("name"));
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("h264"), true);
+    c.watch(a, {b.id, c.id});
+    const auto mixed = refresh(a).at("rtc").at("publish");
+    EXPECT_NE(mixed.at("name"), first.at("name"));
+    EXPECT_EQ(mixed.at("h264"), false);
+    for (auto* viewer : {&b, &c}) {
+        const auto watch = refresh(*viewer).at("rtc").at("watch");
+        EXPECT_EQ(watch.at("name"), mixed.at("name"));
+        EXPECT_EQ(watch.at("h264"), false);
+    }
+    b.send("rtcScreenFallback", {{"name", mixed.at("name")}});
+    b.history();
+    c.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array({b.id})}});
+    b.send("rtcScreenFallback", {{"name", first.at("name")}});
+    const auto current = refresh(b).at("rtc");
+    EXPECT_EQ(current.at("watch").at("h264"), true);
+    EXPECT_NE(current.at("watch").at("name"), first.at("name"));
+    EXPECT_EQ(current.at("call").at("name"), old.at("call").at("name"));
+}
+
+TEST_F(LiveKit, ScreenFallbackFromCurrentViewerOnlyRotatesTheAffectedScreen) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег")), c(server, server.auth("Пётр"));
+    for (auto* p : {&a, &b, &c}) {
+        ASSERT_NO_FATAL_FAILURE(p->attach());
+        voice(*p, -1, {{"screen", true}, {"rtcH264", true}, {"rtcH264Send", true}});
+    }
+    a.watch(b, {a.id});
+    b.watch(a, {b.id});
+    const auto before = refresh(a).at("rtc");
+    const auto screen = before.at("publish").at("name").get<string>();
+    ASSERT_EQ(before.at("publish").at("h264"), true);
+    ASSERT_EQ(before.at("watch").at("h264"), true);
+    c.send("rtcScreenFallback", {{"name", screen}});
+    c.history();
+    b.reject("rtcScreenFallback", {{"name", 42}});
+    b.send("rtcScreenFallback", {{"name", before.at("call").at("name")}});
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("name"), screen);
+    EXPECT_EQ(refresh(a).at("rtc").at("publish").at("name"), screen);
+
+    b.send("rtcScreenFallback", {{"name", screen}});
+    const auto host = a.wait("users").at("rtc");
+    const auto viewer = b.wait("users").at("rtc");
+    const auto replacement = host.at("publish").at("name");
+    EXPECT_NE(replacement, screen);
+    EXPECT_EQ(host.at("publish").at("h264"), false);
+    EXPECT_EQ(viewer.at("watch").at("name"), replacement);
+    EXPECT_EQ(viewer.at("watch").at("h264"), false);
+    EXPECT_EQ(grant(a, host.at("publish")).at("canPublish"), true);
+    EXPECT_EQ(grant(b, viewer.at("watch")).at("canPublish"), false);
+    EXPECT_EQ(host.at("call").at("name"), before.at("call").at("name"));
+    EXPECT_EQ(viewer.at("call").at("name"), before.at("call").at("name"));
+    EXPECT_EQ(host.at("watch").at("name"), before.at("watch").at("name"));
+    EXPECT_EQ(viewer.at("publish").at("name"), before.at("watch").at("name"));
+    EXPECT_EQ(viewer.at("publish").at("h264"), true);
+    ASSERT_NO_FATAL_FAILURE(expectDelete(screen));
+    b.send("rtcScreenFallback", {{"name", screen}});
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("name"), replacement);
+}
+
+TEST_F(LiveKit, PublisherScreenFallbackLastsUntilScreenStops) {
+    Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег"));
+    ASSERT_NO_FATAL_FAILURE(a.attach());
+    ASSERT_NO_FATAL_FAILURE(b.attach());
+    const Json publishing{{"screen", true}, {"rtcH264Send", true}};
+    voice(a, -1, publishing);
+    voice(b, -1, {{"rtcH264", true}});
+    b.watch(a, {b.id});
+    const auto first = refresh(a).at("rtc").at("publish");
+    ASSERT_EQ(first.at("h264"), true);
+    a.send("rtcScreenFallback", {{"name", first.at("name")}});
+    const auto fallback = a.wait("users").at("rtc").at("publish");
+    EXPECT_EQ(fallback.at("h264"), false);
+    EXPECT_NE(first.at("name"), fallback.at("name"));
+    b.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array()}});
+    voice(a, -1, publishing);
+    b.watch(a, {b.id});
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("h264"), false);
+    voice(a, -1, {{"rtcH264", true}});
+    EXPECT_FALSE(refresh(b).at("rtc").contains("watch"));
+    voice(a, -1, publishing);
+    b.watch(a, {b.id});
+    EXPECT_EQ(refresh(b).at("rtc").at("watch").at("h264"), true);
+}
+
 TEST_F(LiveKit, LegacyAndDeafUseWebSocketWithoutDuplicateMedia) {
     Peer a(server, server.auth("Ирина")), b(server, server.auth("Олег"));
     const string mic(960, 'a');

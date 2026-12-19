@@ -15,7 +15,8 @@ struct Peer {
     // lock before either peer leaves a room or its sockets are destroyed.
     Peer* watching = nullptr;
     domain::Call call;
-    bool rtc = false;
+    bool rtc = false, rtcH264 = false, rtcH264Send = false;
+    bool rtcScreenFailed = false;
     std::string rtcId;
     domain::Rate chat, audio, screenAudioFrames, cameraFrames, screenFrames;
     void send(const Json& json);

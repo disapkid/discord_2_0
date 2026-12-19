@@ -27,21 +27,23 @@ void Hub::updateRtcRooms(const Peer* selfUpdate) {
         const auto* host = p->watching;
         if (!host || !p->call.canWatch(host->call) || !p->videoReady() || !host->videoReady())
             continue;
-        auto& grants = next[{room, host->id}].grants;
-        grants.try_emplace(p->videoKey);
-        auto& publisher = grants[host->videoKey];
+        auto& screen = next[{room, host->id}];
+        screen.grants.try_emplace(p->videoKey);
+        auto& publisher = screen.grants[host->videoKey];
         if (publisher.empty()) {
+            screen.h264 = host->rtcH264Send && !host->rtcScreenFailed;
             publisher.push_back("screen_share");
             if (host->call.canPublish(Stream::ScreenAudio))
                 publisher.push_back("screen_share_audio");
         }
+        screen.h264 = screen.h264 && p->rtcH264;
     }
 
     // A voluntary microphone or camera toggle can keep the other peers connected.
     // Never relax the membership check or reuse a screen grant after a change.
     for (auto& [key, room] : next) {
         const auto old = rtcRooms.find(key);
-        if (old != rtcRooms.end()) {
+        if (old != rtcRooms.end() && old->second.h264 == room.h264) {
             const auto& before = old->second.grants;
             const bool call = key.second == 0;
             const auto same = [&](const auto& a, const auto& b) {
@@ -60,6 +62,23 @@ void Hub::updateRtcRooms(const Peer* selfUpdate) {
             rtcControl->retire(room.name);
     }
     rtcRooms.swap(next);
+}
+
+void Hub::rtcScreenFallback(Peer& peer, const std::string& name) {
+    if (!peer.rtc || !peer.videoReady() || name.empty())
+        return;
+    // A publisher may also watch another screen. Bind feedback to the exact
+    // connection and room generation, including after a subscription change.
+    for (auto* host : {&peer, peer.watching}) {
+        if (!host || !host->videoReady() || !peer.call.canWatch(host->call))
+            continue;
+        const auto it = rtcRooms.find({peer.call.room, host->id});
+        if (it == rtcRooms.end() || !it->second.h264 || it->second.name != name ||
+            !it->second.grants.count(peer.videoKey))
+            continue;
+        host->rtcScreenFailed = true;
+        return usersChanged();
+    }
 }
 
 void Hub::sendUsers(Peer& viewer) {
@@ -84,6 +103,8 @@ void Hub::sendUsers(Peer& viewer) {
                 {"token", rtcControl->issue(info.name, viewer.id, host != viewer.id, grant->second, now())}};
             if (!host)
                 rtc[field]["sources"] = grant->second;
+            else
+                rtc[field]["h264"] = info.h264;
             if (host && host != viewer.id)
                 rtc[field]["host"] = host;
         };

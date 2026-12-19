@@ -61,6 +61,8 @@ void Hub::dispatch(Peer& p, const Json& cmd) {
         return changeVoice(p, cmd);
     if (type == "rtcRefresh")
         return sendUsers(p);
+    if (type == "rtcScreenFallback")
+        return rtcScreenFallback(p, text(cmd, "name"));
     if (type == "rtcFallback") {
         if (p.call.room && !p.rtcId.empty() && text(cmd, "rtcId") == p.rtcId) {
             if (!p.rtc)

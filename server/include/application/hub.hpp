@@ -53,6 +53,7 @@ class Hub {
     struct RtcRoom {
         std::string name;
         std::map<std::string, RtcControl::Sources> grants;
+        bool h264 = false;
     };
     // Indexed by (call, screen host). Host zero denotes microphones and cameras.
     std::map<std::pair<int, int>, RtcRoom> rtcRooms;
@@ -63,6 +64,7 @@ class Hub {
     void check(int user, int channel);
     Json presence(const Peer& viewer);
     void updateRtcRooms(const Peer* selfUpdate);
+    void rtcScreenFallback(Peer& peer, const std::string& name);
     void sendUsers(Peer& viewer);
     void usersChanged(const Peer* selfUpdate = nullptr);
     void channelsChanged(int channel = 0, Peer* initiator = nullptr);

@@ -21,6 +21,7 @@ void Hub::stopScreenAudio(Peer& sender) {
 }
 
 void Hub::clearAudience(Peer& sender) {
+    sender.rtcScreenFailed = false;
     stopScreenAudio(sender);
     for (auto* p : peers)
         if (p->watching == &sender)
@@ -112,6 +113,8 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
     const bool screenH264 = screenVP8 && cmd.value("screenH264", false);
     const bool screenAudio = cmd.value("screenAudio", false) && room && screen && !deaf && p.videoReady();
     const bool rtc = rtcControl && cmd.value("rtc", false);
+    const bool rtcH264 = rtc && cmd.value("rtcH264", false);
+    const bool rtcH264Send = rtc && cmd.value("rtcH264Send", false);
     const auto rtcId = rtcControl ? protocol::text(cmd, "rtcId") : std::string{};
     if (rtcId.size() > 36 ||
         rtcId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
@@ -140,6 +143,8 @@ void Hub::changeVoice(Peer& p, const Json& cmd) {
     }
     p.call.room = room;
     p.rtc = rtc;
+    p.rtcH264 = rtcH264;
+    p.rtcH264Send = rtcH264Send;
     p.rtcId = rtcId;
     p.call.deaf = room && deaf;
     p.call.muted = room && (muted || deaf);
