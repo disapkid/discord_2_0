@@ -83,6 +83,26 @@ TEST_F(Signing, SignatureCoversExactVersionAndFileDigests) {
     EXPECT_NE(run(verify), 0);
 }
 
+TEST_F(Signing, BetaKeepsStableManifestAndNumericPackageName) {
+    const auto beta = release / "krug-update-beta.json";
+    auto signBeta = [&](const std::string& number) {
+        return run({KRUG_PYTHON, script, "--key", key, "--version", version, "--dir", release,
+                    "--beta", number});
+    };
+    ASSERT_EQ(signBeta("1"), 0) << read(root / "process.log");
+    const auto raw = read(beta);
+    const auto payload = Json::parse(decode(Json::parse(raw).at("payload")));
+    EXPECT_EQ(payload.at("version"), "1.1.2-beta.1");
+    for (const auto& name : names)
+        EXPECT_EQ(payload.at("files").at(name).at("sha256"), identity::digest(read(release / name)));
+    for (auto invalid : {"", "0", "01", "1.2", "../1", "１"}) {
+        SCOPED_TRACE(invalid);
+        EXPECT_NE(signBeta(invalid), 0);
+        EXPECT_EQ(read(beta), raw);
+    }
+    EXPECT_EQ(read(manifest), "previous");
+}
+
 TEST_F(Signing, InvalidVersionsNeverReplacePreviousManifest) {
     for (auto v : {"", "1.1", "v1.1.2", "1.01.2", "1.1.2.0", "1.1.2-rc", "1.1.2\n", "1.1.２",
                    "2147483648.1.2", "../1.1.2"}) {

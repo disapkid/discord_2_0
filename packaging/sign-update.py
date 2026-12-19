@@ -33,9 +33,11 @@ def describe(path):
     return {"size": before.st_size, "sha256": sha.hexdigest()}
 
 
-def sign(key, version, directory):
+def sign(key, version, directory, beta=None):
     if not VERSION.fullmatch(version) or any(int(part) > 2147483647 for part in version.split(".")):
         raise ValueError("Укажите версию из трёх чисел без ведущих нулей, например 1.1.2")
+    if beta is not None and not re.fullmatch(r"[1-9][0-9]*", beta):
+        raise ValueError("Укажите положительный номер бета-версии без ведущих нулей")
     directory = directory.resolve(strict=True)
     if not directory.is_dir():
         raise ValueError("Укажите каталог готовых установщиков")
@@ -52,14 +54,15 @@ def sign(key, version, directory):
 
     names = ("Krug-Windows-Setup.exe", "Krug-macOS.pkg", f"krug-desktop-{version}-1-x86_64.pkg.tar.zst")
     files = {name: describe(directory / name) for name in names}
-    payload = json.dumps({"app": "chat.krug.desktop", "version": version, "files": files},
+    release = f"{version}-beta.{beta}" if beta else version
+    payload = json.dumps({"app": "chat.krug.desktop", "version": release, "files": files},
                          separators=(",", ":"), sort_keys=True).encode("utf-8")
     public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
     # SubjectPublicKeyInfo with id-Ed25519 (1.3.101.112) and a 32-byte public key.
     if len(public) != 44 or public[:12] != bytes.fromhex("302a300506032b6570032100"):
         raise ValueError("Нужен ключ Ed25519")
 
-    target = directory / "krug-update.json"
+    target = directory / ("krug-update-beta.json" if beta else "krug-update.json")
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         # OpenSSL 3 needs a seekable input for one-shot Ed25519 signing.
         source = Path(tmp) / "payload"
@@ -81,9 +84,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--beta", help="Номер бета-версии для отдельного манифеста")
     parser.add_argument("--dir", type=Path, required=True)
     args = parser.parse_args()
     try:
-        print(sign(args.key, args.version, args.dir))
+        print(sign(args.key, args.version, args.dir, args.beta))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
