@@ -10,11 +10,10 @@ int main(int argc, char** argv) {
 #ifdef Q_OS_LINUX
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM") && !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"))
         qputenv("QT_QPA_PLATFORM", "wayland;xcb");
-#endif
-    QApplication app(argc, argv);
-#ifdef Q_OS_LINUX
+    // Qt can contact the desktop portal during QApplication construction.
     QGuiApplication::setDesktopFileName("chat.krug.Krug");
 #endif
+    QApplication app(argc, argv);
     app.setOrganizationName("Krug");
     app.setApplicationName("Krug");
     app.setApplicationVersion(krugVersion);
