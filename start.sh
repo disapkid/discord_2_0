@@ -57,7 +57,7 @@ esac
 
 saved_udp=$(setting KRUG_UDP_PORTS)
 udp_ports=${KRUG_UDP_PORTS:-${saved_udp:-8788-8795}}
-udp_ports=$(printf '%s' "$udp_ports" | sed 's/^[ \t]*//;s/[ \t]*$//')
+udp_ports=$(printf '%s' "$udp_ports" | sed 's/^[[:blank:]]*//;s/[[:blank:]]*$//')
 [ -n "$udp_ports" ] || fail 'В KRUG_UDP_PORTS укажите до 16 UDP-портов от 1024 до 65535 (например 8788-8795 или 8788,8790) либо off.'
 udp_yaml=""
 case "$udp_ports" in

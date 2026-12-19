@@ -185,7 +185,7 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
     for (std::uint16_t i = 0; i < audioCount; ++i) {
         if (i == 1)
             continue;
-        auto f = buildFragment(7, 11, flagScreenAudio, streamScreenAudio, i, audioCount, audio);
+        auto f = buildFragment(8, 11, flagScreenAudio, streamScreenAudio, i, audioCount, audio);
         EXPECT_FALSE(rx.push(*parseFragment(f), 2000).has_value());
     }
     EXPECT_TRUE(rx.collectNacks(2050).empty());
@@ -194,10 +194,10 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
     // Keyframe completion evicts older incomplete deltas of the same stream.
     const std::string delta(3000, 'd');
     const auto deltaCount = fragmentCountFor(delta.size());
-    auto d0 = buildFragment(7, 20, flagNackable, streamScreen, 0, deltaCount, delta);
+    auto d0 = buildFragment(8, 20, flagNackable, streamScreen, 0, deltaCount, delta);
     EXPECT_FALSE(rx.push(*parseFragment(d0), 3000).has_value());
     const std::string key(500, 'k');
-    auto k0 = buildFragment(7, 21, flagNackable | flagKey, streamScreen, 0, 1, key);
+    auto k0 = buildFragment(8, 21, flagNackable | flagKey, streamScreen, 0, 1, key);
     auto keyDone = rx.push(*parseFragment(k0), 3005);
     ASSERT_TRUE(keyDone.has_value());
     EXPECT_EQ(keyDone->payload, key);
