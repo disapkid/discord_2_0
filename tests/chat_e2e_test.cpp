@@ -1,8 +1,11 @@
 #include "ui/window.hpp"
 #include "application/media.hpp"
+#include "app/version.hpp"
 #include <gtest/gtest.h>
 #include <QApplication>
+#include <QDialog>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -10,6 +13,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBrowser>
+#include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <QUuid>
 #include <memory>
@@ -89,5 +94,45 @@ TEST(Chat, InviteRegisterDeliverAndReloadHistory) {
     ASSERT_NO_FATAL_FAILURE(selectChannel(*sender, "общий"));
     ASSERT_TRUE(QTest::qWaitFor([&] { return hasMessage(*sender, text); }, 8000));
     EXPECT_EQ(senderCues.size(), 1);
+}
+
+TEST(Chat, UpdateDialogFromLoginAndSettings) {
+    std::unique_ptr<QWidget> window(createWindow());
+    window->show();
+    auto* panel = window->findChild<QDialog*>("updates");
+    ASSERT_TRUE(panel && !panel->isVisible());
+    auto* check = panel->findChild<QPushButton*>("checkUpdates");
+    ASSERT_TRUE(check);
+    QPushButton* link = nullptr;
+    for (auto* button : window->findChildren<QPushButton*>())
+        if (button->isVisible() && button->text().contains(krugVersion) &&
+            button->text().contains("Обновления"))
+            link = button;
+    ASSERT_TRUE(link);
+    QTest::mouseClick(link, Qt::LeftButton);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return check->isVisible() && check->isEnabled(); }));
+    panel->reject();
+
+    ASSERT_NO_FATAL_FAILURE(registerUser(*window, "Вера"));
+    QToolButton* settings = nullptr;
+    for (auto* button : window->findChildren<QToolButton*>())
+        if (button->isVisible() && button->accessibleName() == "Настройки")
+            settings = button;
+    ASSERT_TRUE(settings);
+    // Select the action inside the nested event loop of QMenu::exec().
+    QTimer::singleShot(0, window.get(), [&] {
+        auto* menu = window->findChild<QMenu*>();
+        ASSERT_TRUE(menu);
+        for (auto* item : menu->actions()) {
+            if (item->text() == "Обновления Доскорда") {
+                QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(item).center());
+                break;
+            }
+        }
+        if (menu->isVisible())
+            menu->close();
+    });
+    QTest::mouseClick(settings, Qt::LeftButton);
+    EXPECT_TRUE(QTest::qWaitFor([&] { return check->isVisible() && check->isEnabled(); }));
 }
 } // namespace

@@ -1,4 +1,4 @@
-Third-party components in Doscord (Krug) 1.1.5
+Third-party components in Doscord (Krug) 1.2.0
 
 The desktop program dynamically links Qt 6.8.3 (macOS, Windows) or the
 system Qt 6 libraries (Arch). Qt modules include Core, Gui, Widgets, Network,
@@ -26,7 +26,7 @@ for changes to HTTP request headers and WebSocket fragmentation.
 The server uses cpp-httplib 0.72.0 for outgoing LiveKit requests
 and nlohmann/json 3.12.0 for the application protocol, both MIT.
 Source and notices are under vendor/ in the companion source archive.
-The Mac local server uses OpenSSL 4.1.0 (OpenSSL.txt) and SQLite 3.54.0
+The Mac local server uses OpenSSL 4.1.0 (OpenSSL.txt) and SQLite 3.54.1
 (public domain, https://sqlite.org/). Linux builds use system libraries.
 
 Screen sharing uses libvpx (VP8) and libyuv. Windows and macOS binaries
@@ -49,6 +49,10 @@ https://monocypher.org/download/monocypher-4.0.3.tar.gz
 Audio conversion links to FFmpeg shared libraries libswresample and libavutil.
 Optional H.264 encoding and decoding use libavcodec (see FFmpeg above).
 Arch uses the system FFmpeg packages.
+On Windows the client additionally uses the shared FFmpeg 9.1 libraries
+from vcpkg (avcodec, avutil and swresample). Source code is available at
+https://github.com/FFmpeg/FFmpeg/tree/n9.1 and the build recipe at
+https://github.com/microsoft/vcpkg/tree/master/ports/ffmpeg .
 The Windows build uses the NVENC API header from nv-codec-headers
 n12.1.14.0 (MIT license, see NVENC.txt and vendor/nvcodec/nvEncodeAPI.h).
 https://github.com/FFmpeg/nv-codec-headers/tree/n12.1.14.0

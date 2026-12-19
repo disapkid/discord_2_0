@@ -1,2 +1,2 @@
 #pragma once
-inline constexpr char krugVersion[] = "1.1.5";
+inline constexpr char krugVersion[] = "1.2.0";

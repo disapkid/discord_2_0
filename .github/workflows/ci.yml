@@ -110,6 +110,12 @@ jobs:
           runuser -u builder -- bash -c 'cd "$1/packaging/arch" && makepkg --noconfirm' _ "$src"
           cp "$src"/packaging/arch/*.pkg.tar.zst packaging/arch/
           bash packaging/arch/bundle.sh dist
+          tar -xzf dist/Krug-Arch-Setup.tar.gz -C "$src"
+          # The packaged GUI must stay alive until we stop the smoke test.
+          result=0
+          runuser -u builder -- env QT_QPA_PLATFORM=offscreen timeout 4s \
+            "$src/Krug-Arch-Setup/portable/krug-desktop" || result=$?
+          test "$result" -eq 124
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: payload-arch
@@ -169,7 +175,20 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=OFF -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON -DCMAKE_PREFIX_PATH="%KRUG_PREFIX%" || exit /b 1
           cmake --build build || exit /b 1
           cmake --build build --target messages_test h264_test || exit /b 1
-          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
+          ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml || exit /b 1
+          if "%GITHUB_EVENT_NAME%"=="workflow_dispatch" (
+            choco install nsis --version=3.12.0 --yes --no-progress || exit /b 1
+            pwsh -NoProfile -File .github\scripts\windows-package.ps1 || exit /b 1
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: windows-installers
+          path: |
+            dist/Krug-Windows-Setup.exe
+            dist/Krug-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
