@@ -37,6 +37,19 @@ qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizety
     return target - target % frameBytes;
 }
 
+float softLimit(float x) {
+    if (!std::isfinite(x))
+        return 0.0f;
+    // Transparent below the knee; smoothly compresses louder peaks toward +-1
+    // so default voice boost and 200% per-user gain avoid harsh clipping.
+    constexpr float knee = 0.75f;
+    const float ax = std::abs(x);
+    if (ax <= knee)
+        return x;
+    const float limited = knee + (1.0f - knee) * std::tanh((ax - knee) / (1.0f - knee));
+    return std::copysign(limited, x);
+}
+
 // Native Qt devices may use stereo float or integer samples. Only the wire
 // format is fixed. Keep fractional progress across reads, including at 44.1 kHz.
 void appendComponent(QByteArray& out, const QAudioFormat& format, float x) {
@@ -107,7 +120,7 @@ void Talker::accept(const char* pcm, qint64 now) {
     queue.append(pcm, packetSize);
 }
 
-bool Talker::mix(std::array<int, block>& sum, qint64 now) {
+bool Talker::mix(std::array<float, block>& sum, qint64 now, float gain) {
     constexpr int ramp = 48; // 2 ms at 24 kHz
     if (queue.isEmpty()) {
         if (playing) {
@@ -116,7 +129,7 @@ bool Talker::mix(std::array<int, block>& sum, qint64 now) {
         }
         if (lastSample) {
             for (int i = 0; i < ramp; ++i)
-                sum[i] += lastSample * (ramp - 1 - i) / ramp;
+                sum[i] += (lastSample / 32768.0f) * gain * float(ramp - 1 - i) / ramp;
             lastSample = 0;
         }
         return false;
@@ -129,7 +142,7 @@ bool Talker::mix(std::array<int, block>& sum, qint64 now) {
         if (fadeIn && i < ramp)
             value = value * i / ramp;
         power += value * value;
-        sum[i] += value;
+        sum[i] += (value / 32768.0f) * gain;
         lastSample = value;
     }
     fadeIn = false;
@@ -235,19 +248,21 @@ void Media::Impl::collect() {
 }
 
 void Media::Impl::mix() {
-    std::array<int, block> samples{};
+    std::array<float, block> samples{};
     const auto now = clock.elapsed();
     QList<int> loud;
-    for (auto it = talkers.begin(); it != talkers.end(); ++it)
-        if (it->mix(samples, now))
+    for (auto it = talkers.begin(); it != talkers.end(); ++it) {
+        const float gain = voiceGain * (peerVolumes.value(it.key(), 100) / 100.0f);
+        if (it->mix(samples, now, gain))
             loud.append(it.key());
+    }
     for (int id : loud)
         mark(id);
     pending.reserve(outputFormat.bytesForDuration(11000));
     const auto audio = stream.take(now);
     int index = 0;
-    for (int value : samples) {
-        up.push(std::clamp(value / 32768.0f, -1.0f, 1.0f), rate, outputFormat.sampleRate(), [&](float x) {
+    for (float value : samples) {
+        up.push(softLimit(value), rate, outputFormat.sampleRate(), [&](float x) {
             if (audio.isEmpty())
                 return appendSample(pending, outputFormat, x);
             const int at = std::min(479, index++ * 48000 / outputFormat.sampleRate());
@@ -255,10 +270,10 @@ void Media::Impl::mix() {
             const float l = stream.gain * qFromLittleEndian<qint16>(pair) / 32768.f;
             const float r = stream.gain * qFromLittleEndian<qint16>(pair + 2) / 32768.f;
             if (outputFormat.channelCount() == 1)
-                appendSample(pending, outputFormat, x + (l + r) * .5f);
+                appendSample(pending, outputFormat, softLimit(x + (l + r) * .5f));
             else {
-                appendComponent(pending, outputFormat, x + l);
-                appendComponent(pending, outputFormat, x + r);
+                appendComponent(pending, outputFormat, softLimit(x + l));
+                appendComponent(pending, outputFormat, softLimit(x + r));
                 for (int c = 2; c < outputFormat.channelCount(); ++c)
                     appendComponent(pending, outputFormat, 0.0f);
             }

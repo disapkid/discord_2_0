@@ -54,6 +54,9 @@ class Window : public QWidget {
     void readChannels(const Object& event);
     bool admin() const;
     QString readKey(int id) const;
+    QString peerVolumeGroup() const;
+    void loadPeerVolumes();
+    void setPeerVolume(int id, int percent);
     void notice(QString text);
     void setMode(bool signup);
     QWidget* loginPage();

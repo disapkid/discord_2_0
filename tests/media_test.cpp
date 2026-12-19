@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QString>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
@@ -17,65 +18,73 @@ struct MediaTest {
         const qsizetype frame = stereo.bytesPerFrame();
         const qsizetype capacity = stereo.bytesForDuration(160000);
         const qsizetype defaultTarget = playbackTarget(stereo, capacity, 0);
-        assert(defaultTarget % frame == 0);
+        ASSERT_EQ(defaultTarget % frame, 0);
 #ifdef Q_OS_LINUX
         // Default Linux target must exceed two 1024-frame PipeWire quanta (~42.7 ms).
-        assert(defaultTarget >= 2 * 1024 * frame);
+        ASSERT_GE(defaultTarget, 2 * 1024 * frame);
 #else
-        assert(defaultTarget >= stereo.bytesForDuration(20000));
+        ASSERT_GE(defaultTarget, stereo.bytesForDuration(20000));
 #endif
         const qsizetype q1024 = playbackTarget(stereo, capacity, 1024);
-        assert(q1024 % frame == 0 && q1024 >= 2 * 1024 * frame + stereo.bytesForDuration(10000));
+        ASSERT_EQ(q1024 % frame, 0);
+        ASSERT_GE(q1024, 2 * 1024 * frame + stereo.bytesForDuration(10000));
         const qsizetype q2048 = playbackTarget(stereo, capacity, 2048);
-        assert(q2048 % frame == 0 && q2048 >= 2 * 2048 * frame + stereo.bytesForDuration(10000) &&
-               q2048 <= capacity - stereo.bytesForDuration(10000));
+        ASSERT_EQ(q2048 % frame, 0);
+        ASSERT_GE(q2048, 2 * 2048 * frame + stereo.bytesForDuration(10000));
+        ASSERT_LE(q2048, capacity - stereo.bytesForDuration(10000));
         const qsizetype tiny = playbackTarget(stereo, stereo.bytesForDuration(15000), 1024);
-        assert(tiny % frame == 0 && tiny <= stereo.bytesForDuration(15000));
+        ASSERT_EQ(tiny % frame, 0);
+        ASSERT_LE(tiny, stereo.bytesForDuration(15000));
 
         // On-time packet arrival right after draining the last block must not
         // trigger a false 40 ms silence rebuffer.
         QByteArray tone(packetSize, Qt::Uninitialized);
         for (int i = 0; i < packetSize; i += 2)
             qToLittleEndian<qint16>(8000, tone.data() + i);
+        const float expected = 8000.0f / 32768.0f;
         Talker talker;
         talker.accept(tone.constData(), 0);
-        std::array<int, block> sum{};
-        assert(!talker.mix(sum, 10)); // initial 40 ms prebuffer
-        assert(talker.mix(sum, 40));  // first 10 ms half
+        std::array<float, block> sum{};
+        ASSERT_FALSE(talker.mix(sum, 10)); // initial 40 ms prebuffer
+        ASSERT_TRUE(talker.mix(sum, 40));  // first 10 ms half
         sum.fill(0);
-        assert(talker.mix(sum, 50)); // second 10 ms half empties queue, stays playing
-        assert(talker.queue.isEmpty() && talker.playing);
+        ASSERT_TRUE(talker.mix(sum, 50)); // second 10 ms half empties queue, stays playing
+        ASSERT_TRUE(talker.queue.isEmpty() && talker.playing);
         talker.accept(tone.constData(), 51); // arrives on time before next mix
         sum.fill(0);
-        assert(talker.mix(sum, 60)); // must play immediately without 40 ms dropout
-        assert(sum[0] == 8000 && sum[block - 1] == 8000);
+        ASSERT_TRUE(talker.mix(sum, 60)); // must play immediately without 40 ms dropout
+        EXPECT_NEAR(sum[0], expected, 1e-5f);
+        EXPECT_NEAR(sum[block - 1], expected, 1e-5f);
 
         // Real underrun ramps down smoothly and rebuffers before resuming.
         sum.fill(0);
-        assert(talker.mix(sum, 70)); // consumes second half
+        ASSERT_TRUE(talker.mix(sum, 70)); // consumes second half
         sum.fill(0);
-        assert(!talker.mix(sum, 80)); // real underrun: queue empty on mix
-        assert(!talker.playing && sum[0] > 0 && sum[47] == 0);
+        ASSERT_FALSE(talker.mix(sum, 80)); // real underrun: queue empty on mix
+        ASSERT_FALSE(talker.playing);
+        EXPECT_GT(sum[0], 0.0f);
+        EXPECT_FLOAT_EQ(sum[47], 0.0f);
         talker.accept(tone.constData(), 85);
         sum.fill(0);
-        assert(!talker.mix(sum, 90)); // waits for 40 ms prebuffer after real stall
+        ASSERT_FALSE(talker.mix(sum, 90)); // waits for 40 ms prebuffer after real stall
         sum.fill(0);
-        assert(talker.mix(sum, 125)); // resumes with soft fade-in (no hard step)
-        assert(sum[0] == 0 && sum[block - 1] == 8000);
+        ASSERT_TRUE(talker.mix(sum, 125)); // resumes with soft fade-in (no hard step)
+        EXPECT_FLOAT_EQ(sum[0], 0.0f);
+        EXPECT_NEAR(sum[block - 1], expected, 1e-5f);
 
         // StreamAudio also must not stall when a packet arrives right after emptying.
         StreamAudio sa;
         sa.source = 7;
         QByteArray ksa = QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, 1);
         sa.accept(ksa, 0);
-        assert(sa.take(10).isEmpty());
-        assert(sa.take(40).size() == StreamAudio::half);
-        assert(sa.take(50).size() == StreamAudio::half);
-        assert(sa.queue.isEmpty() && sa.started);
+        ASSERT_TRUE(sa.take(10).isEmpty());
+        ASSERT_EQ(sa.take(40).size(), StreamAudio::half);
+        ASSERT_EQ(sa.take(50).size(), StreamAudio::half);
+        ASSERT_TRUE(sa.queue.isEmpty() && sa.started);
         sa.accept(ksa, 51);
-        assert(sa.take(60).size() == StreamAudio::half);
-        assert(sa.take(70).size() == StreamAudio::half);
-        assert(sa.take(80).isEmpty() && !sa.started);
+        ASSERT_EQ(sa.take(60).size(), StreamAudio::half);
+        ASSERT_EQ(sa.take(70).size(), StreamAudio::half);
+        ASSERT_TRUE(sa.take(80).isEmpty() && !sa.started);
 
         // Multichannel fallback output with stream audio must remain frame-aligned.
         Media multi;
@@ -87,10 +96,98 @@ struct MediaTest {
         for (int i = 0; i < 3; ++i)
             multi.receiveAudio(ksa);
         multi.d->mix();
-        assert(multi.d->pending.size() == multi.d->outputFormat.bytesForDuration(10000));
-        assert(multi.d->pending.size() % multi.d->outputFormat.bytesPerFrame() == 0);
+        ASSERT_EQ(multi.d->pending.size(), multi.d->outputFormat.bytesForDuration(10000));
+        ASSERT_EQ(multi.d->pending.size() % multi.d->outputFormat.bytesPerFrame(), 0);
+    }
 
-        puts("Playback target, PipeWire quanta, continuous jitter playback and multichannel framing OK");
+    static void voiceGainAndPeerVolume() {
+        // Soft limiter is linear below the knee and bounded for loud inputs.
+        EXPECT_FLOAT_EQ(softLimit(0.5f), 0.5f);
+        EXPECT_FLOAT_EQ(softLimit(-0.75f), -0.75f);
+        EXPECT_GT(softLimit(2.0f), 0.95f);
+        EXPECT_LT(softLimit(2.0f), 1.0f);
+        EXPECT_FLOAT_EQ(softLimit(-2.0f), -softLimit(2.0f));
+        EXPECT_FLOAT_EQ(softLimit(std::numeric_limits<float>::quiet_NaN()), 0.0f);
+
+        auto makePacket = [](int id, float amp) {
+            QByteArray data(4 + packetSize, Qt::Uninitialized);
+            qToLittleEndian<qint32>(id, data.data());
+            for (int i = 0; i < packetSize / 2; ++i) {
+                const float s = amp * std::sin(2 * 3.141592653589793 * 440 * i / rate);
+                qToLittleEndian<qint16>(qint16(std::clamp(s, -1.0f, 1.0f) * 32767), data.data() + 4 + 2 * i);
+            }
+            return data;
+        };
+        auto measureRms = [&](Media& m, int id, float amp) {
+            const auto pkt = makePacket(id, amp);
+            for (int i = 0; i < 3; ++i)
+                m.receiveAudio(pkt);
+            m.d->up = {};
+            m.d->pending.clear();
+            m.d->mix();
+            double sumSq = 0;
+            const int frames = m.d->pending.size() / m.d->outputFormat.bytesPerFrame();
+            for (int i = 0; i < frames; ++i) {
+                const double x = m.d->outputFormat.normalizedSampleValue(
+                    m.d->pending.constData() + i * m.d->outputFormat.bytesPerFrame());
+                EXPECT_LE(std::abs(x), 1.0);
+                sumSq += x * x;
+            }
+            m.removePeer(id);
+            return std::sqrt(sumSq / frames);
+        };
+
+        Media m;
+        m.d->running = true;
+        m.d->outputFormat.setSampleRate(48000);
+        m.d->outputFormat.setChannelCount(2);
+        m.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+        EXPECT_EQ(m.peerVolume(42), 100);
+        m.setPeerVolume(42, -25);
+        EXPECT_EQ(m.peerVolume(42), 0);
+        m.setPeerVolume(42, 350);
+        EXPECT_EQ(m.peerVolume(42), 200);
+        m.setPeerVolume(42, 100);
+        EXPECT_EQ(m.peerVolume(42), 100);
+
+        // Quiet speech (0.08 amplitude) gets the default voiceGain boost cleanly.
+        const double at100 = measureRms(m, 42, 0.08f);
+        const double expected100 = 0.08 * voiceGain / std::sqrt(2.0);
+        EXPECT_NEAR(at100, expected100, 0.015);
+
+        m.setPeerVolume(42, 50);
+        const double at50 = measureRms(m, 42, 0.08f);
+        EXPECT_NEAR(at50, at100 * 0.5, 0.01);
+
+        m.setPeerVolume(42, 200);
+        const double at200 = measureRms(m, 42, 0.08f);
+        EXPECT_NEAR(at200, at100 * 2.0, 0.02);
+
+        // 0% silences audio while still reporting speaking activity on raw PCM.
+        int spoke = 0;
+        QObject::connect(&m, &Media::speaking, [&](int id, bool on) {
+            if (id == 42 && on)
+                ++spoke;
+        });
+        m.setPeerVolume(42, 0);
+        const double at0 = measureRms(m, 42, 0.25f);
+        EXPECT_DOUBLE_EQ(at0, 0.0);
+        EXPECT_EQ(spoke, 1);
+
+        // Loud peer at 200% stays bounded without wraparound.
+        m.setPeerVolume(42, 200);
+        const double loud200 = measureRms(m, 42, 0.60f);
+        EXPECT_GT(loud200, 0.70);
+        EXPECT_LE(loud200, 1.0);
+
+        // Per-user volume survives peer leave/rejoin and stop(), cleared only explicitly.
+        m.setPeerVolume(42, 150);
+        m.removePeer(42);
+        EXPECT_EQ(m.peerVolume(42), 150);
+        m.stop();
+        EXPECT_EQ(m.peerVolume(42), 150);
+        m.clearPeerVolumes();
+        EXPECT_EQ(m.peerVolume(42), 100);
     }
 
     static void screenSound() {
@@ -599,7 +696,7 @@ struct MediaTest {
                     last = sample > 0;
                 }
                 rms = std::sqrt(rms / hz);
-                ASSERT_TRUE(rms > .37 && rms < .48);
+                ASSERT_TRUE(rms > .65 && rms <= 1.0);
                 ASSERT_TRUE(std::abs(rising - 440) <= 1);
                 b.setDeaf(true);
                 b.receiveAudio(packets[0]);
@@ -659,6 +756,14 @@ struct MediaTest {
 
 TEST(MediaPipeline, VoiceAndJpeg) {
     MediaTest::run();
+}
+
+TEST(MediaPipeline, PlaybackBuffering) {
+    MediaTest::playbackBuffering();
+}
+
+TEST(MediaPipeline, VoiceGainAndPeerVolume) {
+    MediaTest::voiceGainAndPeerVolume();
 }
 
 TEST(MediaPipeline, ScreenAudio) {
