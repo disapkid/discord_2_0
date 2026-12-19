@@ -58,6 +58,13 @@ jobs:
           address=$(docker port "$id" 8787/tcp)
           curl -fsS --retry 6 --retry-all-errors --retry-delay 1 --max-time 5 -D headers "http://$address/health" || { docker logs "$id"; exit 1; }
           grep -i '^X-Krug: 1' headers
+      - name: Повторная сборка после изменения одного файла
+        run: |
+          set -euo pipefail
+          cp -R "$RUNNER_TEMP/krug" "$RUNNER_TEMP/incremental"
+          echo 'int krugBuildProbe() { return 1; }' >> "$RUNNER_TEMP/incremental/server/src/domain/call.cpp"
+          docker build --progress=plain "$RUNNER_TEMP/incremental" 2>&1 | tee "$RUNNER_TEMP/incremental.log"
+          grep -Eq ' krug_compile_misses=1$' "$RUNNER_TEMP/incremental.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: payload-server
