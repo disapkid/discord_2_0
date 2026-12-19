@@ -100,8 +100,11 @@ TEST(Validation, MessagesAllowLineBreaksButRequireVisibleContent) {
 }
 
 TEST(Validation, MalformedUtf8IsRejected) {
+    EXPECT_TRUE(domain::validUtf8("Тест.bin 🌙"));
+    EXPECT_TRUE(domain::validUtf8(""));
     for (auto invalid : {"\x80", "\xc0\xaf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf0\x80\x80\x80",
                          "\xf4\x90\x80\x80", "\xf0\x9f"}) {
+        EXPECT_FALSE(domain::validUtf8(invalid));
         EXPECT_THROW(domain::validateText(invalid), UserError);
         EXPECT_THROW(domain::nameKey(invalid), UserError);
     }

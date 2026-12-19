@@ -4,6 +4,7 @@
 *.db*
 *.invite
 *.files/
+*.uploads/
 *.user
 .DS_Store
 __pycache__/

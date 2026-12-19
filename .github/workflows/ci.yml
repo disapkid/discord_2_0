@@ -23,7 +23,7 @@ jobs:
   server:
     name: Сервер и Docker
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -31,9 +31,10 @@ jobs:
       - name: Установка зависимостей
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libsqlite3-dev libssl-dev libgtest-dev
+          sudo apt-get install -y ninja-build patch pkg-config libsqlite3-dev libssl-dev libgtest-dev zlib1g-dev uuid-dev
       - name: Сервер без Qt
         run: |
+          cmake -P server/install-drogon.cmake
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=OFF -DKRUG_SERVER=ON -DBUILD_TESTING=ON
           cmake --build build
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml
@@ -78,7 +79,7 @@ jobs:
     steps:
       - name: Установка зависимостей
         run: |
-          pacman -Syu --noconfirm --needed git cmake ninja python gtest sqlite openssl \
+          pacman -Syu --noconfirm --needed git cmake ninja python gtest sqlite openssl zlib util-linux-libs pkgconf patch \
             qt6-base qt6-svg qt6-websockets qt6-multimedia-ffmpeg qt6-wayland ttf-dejavu \
             ffmpeg libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal openssl-3 curl patchelf
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -92,6 +93,7 @@ jobs:
           "$RUNNER_TEMP/livekit-server" --version
       - name: Клиент и сервер с FFmpeg
         run: |
+          cmake -P server/install-drogon.cmake
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON \
             -DKRUG_LIVEKIT_SERVER="$RUNNER_TEMP/livekit-server"
           cmake --build build
@@ -135,6 +137,8 @@ jobs:
           bash .github/scripts/macos-deps.sh
       - name: Клиент и сервер без H.264
         run: |
+          export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake -P server/install-drogon.cmake
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON \
             -DBUILD_TESTING=ON -DKRUG_FFMPEG=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/qt/6.8.3/macos;$RUNNER_TEMP/deps" \

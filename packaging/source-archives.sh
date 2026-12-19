@@ -15,7 +15,7 @@ git show HEAD:client/Info.plist | grep -Fx "<key>CFBundleVersion</key><string>$v
 git show HEAD:packaging/windows/setup.nsi | grep -Fx "!define VERSION \"$version\""
 git show HEAD:packaging/arch/PKGBUILD | grep -Fx "pkgver=$version"
 
-if git ls-tree -r --name-only HEAD | grep -Ei '(^|/)(\.env($|\.[^/]+$)|tls/|download/|[^/]*\.(key|pem|p12|pfx|invite|sqlite[^/]*|db(-[^/]*)?|files)(/|$))' | grep -vFx '.env.example'; then
+if git ls-tree -r --name-only HEAD | grep -Ei '(^|/)(\.env($|\.[^/]+$)|tls/|download/|[^/]*\.(key|pem|p12|pfx|invite|sqlite[^/]*|db(-[^/]*)?|files|uploads)(/|$))' | grep -vFx '.env.example'; then
     echo 'В коммите обнаружены файлы, которые нельзя включать в архивы.' >&2
     exit 1
 fi
@@ -25,7 +25,8 @@ git archive --format=tar.gz --prefix=krug/ -o "$out/Krug-Server.tar.gz" HEAD -- 
     CMakeLists.txt Dockerfile .dockerignore .env.example compose.yaml compose.tls.yaml \
     Caddyfile Caddyfile.cert Krug.routes start.sh download-clients.sh README.md \
     server vendor/httplib.h vendor/httplib.LICENSE vendor/nlohmann \
+    licenses/Drogon.txt licenses/Trantor.txt licenses/JsonCpp.txt \
     licenses/cpp-httplib.txt licenses/nlohmann-json.txt licenses/OpenSSL.txt \
-    tests/{domain,outbox,store,hub,start,integration}_test.cpp tests/support/process.hpp
+    tests/{domain,outbox,store,hub,start,drogon,integration}_test.cpp tests/support/process.hpp
 unzip -tq "$out/Krug-source.zip"
 gzip -t "$out/Krug-Server.tar.gz"

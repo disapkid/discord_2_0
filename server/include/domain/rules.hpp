@@ -11,6 +11,7 @@ struct UserError : std::runtime_error {
 namespace domain {
 std::string folded(std::string text);
 std::string nameKey(const std::string& name);
+bool validUtf8(std::string_view text);
 void validateText(const std::string& text);
 void validateCredentials(const std::string& user, const std::string& password);
 void validateNonce(const std::string& nonce);

@@ -62,15 +62,16 @@ TEST(Architecture, HeaderLocationsAndDirectDependencies) {
                 if (layer == "domain") {
                     EXPECT_FALSE(
                         startsWith(name, {"Q", "libav", "libyuv", "vpx/", "sqlite3", "openssl/", "httplib",
-                                          "nlohmann/", "windows.", "winrt/", "d3d", "dxgi", "pulse/",
-                                          "rnnoise", "sys/", "netinet/", "unistd."}));
+                                          "drogon/", "trantor/", "nlohmann/", "windows.", "winrt/", "d3d",
+                                          "dxgi", "pulse/", "rnnoise", "sys/", "netinet/", "unistd."}));
                     if (inc.extension() == ".hpp")
                         EXPECT_EQ(module, "domain");
                 } else if (rule != dependencies.end()) {
                     if (inc.extension() == ".hpp" && module != "nlohmann")
                         EXPECT_TRUE(rule->second.count(module));
                     if (area == "server")
-                        EXPECT_FALSE(startsWith(name, {"httplib", "sqlite3", "openssl/", "sys/"}));
+                        EXPECT_FALSE(startsWith(
+                            name, {"httplib", "drogon/", "trantor/", "sqlite3", "openssl/", "sys/"}));
                     else
                         EXPECT_FALSE(startsWith(name, {"QtWidgets", "QDialog", "QLabel", "QWidget",
                                                        "QApplication", "QPushButton", "QMainWindow"}));

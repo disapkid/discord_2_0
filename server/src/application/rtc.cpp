@@ -43,9 +43,10 @@ void Hub::updateRtcRooms(const Peer* selfUpdate) {
         const auto old = rtcRooms.find(key);
         if (old != rtcRooms.end()) {
             const auto& before = old->second.grants;
+            const bool call = key.second == 0;
             const auto same = [&](const auto& a, const auto& b) {
-                return a.first == b.first && (a.second == b.second || (key.second == 0 && selfUpdate &&
-                                                                       selfUpdate->videoKey == a.first));
+                return a.first == b.first &&
+                       (a.second == b.second || (call && selfUpdate && selfUpdate->videoKey == a.first));
             };
             if (std::equal(before.begin(), before.end(), room.grants.begin(), room.grants.end(), same))
                 room.name = old->second.name;

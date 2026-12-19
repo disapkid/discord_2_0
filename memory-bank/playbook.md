@@ -8,9 +8,12 @@
 
 При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. Для клиента CMake 3.25+ получает SDK LiveKit по закреплённой контрольной сумме либо использует каталог `KRUG_LIVEKIT_ROOT`. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
 
+До первой сборки с `KRUG_SERVER=ON` и после изменения [скрипта установки](../server/install-drogon.cmake) или [патча](../server/drogon-1.9.14.patch) подготовь Drogon. Нужны Ninja и [зависимости сервера](../README.md#сборка-из-исходников). Скачанные архивы с проверкой SHA-256 и статические библиотеки остаются в `build-drogon/`. Настройка сервера через `cmake -S` использует готовые библиотеки. На macOS при нескольких версиях OpenSSL укажи `export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` перед установкой и сборкой.
+
 ```sh
 python3 tests/architecture_test.py
 git diff --check
+cmake -P server/install-drogon.cmake
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DBUILD_TESTING=ON
 cmake --build build-server --parallel 4
 ctest --test-dir build-server --output-on-failure
@@ -25,6 +28,8 @@ ctest --test-dir build-server --output-on-failure
 В доверенном проекте проверь правила и список навыков через `/context` в Claude Code и через `/memory show` и `/skills list` в Gemini CLI. На Windows для работы симлинка нужен режим разработчика или право создавать симлинки и настройка Git `core.symlinks=true` при клонировании.
 
 ## Клиент и совместная проверка
+
+В совместной сборке используется та же установка Drogon, что в [быстрых проверках](#быстрые-проверки). Если собирается только клиент, этот шаг не нужен.
 
 ```sh
 cmake -S . -B build -G Ninja -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release

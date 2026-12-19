@@ -16,5 +16,14 @@ tests/*
 !tests/start_test.cpp
 !tests/support/
 !tests/support/process.hpp
+!tests/drogon_test.cpp
 !tests/integration_test.cpp
 !start.sh
+!licenses/
+licenses/*
+!licenses/Drogon.txt
+!licenses/Trantor.txt
+!licenses/JsonCpp.txt
+!licenses/cpp-httplib.txt
+!licenses/nlohmann-json.txt
+!licenses/OpenSSL.txt

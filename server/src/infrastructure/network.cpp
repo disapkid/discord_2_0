@@ -1,298 +1,412 @@
-#include "infrastructure/runtime.hpp"
-#include "application/hub.hpp"
-#include <httplib.h>
-#include <condition_variable>
-#include <filesystem>
+#include "infrastructure/detail/api.hpp"
+#include "domain/rules.hpp"
+#include <drogon/WebSocketController.h>
+#include <drogon/RequestStream.h>
+#include <trantor/utils/ConcurrentTaskQueue.h>
+#include <chrono>
 #include <iostream>
 #include <mutex>
-#include <sstream>
-#include <thread>
 
 namespace {
+using namespace std::chrono_literals;
 using std::string;
-using Socket = httplib::ws::WebSocket;
-using Request = httplib::Request;
-using Response = httplib::Response;
+using Request = drogon::HttpRequestPtr;
+using Response = drogon::HttpResponsePtr;
+using Socket = drogon::WebSocketConnectionPtr;
+using Message = drogon::WebSocketMessageType;
+using Clock = std::chrono::steady_clock;
 
-static void answer(Response& res, Json json, int code = 200) {
-    res.status = code;
-    res.set_content(json.dump(), "application/json; charset=utf-8");
+string session(const Request& req) {
+    const auto& token = req->getCookie("krug_session");
+    return token.size() == 64 ? identity::digest(token) : string{};
 }
 
-static void fail(Response& res, int code, const string& error) {
-    answer(res, {{"error", error}}, code);
+bool validOrigin(const Request& req, const string& origin) {
+    const auto& value = req->getHeader("origin");
+    if (!origin.empty())
+        return value == origin;
+    const auto& host = req->getHeader("host");
+    const auto colon = host.find(':', host.rfind("[::1]", 0) == 0 ? 5 : 0);
+    const auto name = host.substr(0, colon);
+    if (name != "127.0.0.1" && name != "localhost" && name != "[::1]")
+        return false;
+    if (colon != string::npos &&
+        (host.size() == colon + 1 || host.find_first_not_of("0123456789", colon + 1) != string::npos))
+        return false;
+    return value == "http://" + host;
 }
 
-static string session(const Request& req) {
-    std::istringstream input(req.get_header_value("Cookie"));
-    string field;
-    while (std::getline(input, field, ';')) {
-        auto i = field.find_first_not_of(" \t");
-        if (i != string::npos && field.compare(i, 13, "krug_session=") == 0 && field.size() == i + 77)
-            return identity::digest(field.substr(i + 13));
+Response response(network::Reply reply) {
+    if (!reply.file.empty()) {
+        auto res = drogon::HttpResponse::newFileResponse(reply.file, "", drogon::CT_APPLICATION_OCTET_STREAM);
+        res->addHeader("Content-Disposition", "attachment");
+        return res;
     }
+    auto res = drogon::HttpResponse::newHttpResponse();
+    res->setStatusCode(static_cast<drogon::HttpStatusCode>(reply.status));
+    res->setContentTypeString("application/json; charset=utf-8");
+    res->setBody(std::move(reply.body));
+    if (!reply.cookie.empty())
+        res->addHeader("Set-Cookie", reply.cookie);
+    return res;
+}
+
+Response serverError() {
+    return response(network::error(500, "Произошла ошибка сервера."));
+}
+
+// This hook runs before the HTTP router and before any WebSocket upgrade.
+// Drogon matches paths case-insensitively, so reject all unknown upgrades here.
+Response check(const Request& req, const network::Api& api) {
+    const auto& path = req->path();
+    const bool ws = path == "/ws" || path == "/video";
+    if ((ws || req->method() == drogon::Post) && !validOrigin(req, api.origin))
+        return response(network::error(403, "Проверьте адрес сервера."));
+    if ((ws || path.rfind("/api/files", 0) == 0) && !api.authenticated(session(req)))
+        return response(network::error(401, "Войдите снова."));
+    if (!ws && (!req->getHeader("upgrade").empty() || path.size() > 128 ||
+                (path != "/health" && path.rfind("/api/", 0) != 0)))
+        return response(network::error(404, "Адрес не найден."));
+    if (ws &&
+        (req->getHeader("sec-websocket-version") != "13" || req->getHeader("sec-websocket-key").size() != 24))
+        return response(network::error(400, "Некорректный запрос."));
     return {};
 }
-// The hub only enqueues messages. A blocked receiver must never stall another call.
-class SocketWriter final : public Outbox {
-    Socket& socket;
-    std::mutex mutex;
-    std::condition_variable changed;
-    ChatQueue queue;
-    VideoQueue videos;
-    bool stopped = false;
-    std::thread writer;
 
-    void run() {
-        for (;;) {
-            std::unique_lock lock(mutex);
-            changed.wait(lock, [&] { return stopped || !queue.empty() || !videos.empty(); });
-            if (stopped)
-                return;
-            ChatQueue::Frame next{};
-            VideoQueue::Packet video;
-            if (!queue.empty())
-                next = queue.pop();
-            else
-                video = videos.pop();
-            lock.unlock();
-            const auto& data = video ? *video : next.data;
-            const bool binary = video || next.kind != ChatQueue::Kind::Text;
-            if (!(binary ? socket.send(data.data(), data.size()) : socket.send(data))) {
-                stop();
+std::optional<network::Upload> parseUpload(const Request& req) {
+    network::Upload form;
+    string* target = nullptr;
+    bool complete = false;
+    auto reader = drogon::RequestStreamReader::newMultipartReader(
+        req,
+        [&](drogon::MultipartHeader header) {
+            target = nullptr;
+            if (header.name == "file" && !header.filename.empty()) {
+                form.filename = std::move(header.filename);
+                target = &form.content;
+            } else if (header.name == "channel")
+                target = &form.channel;
+            else if (header.name == "body")
+                target = &form.body;
+            else if (header.name == "reply")
+                target = &form.reply.emplace();
+            else if (header.name == "nonce")
+                target = &form.nonce;
+            if (target)
+                target->clear();
+        },
+        [&](const char* data, size_t size) {
+            if (target)
+                target->append(data, size);
+        },
+        [&](std::exception_ptr error) { complete = !error; });
+    auto body = req->body();
+    while (!body.empty()) {
+        auto part = body.substr(0, 64 * 1024);
+        reader->onStreamData(part.data(), part.size());
+        body.remove_prefix(part.size());
+    }
+    reader->onStreamFinish({});
+    if (!complete || form.filename.empty())
+        return {};
+    return form;
+}
+
+// Enqueue from any Hub caller. Only the socket's event loop drains its queue.
+// Leave media in the domain queues while Trantor is backlogged, so that a
+// changed subscription can still discard it and a slow peer cannot grow RAM.
+class Connection final : public Outbox, public std::enable_shared_from_this<Connection> {
+    std::mutex mutex;
+    ChatQueue chat;
+    VideoQueue video;
+    bool stopped = false, scheduled = false;
+
+    const std::weak_ptr<drogon::WebSocketConnection> socket;
+    const std::weak_ptr<trantor::TcpConnection> transport;
+    trantor::EventLoop* const loop;
+    network::SocketPeer peer;
+    trantor::TimerId timer = trantor::InvalidTimerId;
+    Clock::time_point deadline{};
+    unsigned ticks = 0, missedPongs = 0;
+    size_t drainAt = 0;
+
+    void schedule() {
+        if (scheduled)
+            return;
+        scheduled = true;
+        loop->queueInLoop([weak = weak_from_this()] {
+            if (auto self = weak.lock())
+                self->flush();
+        });
+    }
+
+    void flush() {
+        auto ws = socket.lock();
+        auto tcp = transport.lock();
+        if (!ws || !tcp)
+            return;
+        if (done() || !ws->connected()) {
+            ws->forceClose();
+            return;
+        }
+        if (tcp->bytesSent() < drainAt) {
+            if (Clock::now() >= deadline)
+                return ws->forceClose();
+            loop->runAfter(5ms, [weak = weak_from_this()] {
+                if (auto self = weak.lock())
+                    self->flush();
+            });
+            return;
+        }
+        ChatQueue::Frame next{};
+        VideoQueue::Packet packet;
+        {
+            std::lock_guard lock(mutex);
+            if (stopped) {
+                loop->queueInLoop([ws] { ws->forceClose(); });
                 return;
             }
+            scheduled = false;
+            if (!chat.empty())
+                next = chat.pop();
+            else if (!video.empty())
+                packet = video.pop();
+            if (!chat.empty() || !video.empty())
+                schedule();
+        }
+        if (packet)
+            ws->send(*packet, Message::Binary);
+        else if (!next.data.empty())
+            ws->send(next.data, next.kind == ChatQueue::Kind::Text ? Message::Text : Message::Binary);
+    }
+
+    void tick() {
+        try {
+            // Give a newly upgraded video socket three seconds to present its key.
+            if (++ticks >= 3 && !peer.idle())
+                return stop();
+            if (ticks % 10 == 0) {
+                if (missedPongs == 3)
+                    return stop();
+                if (auto ws = socket.lock()) {
+                    ++missedPongs;
+                    ws->send("", Message::Ping);
+                }
+            }
+        } catch (const std::exception&) {
+            stop();
         }
     }
 
   public:
-    explicit SocketWriter(Socket& ws) : socket(ws), writer([this] { run(); }) {}
-    ~SocketWriter() override {
-        stop();
-        writer.join();
+    Connection(Hub& hub, const Request& req, const Socket& ws, const trantor::TcpConnectionPtr& tcp)
+        : socket(ws), transport(tcp), loop(tcp->getLoop()),
+          peer(hub, *this, session(req), req->path() == "/video") {}
+
+    void start(const Socket& ws, const trantor::TcpConnectionPtr& tcp) {
+        tcp->keepAlive();  // WebSockets use a pong deadline instead of HTTP idle timeout.
+        ws->disablePing(); // The timer below also counts unanswered pings.
+        tcp->setHighWaterMarkCallback(
+            [weak = weak_from_this()](const trantor::TcpConnectionPtr& tcp, size_t queued) {
+                if (auto self = weak.lock()) {
+                    if (tcp->bytesSent() >= self->drainAt)
+                        self->deadline = Clock::now() + 5s;
+                    self->drainAt = tcp->bytesSent() + queued;
+                    // Watch even the last packet in a burst for a stalled write.
+                    std::lock_guard lock(self->mutex);
+                    if (queued > 4 * 1024 * 1024)
+                        self->stopped = true;
+                    self->schedule();
+                }
+            },
+            0);
+        timer = loop->runEvery(1s, [weak = weak_from_this()] {
+            if (auto self = weak.lock())
+                self->tick();
+        });
+        if (!peer.start())
+            stop();
     }
+
+    void receive(string data, Message type) {
+        if (done())
+            return;
+        if (type == Message::Pong)
+            missedPongs = 0;
+        else if (type == Message::Close || ((type == Message::Binary || type == Message::Text) &&
+                                            !peer.receive(std::move(data), type == Message::Binary)))
+            stop();
+    }
+
+    void close() {
+        if (timer != trantor::InvalidTimerId)
+            loop->invalidateTimer(timer);
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+        }
+        peer.leave();
+    }
+
     void stop() override {
         std::lock_guard lock(mutex);
-        stopped = true;
-        changed.notify_one();
+        if (!stopped) {
+            stopped = true;
+            schedule();
+        }
     }
+
     bool done() override {
         std::lock_guard lock(mutex);
         return stopped;
     }
+
     void pushVideo(int sender, int kind, const VideoQueue::Packet& packet, VideoQueue::Frame frame) override {
         std::lock_guard lock(mutex);
         if (!stopped) {
-            videos.push(sender, kind, packet, frame);
-            changed.notify_one();
+            video.push(sender, kind, packet, frame);
+            schedule();
         }
     }
+
     void discardVideo(int sender, int kind) override {
         std::lock_guard lock(mutex);
-        videos.discard(sender, kind);
+        video.discard(sender, kind);
     }
+
     void discardScreenAudio() override {
         std::lock_guard lock(mutex);
-        queue.discardScreenAudio();
+        chat.discardScreenAudio();
     }
-    void push(const std::string& data, ChatQueue::Kind kind) override {
+
+    void push(const string& data, ChatQueue::Kind kind) override {
         std::lock_guard lock(mutex);
-        if (stopped)
-            return;
-        if (!queue.push(data, kind))
-            stopped = true;
-        changed.notify_one();
+        if (!stopped) {
+            stopped = !chat.push(data, kind);
+            schedule();
+        }
     }
 };
 
-struct Routes {
+class Sockets final : public drogon::WebSocketController<Sockets, false> {
     Hub& hub;
-    const FileStorage& files;
-    const string& origin;
 
-    void chatSocket(const Request& req, Socket& ws) {
-        ws.set_read_timeout(1);
-        SocketWriter out(ws);
-        Peer peer(out, session(req));
+  public:
+    explicit Sockets(Hub& hub) : hub(hub) {}
+
+    WS_PATH_LIST_BEGIN
+    WS_PATH_ADD("/ws", drogon::Get);
+    WS_PATH_ADD("/video", drogon::Get);
+    WS_PATH_LIST_END
+
+    void handleNewConnection(const Request& req, const Socket& ws) override {
         try {
-            if (!hub.join(peer))
-                return;
-            string data;
-            while (!out.done()) {
-                const auto result = ws.read(data);
-                if (result == httplib::ws::Fail)
-                    break;
-                const auto kind = result == httplib::ws::Text     ? Hub::Input::Text
-                                  : result == httplib::ws::Binary ? Hub::Input::Audio
-                                                                  : Hub::Input::Idle;
-                if (!hub.receive(peer, kind, data))
-                    break;
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "Chat: " << e.what() << '\n';
+            auto tcp = req->getConnectionPtr().lock();
+            if (!tcp)
+                return ws->forceClose();
+            auto connection = std::make_shared<Connection>(hub, req, ws, tcp);
+            ws->setContext(connection);
+            connection->start(ws, tcp);
+        } catch (const std::exception&) {
+            ws->forceClose();
         }
-        hub.leave(peer);
     }
 
-    void videoSocket(const Request& req, Socket& ws) {
-        ws.set_read_timeout(3);
-        string key;
-        if (ws.read(key) != httplib::ws::Text || key.size() != 64)
-            return;
-        ws.set_read_timeout(1);
-        SocketWriter out(ws);
-        VideoConnection video{out, session(req), std::move(key)};
-        if (!hub.attach(video))
-            return;
-        try {
-            string frame;
-            while (!out.done()) {
-                const auto result = ws.read(frame);
-                if (result == httplib::ws::Fail ||
-                    (result == httplib::ws::Binary && !hub.receive(video, std::move(frame))))
-                    break;
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "Video: " << e.what() << '\n';
-        }
-        hub.detach(video);
-    }
-
-    void authenticate(const Request& req, Response& res, bool create) {
-        auto login = hub.authenticate(protocol::parse(req.body), create);
-        res.set_header("Set-Cookie", "krug_session=" + login.token +
-                                         "; Path=/; Max-Age=" + std::to_string(Session::lifetime) +
-                                         "; HttpOnly; SameSite=Strict" + (origin.empty() ? "" : "; Secure"));
-        answer(res, {{"me", login.user}});
-    }
-    void upload(const Request& req, Response& res) {
-        if (!req.is_multipart_form_data() || !req.form.has_file("file"))
-            throw UserError("Не удалось прочитать файл.");
-        const auto& file = req.form.files.find("file")->second;
-        if (file.content.empty() || file.content.size() > 25 * 1024 * 1024 || file.filename.empty() ||
-            file.filename.size() > 512 || !httplib::ws::impl::is_valid_utf8(file.filename))
-            throw UserError("Выберите непустой файл размером до 25 МБ.");
-        int ch = 0, reply = 0;
-        try {
-            ch = std::stoi(req.form.get_field("channel"));
-            if (req.form.has_field("reply"))
-                reply = std::stoi(req.form.get_field("reply"));
-        } catch (...) {
-            throw UserError("Неверный номер канала.");
-        }
-        string body = req.form.get_field("body"), nonce = req.form.get_field("nonce");
-        if (!httplib::ws::impl::is_valid_utf8(body) || !httplib::ws::impl::is_valid_utf8(nonce))
-            throw UserError("Некорректный текст.");
-
-        const auto id = hub.upload(session(req), ch, reply, body, nonce, file.filename, file.content);
-        answer(res, {{"id", id}});
-    }
-    bool validOrigin(const Request& req) {
-        const string value = req.get_header_value("Origin");
-        if (req.get_header_value_count("Origin") != 1)
-            return false;
-        if (!origin.empty())
-            return value == origin;
-        auto host = req.get_header_value("Host");
-        auto prefix = host.substr(0, host.find(':'));
-        return (prefix == "127.0.0.1" || prefix == "localhost" || host.rfind("[::1]", 0) == 0) &&
-               value == "http://" + host;
-    }
-    void setup(httplib::Server& server) {
-        server.new_task_queue = []() { return new httplib::ThreadPool(12, 64, 80); };
-        server.set_payload_max_length(26 * 1024 * 1024);
-        server.set_websocket_max_message_length(1024 * 1024);
-        server.set_websocket_ping_interval(10);
-        server.set_websocket_max_missed_pongs(3);
-        server.set_write_timeout(5);
-        server.set_read_timeout(10);
-        server.set_default_headers({{"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"}});
-        server.set_exception_handler([](const Request&, Response& res, std::exception_ptr error) {
+    void handleNewMessage(const Socket& ws, string&& data, const Message& type) override {
+        if (auto connection = ws->getContext<Connection>()) {
             try {
-                std::rethrow_exception(error);
-            } catch (const RequestError& e) {
-                const int status = e.reason == RequestError::Unauthorized ? 401
-                                   : e.reason == RequestError::Forbidden  ? 403
-                                                                          : 429;
-                fail(res, status, e.what());
-            } catch (const UserError& e) {
-                fail(res, 400, e.what());
-            } catch (const Json::exception&) {
-                fail(res, 400, "Некорректный запрос.");
-            } catch (const std::exception& e) {
-                std::cerr << "HTTP: " << e.what() << '\n';
-                fail(res, 500, "Произошла ошибка сервера.");
+                connection->receive(std::move(data), type);
+            } catch (const std::exception&) {
+                connection->stop();
             }
-        });
-        server.set_pre_routing_handler([this](const Request& req, Response& res) {
-            using Result = httplib::Server::HandlerResponse;
-            bool ws = req.path == "/ws" || req.path == "/video";
-            if ((ws || req.method == "POST") && !validOrigin(req)) {
-                fail(res, 403, "Проверьте адрес сервера.");
-                return Result::Handled;
+        }
+    }
+
+    void handleConnectionClosed(const Socket& ws) override {
+        if (auto connection = ws->getContext<Connection>()) {
+            ws->clearContext();
+            try {
+                connection->close();
+            } catch (const std::exception&) {
+                std::cerr << "Ошибка завершения соединения.\n";
             }
-            if ((ws || req.path.rfind("/api/files", 0) == 0) && !hub.currentUser(session(req))) {
-                fail(res, 401, "Войдите снова.");
-                return Result::Handled;
-            }
-            return Result::Unhandled;
-        });
-        server.Get("/health", [](const Request&, Response& res) {
-            res.set_header("X-Krug", "1");
-            answer(res, {{"ok", true}});
-        });
-        server.Post("/api/register",
-                    [this](const Request& req, Response& res) { authenticate(req, res, true); });
-        server.Post("/api/login",
-                    [this](const Request& req, Response& res) { authenticate(req, res, false); });
-        server.Get("/api/me", [this](const Request& req, Response& res) {
-            int uid = hub.currentUser(session(req));
-            if (uid)
-                answer(res, {{"me", uid}});
-            else
-                fail(res, 401, "Войдите снова.");
-        });
-        server.Get("/api/invite", [this](const Request& req, Response& res) {
-            answer(res, {{"invite", hub.invitation(session(req))}});
-        });
-        server.Post("/api/logout", [this](const Request& req, Response& res) {
-            hub.logout(session(req));
-            res.set_header("Set-Cookie", "krug_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
-            answer(res, {{"ok", true}});
-        });
-        server.Post("/api/files", [this](const Request& req, Response& res) { upload(req, res); });
-        server.Get(R"(/api/files/([0-9a-f]{64}))", [this](const Request& req, Response& res) {
-            auto id = req.matches[1].str();
-            auto path = files.pathFor(id);
-            if (!hub.canDownload(session(req), id) || !std::filesystem::exists(path))
-                return fail(res, 404, "Файл недоступен.");
-            res.set_header("Content-Disposition", "attachment");
-            res.set_file_content(path, "application/octet-stream");
-        });
-        auto protect = [](auto handler) {
-            return [handler](const Request& req, Socket& ws) {
-                try {
-                    handler(req, ws);
-                } catch (const std::exception& e) {
-                    std::cerr << "Socket: " << e.what() << '\n';
-                }
-            };
-        };
-        server.WebSocket("/ws", protect([this](const Request& req, Socket& ws) { chatSocket(req, ws); }));
-        server.WebSocket("/video", protect([this](const Request& req, Socket& ws) { videoSocket(req, ws); }));
+        }
     }
 };
 
 } // namespace
 
 bool serve(const Settings& settings, Hub& hub, const FileStorage& files) {
-    if (!httplib::ws::impl::is_valid_utf8(settings.name) || settings.name.size() > 128)
+    if (settings.name.size() > 128 || !domain::validUtf8(settings.name))
         throw std::runtime_error("Invalid KRUG_NAME");
-    Routes routes{hub, files, settings.origin};
-    httplib::Server server;
-    routes.setup(server);
-    if (!server.bind_to_port(settings.host, settings.port))
-        throw std::runtime_error("Cannot bind to " + settings.host + ":" + std::to_string(settings.port));
-    std::cout << "Доскорд · " << settings.host << ":" << settings.port << std::endl;
-    return server.listen_after_bind();
+    network::Api api{hub, files, settings.origin};
+    std::mutex admission;
+    std::optional<trantor::ConcurrentTaskQueue> workers(std::in_place, 4, "KrugHttp");
+    auto& app = drogon::app();
+    app.setThreadNum(3)
+        .setMaxConnectionNum(80)
+        .setPipeliningRequestsNumber(8)
+        .setIdleConnectionTimeout(10)
+        .setClientMaxBodySize(26 * 1024 * 1024)
+        .setClientMaxMemoryBodySize(512 * 1024)
+        .setClientMaxWebSocketMessageSize(1024 * 1024)
+        .enableServerHeader(false)
+        .enableGzip(false)
+        .enableBrotli(false)
+        .setFileTypes({})
+        .setHomePage("")
+        .setUploadPath(settings.database + ".uploads")
+        .setLogLevel(trantor::Logger::kWarn)
+        .addListener(settings.host, settings.port);
+    app.registerHttpResponseCreationAdvice([](const Response& res) {
+        res->addHeader("Cache-Control", "no-store");
+        res->addHeader("X-Content-Type-Options", "nosniff");
+    });
+    app.registerSyncAdvice([&api](const Request& req) {
+        try {
+            return check(req, api);
+        } catch (const std::exception&) {
+            return serverError();
+        }
+    });
+    app.registerController(std::make_shared<Sockets>(hub));
+    app.registerHandlerViaRegex(
+        "/.*",
+        [&api, &admission, &workers](const Request& req, std::function<void(const Response&)>&& reply) {
+            // Hashing passwords, multipart parsing and file I/O must not block a WebSocket loop.
+            std::lock_guard lock(admission);
+            if (!workers || workers->getTaskCount() >= 16)
+                return reply(response(network::error(429, "Сервер занят. Повторите запрос позже.")));
+            workers->runTaskInQueue([&api, req, reply = std::move(reply)] {
+                Response res;
+                try {
+                    const bool post = req->method() == drogon::Post;
+                    std::optional<network::Upload> file;
+                    if (post && req->path() == "/api/files")
+                        file = parseUpload(req);
+                    res = response(
+                        api.request(req->path(), post, session(req), req->body(), file ? &*file : nullptr));
+                    if (req->path() == "/health" && res->statusCode() == drogon::k200OK)
+                        res->addHeader("X-Krug", "1");
+                } catch (const std::exception&) {
+                    res = serverError();
+                }
+                reply(res);
+            });
+        },
+        {drogon::Get, drogon::Post});
+    app.registerBeginningAdvice(
+        [&settings] { std::cout << "Доскорд · " << settings.host << ":" << settings.port << std::endl; });
+    // Release pending HTTP callbacks and finish active jobs while the I/O
+    // loops that own their requests are still alive.
+    auto shutdown = [&] {
+        app.getLoop()->queueInLoop([&] {
+            std::lock_guard lock(admission);
+            workers.reset();
+            app.quit();
+        });
+    };
+    app.setTermSignalHandler(shutdown).setIntSignalHandler(shutdown);
+    app.run();
+    return true;
 }

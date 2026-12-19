@@ -263,6 +263,125 @@ TEST_F(Network, OriginInvitationAndRevokedSession) {
     EXPECT_EQ(Socket(server.url(), server.headers(alice)).connect().status(), 401);
 }
 
+TEST_F(Network, DuplicateOriginAndUnknownUpgradesCannotBypassAccessChecks) {
+    const auto cookie = server.auth("Ира");
+    auto duplicate = server.headers(cookie);
+    duplicate.emplace("oRiGin", server.origin);
+    auto reply = Client(server.origin).Post("/api/logout", duplicate, "{}", "application/json");
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply->status, 403);
+    EXPECT_EQ(Socket(server.url(), duplicate).connect().status(), 403);
+    EXPECT_EQ(Socket(server.url(true), duplicate).connect().status(), 403);
+    EXPECT_EQ(Socket("ws" + server.origin.substr(4) + "/WS", server.headers(cookie)).connect().status(), 404);
+    server.get("/api/me", cookie);
+}
+
+TEST_F(Network, HeaderLimitsCountRepeatedFieldsAndIncludeLineEndings) {
+    auto check = [&](int count, int lineLength, int expected, bool conflictingLengths = false) {
+        Client client(server.origin);
+        client.set_header_writer([&](httplib::Stream& stream, httplib::Headers&) {
+            httplib::Headers fields{{"Host", server.origin.substr(7)}};
+            for (int i = 1; i < count; ++i)
+                fields.emplace("X", string(lineLength - 5, 'a')); // "X: " plus CRLF
+            if (conflictingLengths) {
+                fields.emplace("Content-Length", "0");
+                fields.emplace("content-length", "1");
+            }
+            return httplib::detail::write_headers(stream, fields);
+        });
+        auto response = client.Get("/health");
+        ASSERT_TRUE(response);
+        EXPECT_EQ(response->status, expected);
+    };
+    check(100, 6, 200);
+    check(101, 6, 400);
+    check(2, 8192, 200);
+    check(2, 8193, 400);
+    check(1, 0, 400, true);
+    server.get("/health");
+}
+
+TEST_F(Network, PrivateResponsesAreNeverCachedAndWorkingDirectoryIsNotServed) {
+    const auto cookie = server.auth("Ира");
+    write(server.tmp.path / "index.html", server.invite);
+    write(server.tmp.path / "private.txt", server.password);
+    for (const auto* path : {"/", "/index.html", "/private.txt", "/test.sqlite"}) {
+        auto body = server.get(path, cookie, 404);
+        EXPECT_EQ(body.find(server.invite), string::npos);
+        EXPECT_EQ(body.find(server.password), string::npos);
+    }
+    for (const auto* path : {"/health", "/api/me", "/api/invite", "/private.txt"}) {
+        auto result = Client(server.origin).Get(path, server.headers(cookie));
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->get_header_value("Cache-Control"), "no-store");
+        EXPECT_EQ(result->get_header_value("X-Content-Type-Options"), "nosniff");
+    }
+}
+
+TEST_F(Network, ExternalOriginRequiresExactMatchAndSecureCookie) {
+    const string origin = "https://chat.example.org:8443";
+    server.start("open", {"KRUG_ORIGIN=" + origin});
+    const auto body = Json{{"name", "Ира"}, {"password", server.password}, {"invite", server.invite}}.dump();
+    auto rejected = Client(server.origin).Post("/api/register", server.headers(""), body, "application/json");
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status, 403);
+    auto ok = Client(server.origin).Post("/api/register", {{"Origin", origin}}, body, "application/json");
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(ok->status, 200);
+    const auto cookie = ok->get_header_value("Set-Cookie");
+    EXPECT_NE(cookie.find("; Secure"), string::npos);
+    EXPECT_NE(cookie.find("; HttpOnly"), string::npos);
+    EXPECT_NE(cookie.find("; SameSite=Strict"), string::npos);
+    const auto session = cookie.substr(0, cookie.find(';'));
+    EXPECT_EQ(Socket(server.url(), server.headers(session)).connect().status(), 403);
+    EXPECT_TRUE(Socket(server.url(), {{"Origin", origin}, {"Cookie", session}}).connect());
+}
+
+TEST_F(Network, MultipartPreservesLargeBinaryFilesAndRejectsInvalidText) {
+    Peer peer(server, server.auth("Ира"));
+    string data(768 * 1024, '\0');
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = char(i % 256);
+    httplib::UploadFormDataItems fields = {{"channel", "1", "", ""},
+                                           {"nonce", identity::token(), "", ""},
+                                           {"body", "\xff", "", ""},
+                                           {"file", data, "Кадр.bin", "application/octet-stream"}};
+    auto rejected = Client(server.origin).Post("/api/files", server.headers(peer.cookie), fields);
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status, 400);
+    EXPECT_TRUE(peer.history().empty());
+    fields[2].content = "файл";
+    auto saved = Client(server.origin).Post("/api/files", server.headers(peer.cookie), fields);
+    ASSERT_TRUE(saved);
+    ASSERT_EQ(saved->status, 200);
+    const auto file = peer.wait("message").at("message").at("file");
+    EXPECT_EQ(file.at("name"), "Кадр.bin");
+    const auto path = "/api/files/" + file.at("id").get<string>();
+    const auto download = Client(server.origin).Get(path, server.headers(peer.cookie));
+    ASSERT_TRUE(download);
+    EXPECT_EQ(download->status, 200);
+    EXPECT_EQ(download->get_header_value("Content-Disposition"), "attachment");
+    EXPECT_EQ(download->get_header_value("Cache-Control"), "no-store");
+    EXPECT_TRUE(download->body == data);
+}
+
+TEST_F(Network, VideoRequiresKeyBeforeDeadlineAndLogoutClosesBothSockets) {
+    Peer peer(server, server.auth("Ира"));
+    auto pending = peer.connect(true);
+    string data;
+    EXPECT_EQ(pending->read(data), httplib::ws::Fail);
+    ASSERT_NO_FATAL_FAILURE(peer.attach());
+    auto reply =
+        Client(server.origin).Post("/api/logout", server.headers(peer.cookie), "{}", "application/json");
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply->status, 200);
+    EXPECT_EQ(peer.video->read(data), httplib::ws::Fail);
+    auto result = peer.chat->read(data);
+    while (result == httplib::ws::Text)
+        result = peer.chat->read(data);
+    EXPECT_EQ(result, httplib::ws::Fail);
+}
+
 TEST(Registration, ClosedBootstrapAdmitsOnlyOneOwnerAndSurvivesRestart) {
     Server server;
     server.start("closed");
@@ -397,6 +516,20 @@ class CallTest : public Network {
     const string sound = "KSA1" + string(3840, 's'), mic = string(960, 'm'), camera = "\1camera";
     const Json sharing = {{"screen", true}, {"camera", true}};
 };
+
+TEST_F(CallTest, BackloggedCameraDoesNotBlockOtherSocketsOrTheChat) {
+    ASSERT_NO_FATAL_FAILURE(attachAll());
+    first->voice(-1, sharing);
+    second->voice();
+    third->voice();
+    // The third peer intentionally never drains its camera socket.
+    for (int n = 0; n < 20; ++n) {
+        const auto image = camera + string(512 * 1024, char(n));
+        ASSERT_NO_FATAL_FAILURE(first->relay(*second, image));
+    }
+    third->history();
+    second->history();
+}
 
 TEST_F(CallTest, VoiceMembershipMuteAndDeafen) {
     auto& a = *first;

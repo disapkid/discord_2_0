@@ -286,37 +286,42 @@ docker compose exec -T krug cat /data/krug.sqlite.invite
 
 Старые клиенты показывают имя сервера из `KRUG_NAME`. Чтобы обновить надпись и в них, задайте `KRUG_NAME="Доскорд"` в `.env` и выполните `docker compose up -d`. В новом клиенте надпись «Доскорд» не зависит от настроек сервера.
 
-База, приглашение и файлы хранятся в томе `chat` и монтируются в `/data`. Для согласованной резервной копии на короткое время остановите приложение и скопируйте весь каталог, включая файлы SQLite WAL.
+База, приглашение и файлы хранятся в томе `chat` и монтируются в `/data`. Для согласованной резервной копии на короткое время остановите приложение и сохраните данные вместе с файлами SQLite WAL. Исключите `krug.sqlite.uploads`, где после аварийного завершения могли остаться фрагменты запросов.
 
 ```sh
 umask 077
 backup="krug-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir "$backup"
 docker compose stop krug
-docker compose cp krug:/data/. "$backup/"
+docker compose cp krug:/data/. - | tar --exclude='krug.sqlite.uploads' --exclude='*/krug.sqlite.uploads' -xf - -C "$backup"
 docker compose start krug
 ```
 
 ## Сборка из исходников
 
-Для сервера нужны CMake 3.19+, C++17, OpenSSL, SQLite и потоки. Заголовки cpp-httplib и nlohmann/json лежат в `vendor`. Для тестов нужны GoogleTest с конфигурацией CMake и Python 3.9+. Для сборки без тестов добавьте `-DBUILD_TESTING=OFF`. Сам сервер работает без Python и GoogleTest.
+Сервер на Linux и macOS использует Drogon для HTTP и WebSocket. Нужны CMake 3.19+, Ninja, patch, C++17, OpenSSL, SQLite, zlib и UUID. Перед первой сборкой запустите `cmake -P server/install-drogon.cmake`. Скрипт скачает Drogon 1.9.14, Trantor и JsonCpp 1.9.6, проверит SHA-256 и установит библиотеки в локальный каталог `build-drogon`. Повторите этот шаг при изменении скрипта или [патча Drogon](server/drogon-1.9.14.patch). Патч сохраняет ограничения на заголовки HTTP и обработку фрагментов WebSocket при получении Ping или Pong. Для сборки в Docker этот шаг выполняется автоматически.
+
+Входящие запросы с телом больше 512 КиБ могут временно храниться рядом с базой в `<путь к базе>.uploads/tmp`. Не публикуйте этот каталог и не включайте его в резервные копии. Готовые вложения хранятся в прежнем каталоге `.files`.
+
+Заголовки для исходящих запросов к LiveKit (cpp-httplib) и протокола чата (nlohmann/json) лежат в `vendor`. Для тестов нужны GoogleTest с конфигурацией CMake и Python 3.9+. Для сборки без тестов добавьте `-DBUILD_TESTING=OFF`. Сам сервер работает без Python и GoogleTest.
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential cmake ninja-build libssl-dev libsqlite3-dev libgtest-dev python3
+sudo apt install build-essential cmake ninja-build patch pkg-config ca-certificates libssl-dev libsqlite3-dev zlib1g-dev uuid-dev libgtest-dev python3
+cmake -P server/install-drogon.cmake
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-server --parallel 2
 ctest --test-dir build-server --output-on-failure
 ./build-server/krug
 ```
 
-Без переменных окружения приложение слушает только `127.0.0.1:8787` и создаёт `krug.sqlite`, `krug.sqlite.invite` и `krug.sqlite.files` в рабочей папке. Переменные — `KRUG_DB`, `KRUG_BIND`, `KRUG_PORT`, `KRUG_ORIGIN`, `KRUG_NAME`, `KRUG_REGISTRATION` (`open` или `closed`) и необязательный `KRUG_INVITE` (12–128 латинских букв, цифр, `_` или `-`).
+Без переменных окружения приложение слушает только `127.0.0.1:8787` и создаёт `krug.sqlite`, `krug.sqlite.invite`, `krug.sqlite.files` и `krug.sqlite.uploads` в рабочей папке. Переменные — `KRUG_DB`, `KRUG_BIND`, `KRUG_PORT`, `KRUG_ORIGIN`, `KRUG_NAME`, `KRUG_REGISTRATION` (`open` или `closed`) и необязательный `KRUG_INVITE` (12–128 латинских букв, цифр, `_` или `-`).
 
 Для запуска собственного LiveKit без Compose передайте процессу `krug` переменные `KRUG_LIVEKIT_URL` (wss на том же домене, что чат), `KRUG_LIVEKIT_API` (внутри Compose `http://livekit:7880`, на локальной машине `http://127.0.0.1:7880`), `KRUG_LIVEKIT_KEY` и `KRUG_LIVEKIT_SECRET` (случайный секрет длиной от 32 символов). Для теста на loopback допустим ws. Маршруты сигнализации `/rtc` и `/rtc/*` проксируются на LiveKit. Служебный API держите в закрытой сети.
 
-Для клиента требуется CMake 3.25+ и библиотеки FFmpeg 5.1+ для аудио (`libswresample` и `libavutil` с заголовками). В Debian и Ubuntu установите `libswresample-dev libavutil-dev`, в Arch — `ffmpeg`. При отключённом H.264 эти две библиотеки по-прежнему нужны. Первая конфигурация загружает [LiveKit C++ SDK 1.13.2](https://github.com/livekit/client-sdk-cpp/releases/tag/v1.13.2) и сверяет SHA-256. Без сети передайте `-DKRUG_LIVEKIT_ROOT=/путь/к/распакованному/sdk`. Минимальная версия для новой сборки macOS — 12.3. На Windows нужен MSVC x64, на Linux нужны libcurl и OpenSSL 3. В Arch установите также `curl openssl-3 patchelf`.
+Для клиента требуется CMake 3.25+ и библиотеки FFmpeg 5.1+ для аудио (`libswresample` и `libavutil` с заголовками). В Debian и Ubuntu установите `libswresample-dev libavutil-dev`, в Arch — `ffmpeg`. При отключённом H.264 эти две библиотеки по-прежнему нужны. Первая конфигурация загружает [LiveKit C++ SDK 1.13.2](https://github.com/livekit/client-sdk-cpp/releases/tag/v1.13.2) и сверяет SHA-256. Без сети передайте `-DKRUG_LIVEKIT_ROOT=/путь/к/распакованному/sdk`. Минимальная версия для новой сборки macOS — 12.3. На Windows нужен MSVC x64. Собирайте с готовым SDK в режиме Release или RelWithDebInfo. Для Debug потребуется совместимая отладочная сборка SDK. На Linux нужны libcurl и OpenSSL 3. В Arch установите также `curl openssl-3 patchelf`.
 
-Для нативного клиента нужны компиляторы C++17 и C99, Qt 6.8+ с Widgets, Network, WebSockets, Multimedia и Svg, а также libvpx с VP8, libyuv и [RNNoise 0.2](https://github.com/xiph/rnnoise/releases/tag/v0.2) с заголовками и стандартной моделью. На Mac используется небольшой мост Objective-C++ к ScreenCaptureKit из SDK macOS 13+, на Windows — WASAPI Process Loopback из Windows SDK. На Debian и Ubuntu установите `libvpx-dev libyuv-dev libpulse-dev` и RNNoise 0.2, на Arch — `libvpx libyuv libpulse rnnoise`. Если библиотеки лежат отдельно, укажите корни установок через `-DCMAKE_PREFIX_PATH="путь-к-Qt;путь-к-libvpx;путь-к-libyuv;путь-к-rnnoise"`. При динамической линковке добавьте библиотеки в дистрибутив клиента. Linux дополнительно использует Qt DBus. Для теста переписки нужен Qt Test. Для приёма H.264 и кодирования через FFmpeg нужны заголовки и библиотеки FFmpeg (libavcodec и libavutil). Для Windows и macOS используйте версию, совместимую с Qt Multimedia, в этих сборках это FFmpeg 7.1. На Debian и Ubuntu нужны пакеты `libavcodec-dev libavutil-dev`, на Arch — `ffmpeg`. Без них или с `-DKRUG_FFMPEG=OFF` клиент использует VP8 для Full HD. На Windows нужны также D3D11 и DXGI из Windows SDK. На всех системах нужна libyuv с `ARGBToNV12Matrix` и `kArgbH709Constants`. Библиотека NVENC загружается из установленного драйвера NVIDIA.
+Для нативного клиента нужны компиляторы C++17 и C99, Qt 6.8+ с Widgets, Network, WebSockets, Multimedia и Svg, а также libvpx с VP8, libyuv и [RNNoise 0.2](https://github.com/xiph/rnnoise/releases/tag/v0.2) с заголовками и стандартной моделью. На Mac используется небольшой мост Objective-C++ к ScreenCaptureKit из SDK macOS 13+, на Windows — WASAPI Process Loopback из Windows SDK. На Debian и Ubuntu установите `libvpx-dev libyuv-dev libpulse-dev` и RNNoise 0.2, на Arch — `libvpx libyuv libpulse rnnoise`. Если библиотеки лежат отдельно, укажите корни установок через `-DCMAKE_PREFIX_PATH="путь-к-Qt;путь-к-libvpx;путь-к-libyuv;путь-к-rnnoise"`. При динамической линковке добавьте библиотеки в дистрибутив клиента. Linux дополнительно использует Qt DBus. Для теста переписки нужен Qt Test. Для приёма H.264 и кодирования через FFmpeg нужны заголовки и библиотеки FFmpeg (libavcodec и libavutil). При использовании библиотек из Qt 6.8.3 нужны заголовки FFmpeg 7.1. В Windows CI клиент линкуется с FFmpeg из vcpkg отдельно от плагина Qt Multimedia. На Debian и Ubuntu нужны пакеты `libavcodec-dev libavutil-dev`, на Arch — `ffmpeg`. Без них или с `-DKRUG_FFMPEG=OFF` клиент использует VP8 для Full HD. На Windows нужны также D3D11 и DXGI из Windows SDK. На всех системах нужна libyuv с `ARGBToNV12Matrix` и `kArgbH709Constants`. Библиотека NVENC загружается из установленного драйвера NVIDIA.
 
 Выполните в терминале с настроенным Qt, C++ и Ninja.
 
@@ -342,7 +347,7 @@ windeployqt build-client/client/Krug.exe
 
 Выполняйте команды из корня проекта в `Krug-source.zip`.
 
-- **Windows.** Установите NSIS и добавьте `makensis` в `PATH`. Передайте скрипту каталог готового клиента с `Krug.exe`, DLL и плагинами Qt, затем путь выходного файла.
+- **Windows.** Установите NSIS и добавьте `makensis` в `PATH`. После `windeployqt` проверьте `dumpbin /dependents Krug.exe`. Если клиент собран с vcpkg, добавьте к файлам Qt соответствующие DLL клиента из `installed/x64-windows-release/bin`, включая используемые версии avutil, swresample и avcodec при включённом H.264. Сохраните в комплекте DLL LiveKit и лицензию. Проверьте запуск без vcpkg в `PATH`. Передайте скрипту каталог готового клиента с `Krug.exe`, DLL и плагинами Qt, затем путь выходного файла.
 
 ```sh
 python3 packaging/windows/build.py КАТАЛОГ_ГОТОВОГО_КЛИЕНТА Krug-Windows-Setup.exe

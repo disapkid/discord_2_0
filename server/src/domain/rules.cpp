@@ -57,6 +57,16 @@ void validate(const std::string& s, bool name) {
 
 } // namespace
 
+bool validUtf8(std::string_view text) {
+    try {
+        for (size_t pos = 0; pos < text.size();)
+            readCodePoint(text, pos);
+        return true;
+    } catch (const UserError&) {
+        return false;
+    }
+}
+
 void validateText(const std::string& text) {
     validate(text, false);
 }

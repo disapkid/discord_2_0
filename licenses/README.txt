@@ -19,7 +19,12 @@ WebRTC calls use LiveKit C++ SDK 1.13.2 and its matching LiveKit FFI 0.17.0
 https://github.com/livekit/client-sdk-cpp/tree/v1.13.2
 https://github.com/livekit/rust-sdks/tree/2a680901
 
-The server uses cpp-httplib 0.72.0 and nlohmann/json 3.12.0, both MIT.
+The HTTP and WebSocket server links Drogon 1.9.14, Trantor 78e480f5
+and JsonCpp 1.9.6. See Drogon.txt, Trantor.txt and JsonCpp.txt.
+See server/install-drogon.cmake for sources and server/drogon-1.9.14.patch
+for changes to HTTP request headers and WebSocket fragmentation.
+The server uses cpp-httplib 0.72.0 for outgoing LiveKit requests
+and nlohmann/json 3.12.0 for the application protocol, both MIT.
 Source and notices are under vendor/ in the companion source archive.
 The Mac local server uses OpenSSL 4.1.0 (OpenSSL.txt) and SQLite 3.54.0
 (public domain, https://sqlite.org/). Linux builds use system libraries.
