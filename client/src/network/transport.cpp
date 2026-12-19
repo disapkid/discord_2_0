@@ -181,8 +181,11 @@ void Transport::syncCallFromUsers(const QJsonArray& users) {
         confirmedCallId_ = serverCallId;
         if (serverRoom && serverCallId && serverRoom == desiredRoom_ && serverCallId != blockedCallId_) {
             blockedCallId_ = 0;
+            desiredRoomNonce_.clear();
             udp_->setCallId(serverCallId);
         } else if (!serverRoom || !serverCallId) {
+            if (serverRoom == desiredRoom_)
+                desiredRoomNonce_.clear();
             udp_->setCallId(0);
         }
         return;
@@ -195,6 +198,7 @@ void Transport::clear() {
     backoff_ = 1000;
     me_ = desiredRoom_ = confirmedRoom_ = 0;
     confirmedCallId_ = blockedCallId_ = 0;
+    desiredRoomNonce_.clear();
     chatReady_ = videoReady_ = mediaEmitted_ = false;
     if (udp_) {
         QSignalBlocker block(udp_);
@@ -350,6 +354,7 @@ void Transport::lost(bool media) {
     videoKey_.clear();
     me_ = desiredRoom_ = confirmedRoom_ = 0;
     confirmedCallId_ = blockedCallId_ = 0;
+    desiredRoomNonce_.clear();
     chatReady_ = videoReady_ = false;
     retry();
     syncMediaReady();
@@ -410,6 +415,7 @@ void Transport::open(bool media) {
             me_ = event.value("me").toInt();
             desiredRoom_ = confirmedRoom_ = 0;
             confirmedCallId_ = blockedCallId_ = 0;
+            desiredRoomNonce_.clear();
             videoKey_ = event.value("videoKey").toString();
             if (validKey(videoKey_.toLatin1()))
                 open(true);
@@ -429,10 +435,14 @@ void Transport::open(bool media) {
         } else if (type == "users") {
             syncCallFromUsers(event.value("users").toArray());
         } else if (type == "error" && event.value("op").toString() == "voice") {
-            desiredRoom_ = confirmedRoom_;
-            blockedCallId_ = 0;
-            if (udp_)
-                udp_->setCallId(confirmedRoom_ ? confirmedCallId_ : 0);
+            const auto errNonce = event.value("nonce").toString();
+            if (desiredRoomNonce_.isEmpty() || errNonce == desiredRoomNonce_) {
+                desiredRoom_ = confirmedRoom_;
+                desiredRoomNonce_.clear();
+                blockedCallId_ = 0;
+                if (udp_)
+                    udp_->setCallId(confirmedRoom_ ? confirmedCallId_ : 0);
+            }
         }
         emit eventReceived(event);
     });
@@ -450,9 +460,17 @@ bool Transport::send(QJsonObject obj) {
         return false;
     const bool isVoice = obj.value("type").toString() == "voice";
     int nextRoom = desiredRoom_;
+    QString voiceNonce;
     if (isVoice) {
         const bool active = obj.value("active").toBool();
         nextRoom = active ? obj.value("room").toInt(-1) : 0;
+        if (nextRoom != desiredRoom_) {
+            voiceNonce = obj.value("nonce").toString();
+            if (voiceNonce.isEmpty()) {
+                voiceNonce = QStringLiteral("v%1").arg(++nextVoiceNonce_);
+                obj.insert("nonce", voiceNonce);
+            }
+        }
     }
     const auto text = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     if (chat_->sendTextMessage(QString::fromUtf8(text)) <= 0)
@@ -461,6 +479,7 @@ bool Transport::send(QJsonObject obj) {
         if (confirmedCallId_)
             blockedCallId_ = confirmedCallId_;
         desiredRoom_ = nextRoom;
+        desiredRoomNonce_ = voiceNonce;
         if (udp_)
             udp_->setCallId(0);
     }

@@ -281,8 +281,7 @@ void UdpMediaClient::sendProbe(Channel channel, std::int64_t nowMs) {
     st.pendingToken = QRandomGenerator::global()->generate();
     st.lastProbeMs = nowMs;
     ++st.totalProbes;
-    const std::size_t pingSize = channel == Channel::Video ? videoProbePlainSize : 0;
-    sendDatagram(channel, buildPing(st.pendingToken, st.ready ? st.serverToken : 0, pingSize));
+    sendDatagram(channel, buildPing(st.pendingToken, st.ready ? st.serverToken : 0, videoProbePlainSize));
 }
 
 void UdpMediaClient::probeTick() {
@@ -482,7 +481,6 @@ void UdpMediaClient::readPending(Channel channel) {
                 if (probe->serverToken != 0 && (st.ready || probe->clientToken == st.pendingToken)) {
                     st.attemptsOnPort = 0;
                     st.totalProbes = 0;
-                    st.lastProbeRxMs = nowMs;
                     st.serverToken = probe->serverToken;
                     st.confirmRetries = 2;
                     sendDatagram(channel, buildAck(st.serverToken));

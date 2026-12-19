@@ -945,7 +945,7 @@ TEST_F(Network, OneWayUdpProbeKeepsVoiceOnWebSocketUntilConfirmed) {
               static_cast<ssize_t>(ping1.size()));
     std::uint8_t pongBuf[domain::udp::maxDatagram]{};
     const ssize_t pongLen = ::recvfrom(fd, pongBuf, sizeof pongBuf, 0, nullptr, nullptr);
-    ASSERT_GT(pongLen, 0);
+    ASSERT_EQ(pongLen, 1191);
     string pongPlain;
     ASSERT_TRUE(openServer(pongBuf, static_cast<std::size_t>(pongLen), pongPlain));
     const auto pong = domain::udp::parseProbe(pongPlain, domain::udp::PacketType::Pong);
@@ -1090,8 +1090,8 @@ TEST_F(Network, VideoMtuBlackholeFallsBackToWebSocketKeepingWatch) {
     Peer a(server, server.auth("Иван")), b(server, server.auth("Анна"));
     a.attach();
     b.attach();
-    a.voice(-1, {{"screen", true}});
-    b.voice(-1);
+    a.voice(-1, {{"screen", true}, {"screenVP8", true}, {"screenH264", true}});
+    b.voice(-1, {{"screenVP8", true}, {"screenH264", true}});
     b.watch(a, {b.id});
 
     const auto port = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(0).get<int>());
@@ -1160,18 +1160,32 @@ TEST_F(Network, VideoMtuBlackholeFallsBackToWebSocketKeepingWatch) {
     ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(ackLen), plain));
     ASSERT_EQ(domain::udp::parseAck(plain), pong->serverToken);
 
-    // Before MTU restriction, screen frames arrive over UDP.
-    const string udpFrame = string("\2") + string(600, 'u');
-    a.binary(udpFrame, true);
+    // Before MTU restriction, predicted screen keyframes arrive over UDP and populate RetransmitCache.
+    const string keyFrame = string("\2KH26\1\x01\0\0\0", 10) + string(600, 'k');
+    a.binary(keyFrame, true);
     const ssize_t fragLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
     ASSERT_GT(fragLen, 0);
     ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(fragLen), plain));
     const auto frag = domain::udp::parseFragment(plain);
     ASSERT_TRUE(frag.has_value());
-    EXPECT_EQ(frag->data, prefix(a.id) + udpFrame);
+    EXPECT_EQ(frag->data, prefix(a.id) + keyFrame);
 
-    // Simulate MTU <= 1100 blackhole on S2C: full-size 1191-byte Pongs are dropped, client resets with
-    // echoedToken=0; server must fall back to /video WebSocket WITHOUT losing the watch subscription.
+    // Unwatching must clear RetransmitCache so NACK for the old screen msgId gets no retransmission.
+    b.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array()}});
+    const auto staleNack = sealClient(counter++, domain::udp::buildNack({frag->header.msgId, {0}}));
+    ASSERT_EQ(::sendto(fd, staleNack.data(), staleNack.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(staleNack.size()));
+    timeval shortTv{};
+    shortTv.tv_usec = 150000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &shortTv, sizeof shortTv);
+    EXPECT_LT(::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr), 0);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    // Re-subscribe, then simulate MTU <= 1100 blackhole on S2C: full-size 1191-byte Pongs are dropped,
+    // client resets with echoedToken=0; server must fall back to /video WS WITHOUT losing watch.
+    b.watch(a, {b.id});
     const auto resetPing =
         sealClient(counter++, domain::udp::buildPing(0x20202020u, 0, domain::udp::videoProbePlainSize));
     ASSERT_EQ(::sendto(fd, resetPing.data(), resetPing.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
@@ -1180,7 +1194,7 @@ TEST_F(Network, VideoMtuBlackholeFallsBackToWebSocketKeepingWatch) {
     const ssize_t pongLen2 = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
     ASSERT_EQ(pongLen2, 1191); // Would be dropped by >1100B MTU filter on S2C.
 
-    const string wsFrame = string("\2") + string(2400, 'w');
+    const string wsFrame = string("\2KH26\1\x02\0\0\0", 10) + string(2400, 'w');
     a.binary(wsFrame, true);
     b.receive(a, wsFrame, true);
     ::close(fd);

@@ -464,9 +464,8 @@ struct UdpServer::Impl {
                         videoLost = true;
                         targetHub = hub;
                     }
-                    const std::size_t pongSize = header->channel == Channel::Video ? videoProbePlainSize : 0;
                     s.pushProbe(header->channel, fd, peerAddr, peerLen,
-                                buildPong(probe->clientToken, serverToken, pongSize));
+                                buildPong(probe->clientToken, serverToken, videoProbePlainSize));
                     notifyTx = true;
                 }
             } else if (type == PacketType::Ack) {
@@ -965,8 +964,16 @@ void UdpServer::discardVideo(std::uint64_t udpId, int sender, int kind) {
             s.activeVideo.reset();
             s.nextVideoTx = {};
         }
-        if (!sender && !kind)
+        if (!kind || kind == 2) {
             s.videoCache.clear();
+            s.nackOut.erase(std::remove_if(s.nackOut.begin(), s.nackOut.end(),
+                                           [](const ControlItem& item) {
+                                               return item.channel == Channel::Video && !item.plaintext.empty() &&
+                                                      static_cast<PacketType>(item.plaintext[0]) ==
+                                                          PacketType::Fragment;
+                                           }),
+                            s.nackOut.end());
+        }
     }
 }
 

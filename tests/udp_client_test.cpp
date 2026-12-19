@@ -102,15 +102,12 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
                 const auto probe = parseProbe(plain, PacketType::Ping);
                 if (!probe)
                     continue;
-                if (hdr.channel == Channel::Video)
-                    EXPECT_EQ(dgram.data().size(), int(overhead + videoProbePlainSize));
-                else
-                    EXPECT_EQ(dgram.data().size(), int(overhead + 9));
+                EXPECT_EQ(dgram.data().size(), int(overhead + videoProbePlainSize));
                 auto& ctr = hdr.channel == Channel::Audio ? serverAudioCounter : serverVideoCounter;
                 const auto sTok = hdr.channel == Channel::Audio ? audioServerToken : videoServerToken;
-                const std::size_t pongSize = hdr.channel == Channel::Video ? videoProbePlainSize : 0;
                 working.writeDatagram(
-                    sealServer(hdr.channel, udpId, ctr++, key, buildPong(probe->clientToken, sTok, pongSize)),
+                    sealServer(hdr.channel, udpId, ctr++, key,
+                               buildPong(probe->clientToken, sTok, videoProbePlainSize)),
                     dgram.senderAddress(), quint16(dgram.senderPort()));
             } else if (type == PacketType::Ack) {
                 const auto sTok = parseAck(plain);
@@ -358,7 +355,7 @@ TEST(UdpClient, ReassemblesLargeSlowJpegWithPeriodicCollectNacks) {
     EXPECT_EQ(done->payload, jpeg);
 }
 
-TEST(UdpClient, KeepsVideoDisabledWhenPathBlocksFullSizeVideoDatagrams) {
+TEST(UdpClient, KeepsAudioAndVideoDisabledWhenPathBlocksFullSizeDatagrams) {
     QUdpSocket server;
     ASSERT_TRUE(server.bind(QHostAddress::LocalHost, 0));
     const quint16 port = server.localPort();
@@ -371,7 +368,8 @@ TEST(UdpClient, KeepsVideoDisabledWhenPathBlocksFullSizeVideoDatagrams) {
     ASSERT_TRUE(decodeHex(udpKeyHex.toStdString(), key.data(), key.size()));
 
     std::uint64_t serverAudioCounter = 1, serverVideoCounter = 1;
-    int droppedBigPongs = 0;
+    int droppedAudioPongs = 0;
+    int droppedVideoPongs = 0;
 
     QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
         while (server.hasPendingDatagrams()) {
@@ -383,12 +381,14 @@ TEST(UdpClient, KeepsVideoDisabledWhenPathBlocksFullSizeVideoDatagrams) {
             const auto type = static_cast<PacketType>(plain[0]);
             if (type == PacketType::Ping) {
                 if (const auto probe = parseProbe(plain, PacketType::Ping)) {
-                    const std::size_t pongSize = hdr.channel == Channel::Video ? videoProbePlainSize : 0;
                     auto& ctr = hdr.channel == Channel::Audio ? serverAudioCounter : serverVideoCounter;
-                    const auto out =
-                        sealServer(hdr.channel, udpId, ctr++, key, buildPong(probe->clientToken, 0x42u, pongSize));
+                    const auto out = sealServer(hdr.channel, udpId, ctr++, key,
+                                                buildPong(probe->clientToken, 0x42u, videoProbePlainSize));
                     if (out.size() > 1100) {
-                        ++droppedBigPongs;
+                        if (hdr.channel == Channel::Audio)
+                            ++droppedAudioPongs;
+                        else
+                            ++droppedVideoPongs;
                         continue; // Simulate path MTU blackhole dropping >1100-byte S2C datagrams.
                     }
                     server.writeDatagram(out, dgram.senderAddress(), quint16(dgram.senderPort()));
@@ -405,7 +405,8 @@ TEST(UdpClient, KeepsVideoDisabledWhenPathBlocksFullSizeVideoDatagrams) {
 
     UdpMediaClient client;
     client.configure(QStringLiteral("127.0.0.1"), {port}, udpIdHex, udpKeyHex);
-    ASSERT_TRUE(waitUntil([&] { return client.audioReady() && droppedBigPongs >= 1; }, 3000));
+    ASSERT_TRUE(waitUntil([&] { return droppedAudioPongs >= 1 && droppedVideoPongs >= 1; }, 3000));
+    EXPECT_FALSE(client.audioReady());
     EXPECT_FALSE(client.videoReady());
 }
 

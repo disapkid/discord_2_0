@@ -183,15 +183,20 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
         return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
                a.client.udpCallId() != firstCallId;
     })) << "UDP callId did not rotate across room switch" << (a.error + b.error).toStdString();
-    // Rapid leave + rejoin to the same room before the intermediate leave reply arrives must keep
-    // outgoing audio and camera working without needing an extra voice command.
+    // Rapid leave + failed join to nonexistent room + rejoin to the same room before replies arrive:
+    // the error for the invalid room must NOT cancel the subsequent valid join.
     const auto switchedCallId = a.client.udpCallId();
     const QJsonObject leaveVoice{{"type", "voice"}, {"active", false}};
-    ASSERT_TRUE(a.client.send(leaveVoice) && a.client.send(join)) << "Rapid rejoin not queued";
+    QJsonObject badJoin = join;
+    badJoin.insert("room", -9999);
+    a.error.clear();
+    ASSERT_TRUE(a.client.send(leaveVoice) && a.client.send(badJoin) && a.client.send(join))
+        << "Rapid rejoin with intermediate invalid room not queued";
     ASSERT_TRUE(wait([&] {
-        return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
-               a.client.udpCallId() != switchedCallId;
-    })) << "UDP callId did not recover after rapid leave+rejoin" << (a.error + b.error).toStdString();
+        return !a.error.isEmpty() && a.member(a.id).value("room").toInt() == -1 &&
+               a.client.udpCallId() != 0 && a.client.udpCallId() != switchedCallId;
+    })) << "UDP callId did not recover after rapid leave+badJoin+rejoin" << (a.error + b.error).toStdString();
+    a.error.clear();
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());
