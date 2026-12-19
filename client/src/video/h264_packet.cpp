@@ -7,7 +7,7 @@
 namespace screen {
 // Require one Annex B access unit per packet and in-band SPS/PPS at every
 // restart. Never trust the wire key flag on its own after a dropped frame.
-bool checkAccessUnit(QByteArrayView bytes, bool key) {
+bool checkAccessUnit(QByteArrayView bytes, bool key, H264Profile profile) {
     constexpr QByteArrayView prefix("\0\0\1", 3);
     auto pos = bytes.indexOf(prefix);
     if (pos != 0 && !(pos == 1 && bytes.front() == 0))
@@ -26,6 +26,12 @@ bool checkAccessUnit(QByteArrayView bytes, bool key) {
         switch (header & 31) {
         case 7:
             if (!key || slice)
+                return false;
+            // Some drivers generate their own SPS. Check profile_idc, constraint_set1_flag
+            // and level_idc in the emitted stream before forwarding an RTC restart.
+            if (profile == H264Profile::ConstrainedBaseline42 &&
+                (end - start < 5 || bytes[start + 1] != 66 || !(bytes[start + 2] & 0x40) ||
+                 bytes[start + 3] != 42))
                 return false;
             sps = true;
             break;

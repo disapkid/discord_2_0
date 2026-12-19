@@ -27,7 +27,8 @@ QImage FrameConverter::fit(const QImage& image) {
     return scaled;
 }
 
-bool FrameConverter::toNv12(const QImage& image, uint8_t* y, int strideY, uint8_t* uv, int strideUV) {
+bool FrameConverter::toNv12(const QImage& image, uint8_t* y, int strideY, uint8_t* uv, int strideUV,
+                            Matrix matrix) {
     if (!y || !uv || strideY < width || strideUV < width)
         return false;
     const auto src = fit(image);
@@ -42,8 +43,10 @@ bool FrameConverter::toNv12(const QImage& image, uint8_t* y, int strideY, uint8_
         for (int i = 0; i < height / 2; ++i)
             std::memset(uv + i * strideUV, 128, width);
     }
+    const auto* constants =
+        matrix == Matrix::Bt601 ? &libyuv::kArgbI601Constants : &libyuv::kArgbH709Constants;
     return libyuv::ARGBToNV12Matrix(src.constBits(), int(src.bytesPerLine()), y + top * strideY + left,
-                                    strideY, uv + (top / 2) * strideUV + left, strideUV,
-                                    &libyuv::kArgbH709Constants, w, h) == 0;
+                                    strideY, uv + (top / 2) * strideUV + left, strideUV, constants, w,
+                                    h) == 0;
 }
 } // namespace screen

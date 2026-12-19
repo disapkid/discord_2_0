@@ -26,19 +26,24 @@ struct Device {
     const char* codec;
     const char* label;
     QByteArray node;
+    bool webRtc = false;
 };
 
-std::vector<Device> devices() {
+std::vector<Device> devices(bool webRtc) {
 #ifdef Q_OS_LINUX
-    std::vector<Device> result{{Engine::Nvenc, "h264_nvenc", "NVENC", {}}};
+    std::vector<Device> result;
+    if (!webRtc)
+        result.push_back({Engine::Nvenc, "h264_nvenc", "NVENC", {}});
     // On hybrid machines the first render node need not support H.264 encoding.
     const QDir drm(QStringLiteral("/dev/dri"));
     const auto nodes =
         drm.entryList({QStringLiteral("renderD[0-9]*")}, QDir::System | QDir::NoSymLinks, QDir::Name);
     for (const auto& node : nodes)
-        result.push_back({Engine::Vaapi, "h264_vaapi", "VAAPI", drm.filePath(node).toLocal8Bit()});
+        result.push_back({Engine::Vaapi, "h264_vaapi", "VAAPI", drm.filePath(node).toLocal8Bit(), webRtc});
     return result;
 #else
+    if (webRtc)
+        return {};
     // The native NVENC path runs before this class on Windows.
     return {{Engine::Amf, "h264_amf", "AMF", {}},
             {Engine::Qsv, "h264_qsv", "QSV", {}},
@@ -118,8 +123,11 @@ struct Session {
         codec->max_b_frames = 0;
         codec->gop_size = stream::keyInterval;
         codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        codec->profile = AV_PROFILE_H264_HIGH;
-        codec->colorspace = AVCOL_SPC_BT709;
+        codec->profile = device.webRtc ? AV_PROFILE_H264_CONSTRAINED_BASELINE : AV_PROFILE_H264_HIGH;
+        if (device.webRtc)
+            codec->level = 42; // 120 x 68 macroblocks at 60 fps exceed level 4.1.
+        // The RTC receiver uses libyuv's limited-range BT.601 I420ToARGB matrix.
+        codec->colorspace = device.webRtc ? AVCOL_SPC_SMPTE170M : AVCOL_SPC_BT709;
         codec->color_range = AVCOL_RANGE_MPEG;
         codec->color_primaries = AVCOL_PRI_BT709;
         codec->color_trc = AVCOL_TRC_BT709;
@@ -128,8 +136,10 @@ struct Session {
     }
 
     AVFrame* convert(const QImage& image) {
+        const auto matrix = device.webRtc ? FrameConverter::Matrix::Bt601 : FrameConverter::Matrix::Bt709;
         if (av_frame_make_writable(input) < 0 ||
-            !converter.toNv12(image, input->data[0], input->linesize[0], input->data[1], input->linesize[1]))
+            !converter.toNv12(image, input->data[0], input->linesize[0], input->data[1], input->linesize[1],
+                              matrix))
             return nullptr;
         if (device.engine != Engine::Vaapi)
             return input;
@@ -140,11 +150,18 @@ struct Session {
         return surface;
     }
 
-    QByteArray wrap(quint32 sequence, bool key) const {
+    QByteArray output(quint32 sequence, bool key, qint64 nowMs) {
         if (!packet->data || packet->size <= 0 || packet->size > stream::packetLimit - videoHeader ||
             (packet->flags & AV_PKT_FLAG_CORRUPT))
             return {};
         const QByteArrayView data(reinterpret_cast<const char*>(packet->data), packet->size);
+        if (device.webRtc) {
+            if (checkAccessUnit(data, true, H264Profile::ConstrainedBaseline42))
+                lastKey = nowMs;
+            else if (key || !checkAccessUnit(data, false))
+                return {};
+            return data.toByteArray();
+        }
         auto result = h264Packet(data, sequence, key);
         // Some Windows drivers return the Annex B SPS/PPS separately from the IDR.
         if (result.isEmpty() && codec->extradata && codec->extradata_size > 0 &&
@@ -153,6 +170,8 @@ struct Session {
             joined.append(data);
             result = h264Packet(joined, sequence, true);
         }
+        if (isKeyframe(result))
+            lastKey = nowMs;
         return result;
     }
 
@@ -192,10 +211,7 @@ struct Session {
                 --discard;
                 continue;
             }
-            auto result = wrap(sequence, key);
-            if (isKeyframe(result))
-                lastKey = nowMs;
-            return result;
+            return output(sequence, key, nowMs);
         }
         return {};
     }
@@ -261,9 +277,25 @@ struct FfmpegEncoder::State {
 };
 
 QByteArray FfmpegEncoder::encode(const QImage& image, qint64 nowMs, int pressure, bool forceKey) {
+    return encodeFrame(image, nowMs, stream::bitrate(pressure), forceKey, false);
+}
+
+bool FfmpegEncoder::vaapiAvailable() {
+    return avcodec_find_encoder_by_name("h264_vaapi") && !devices(true).empty();
+}
+
+QByteArray FfmpegEncoder::encodeVaapi(const QImage& image, qint64 nowMs, int bitrate, bool forceKey) {
+    if (image.size() != QSize(stream::width, stream::height) || bitrate <= 0 || bitrate > stream::bitrate(0))
+        return {};
+    return encodeFrame(image, nowMs, bitrate, forceKey, true);
+}
+
+QByteArray FfmpegEncoder::encodeFrame(const QImage& image, qint64 nowMs, int bitrate, bool forceKey,
+                                      bool webRtc) {
     if (image.isNull())
         return {};
-    const int bitrate = stream::bitrate(pressure);
+    if (state && state->device.webRtc != webRtc)
+        state.reset();
     if (state) {
         auto packet = state->encode(image, nowMs, bitrate, forceKey, sequence);
         if (!packet.isEmpty())
@@ -272,7 +304,7 @@ QByteArray FfmpegEncoder::encode(const QImage& image, qint64 nowMs, int pressure
             state.reset();
         return packet;
     }
-    for (const auto& device : devices()) {
+    for (const auto& device : devices(webRtc)) {
         if (!avcodec_find_encoder_by_name(device.codec))
             continue;
         auto candidate = std::make_unique<State>(device);
@@ -293,6 +325,12 @@ QString FfmpegEncoder::name() const {
 namespace screen {
 struct FfmpegEncoder::State {};
 QByteArray FfmpegEncoder::encode(const QImage&, qint64, int, bool) {
+    return {};
+}
+bool FfmpegEncoder::vaapiAvailable() {
+    return false;
+}
+QByteArray FfmpegEncoder::encodeVaapi(const QImage&, qint64, int, bool) {
     return {};
 }
 QString FfmpegEncoder::name() const {

@@ -44,6 +44,73 @@ TEST(Ffmpeg, RequiresIdrForRestart) {
     ASSERT_TRUE(screen::h264Packet(delta, 18, true).isEmpty());
     ASSERT_TRUE(screen::h264Packet(QByteArray::fromHex("00000165b849"), 18, true).isEmpty());
 }
+
+TEST(Ffmpeg, WebRtcNv12MatchesLimitedBt601) {
+    using namespace screen::stream;
+    constexpr int stride = width + 32;
+    QByteArray y(stride * height, 'x'), uv(stride * height / 2, 'x');
+    auto* luma = reinterpret_cast<quint8*>(y.data());
+    auto* chroma = reinterpret_cast<quint8*>(uv.data());
+    QImage image(width, height, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    screen::FrameConverter converter;
+    ASSERT_TRUE(converter.toNv12(image, luma, stride, chroma, stride, screen::FrameConverter::Matrix::Bt601));
+    for (int row : {0, height / 2 - 1}) {
+        const auto* yy = luma + 2 * row * stride;
+        const auto* cc = chroma + row * stride;
+        EXPECT_NEAR(yy[width - 1], 81, 2);
+        EXPECT_NEAR(cc[width - 2], 90, 2);
+        EXPECT_NEAR(cc[width - 1], 240, 2);
+        EXPECT_EQ(yy[width], 'x');
+        EXPECT_EQ(cc[width], 'x');
+    }
+}
+
+TEST(Ffmpeg, WebRtcRequiresConstrainedBaselineLevel42AtRestart) {
+    constexpr auto profile = screen::H264Profile::ConstrainedBaseline42;
+    const auto sps = QByteArray::fromHex("000000016742402ada0280");
+    const auto pps = QByteArray::fromHex("00000168ce3880");
+    const auto idr = QByteArray::fromHex("00000165b849");
+    ASSERT_TRUE(screen::checkAccessUnit(sps + pps + idr, true, profile));
+    EXPECT_FALSE(screen::checkAccessUnit(sps + idr, true, profile));
+    EXPECT_FALSE(screen::checkAccessUnit(pps + idr, true, profile));
+    for (const auto& wrongSps : {QByteArray::fromHex("0000016764002ada0280"), // High
+                                 QByteArray::fromHex("0000016742002ada0280"), // Baseline
+                                 QByteArray::fromHex("00000167424029da0280"), // Level 4.1
+                                 QByteArray::fromHex("000001674240")}) {
+        EXPECT_FALSE(screen::checkAccessUnit(wrongSps + pps + idr, true, profile));
+        EXPECT_FALSE(screen::checkAccessUnit(sps + wrongSps + pps + idr, true, profile));
+    }
+}
+
+TEST(Ffmpeg, WebRtcVaapiProducesAnnexBOrReportsUnavailable) {
+    using namespace screen::stream;
+    screen::FfmpegEncoder encoder;
+    QImage image(width, height, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    EXPECT_TRUE(encoder.encodeVaapi({}, 0, bitrate(0), false).isEmpty());
+    EXPECT_TRUE(encoder.encodeVaapi(QImage(1280, 720, QImage::Format_RGB32), 0, bitrate(0), false).isEmpty());
+    EXPECT_TRUE(encoder.encodeVaapi(image, 0, 0, false).isEmpty());
+    EXPECT_TRUE(encoder.encodeVaapi(image, 0, bitrate(0) + 1, false).isEmpty());
+    ASSERT_TRUE(encoder.name().isEmpty());
+    const bool available = screen::FfmpegEncoder::vaapiAvailable();
+    auto bytes = encoder.encodeVaapi(image, 0, bitrate(0), false);
+    if (bytes.isEmpty()) {
+        EXPECT_TRUE(encoder.name().isEmpty());
+        ASSERT_FALSE(qEnvironmentVariableIntValue("KRUG_REQUIRE_RTC_VAAPI"));
+        std::puts("VAAPI H.264 unavailable. Verified the WebRTC fallback signal.");
+        return;
+    }
+    ASSERT_TRUE(available);
+    ASSERT_EQ(encoder.name(), QStringLiteral("VAAPI"));
+    constexpr auto profile = screen::H264Profile::ConstrainedBaseline42;
+    ASSERT_TRUE(screen::checkAccessUnit(bytes, true, profile));
+    ASSERT_TRUE(screen::checkAccessUnit(encoder.encodeVaapi(image, 17, bitrate(0), false), false));
+    image.fill(Qt::blue);
+    ASSERT_TRUE(screen::checkAccessUnit(encoder.encodeVaapi(image, 34, bitrate(0), true), true, profile));
+    ASSERT_TRUE(screen::checkAccessUnit(encoder.encodeVaapi(image, 51, bitrate(1), false), true, profile));
+    ASSERT_TRUE(screen::checkAccessUnit(encoder.encodeVaapi(image, 68, bitrate(1), false), false));
+}
 } // namespace
 
 TEST(Ffmpeg, HardwareRoundTrip) {
