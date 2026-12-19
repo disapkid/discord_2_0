@@ -84,6 +84,7 @@ class Window : public QWidget {
     bool activeScreen(int id) const;
 
     void updateStreamSound();
+    void toggleStreamMute();
     // Stop painting immediately, even if a packet or decoder job is still in flight.
     void resetWatch();
 

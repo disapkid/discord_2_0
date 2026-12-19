@@ -185,6 +185,13 @@ Window::Window() {
             #head {border-bottom:1px solid #32333d;} #center {background:#202127;}
             #voice,#ring {background:#1e2c2d;} #video {background:#13141a;}
             #watchBar {background:#191920;}
+            #streamControlPill {background:rgba(18, 19, 26, 220); border:1px solid rgba(255, 255, 255, 26); border-radius:11px;}
+            #streamTileMute,#streamTileFullscreen {border:none; border-radius:8px; background:transparent;}
+            #streamTileMute:hover,#streamTileFullscreen:hover {background:rgba(255, 255, 255, 28);}
+            #streamTileMute:pressed,#streamTileFullscreen:pressed {background:rgba(255, 255, 255, 42);}
+            #streamTileMute:disabled {background:transparent;}
+            #streamTileMute[muted="true"] {background:rgba(255, 130, 142, 42);}
+            #streamTileMute[muted="true"]:hover {background:rgba(255, 130, 142, 66);}
             #systemSound {font-size:12px; color:#d5e8e5; spacing:6px; padding:3px 0;}
             #systemSound:disabled {color:#839490;}
             #streamVolume::groove:horizontal,#peerVolume::groove:horizontal {height:4px; background:#494855; border-radius:2px;}

@@ -208,16 +208,108 @@ void Night::paintEvent(QPaintEvent*) {
     poly("#12131e", {{0, 498}, {134, 493}, {265, 521}, {369, 578}, {510, 529}, {510, 670}, {0, 670}});
 }
 
-Tile::Tile(QString title) : title(title) {
+Tile::Tile(QString title, bool stream, bool fullscreen)
+    : title(std::move(title)), stream(stream), fullscreen(fullscreen) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMinimumSize(44, 40);
-    setCursor(Qt::PointingHandCursor);
-    setToolTip("Нажмите, чтобы развернуть");
+
+    controlPill = box("streamControlPill");
+    controlPill->setParent(this);
+    auto* bar = row(controlPill, fullscreen ? 8 : 5, fullscreen ? 6 : 4, fullscreen ? 6 : 4);
+    const int buttonSize = fullscreen ? 38 : 30;
+    const int iconSize = fullscreen ? 19 : 16;
+
+    if (stream) {
+        muteButton = tool("headphone-off", "Показ без звука", weak, buttonSize, iconSize);
+        muteButton->setObjectName("streamTileMute");
+        muteButton->setEnabled(false);
+        connect(muteButton, &QToolButton::clicked, this, [this] {
+            if (onMuteToggle)
+                onMuteToggle();
+        });
+        bar->addWidget(muteButton);
+    }
+
+    const QString fsTitle = fullscreen ? "Выйти из полноэкранного режима" : "Войти в полноэкранный режим";
+    fullscreenButton = tool(fullscreen ? "minimize" : "maximize", fsTitle, "#f1f1f5", buttonSize, iconSize);
+    fullscreenButton->setObjectName("streamTileFullscreen");
+    connect(fullscreenButton, &QToolButton::clicked, this, [this] {
+        if (this->fullscreen)
+            close();
+        else
+            openFullscreen();
+    });
+    bar->addWidget(fullscreenButton);
+
+    if (fullscreen) {
+        setMouseTracking(true);
+        controlPill->setMouseTracking(true);
+        controlPill->installEventFilter(this);
+        if (muteButton) {
+            muteButton->setMouseTracking(true);
+            muteButton->installEventFilter(this);
+        }
+        fullscreenButton->setMouseTracking(true);
+        fullscreenButton->installEventFilter(this);
+        hideTimer.setSingleShot(true);
+        connect(&hideTimer, &QTimer::timeout, this, [this] {
+            if (controlPill && !controlPill->underMouse()) {
+                controlPill->hide();
+                update();
+            }
+        });
+        hideTimer.start(2500);
+        new QShortcut(QKeySequence(Qt::Key_Escape), this, [this] { close(); });
+    }
+
+    updateAudioButton();
+    controlPill->show();
+    controlPill->raise();
+    layoutControls();
 }
 
 Tile::~Tile() {
     if (big)
         big->close();
+}
+
+void Tile::layoutControls() {
+    if (!controlPill)
+        return;
+    controlPill->adjustSize();
+    const int margin = fullscreen ? 18 : 8;
+    const QSize size = controlPill->sizeHint();
+    controlPill->setGeometry(qMax(margin, width() - size.width() - margin),
+                             qMax(margin, height() - size.height() - margin), size.width(), size.height());
+}
+
+void Tile::updateAudioButton() {
+    if (!muteButton)
+        return;
+    const QString hint = audioHint.isEmpty() ? QString("Показ без звука") : audioHint;
+    const bool activeMuted = audioAvailable && audioMuted;
+    const QString iconName = (audioAvailable && !audioMuted) ? "volume-2" : "headphone-off";
+    const QString ink = !audioAvailable ? "#7c7e8d" : activeMuted ? red : "#f1f1f5";
+    const int iconSize = fullscreen ? 19 : 16;
+    muteButton->setEnabled(audioAvailable);
+    muteButton->setIcon(icon(iconName, ink, iconSize));
+    muteButton->setToolTip(hint);
+    muteButton->setAccessibleName(hint);
+    if (muteButton->property("muted").toBool() != activeMuted) {
+        muteButton->setProperty("muted", activeMuted);
+        muteButton->style()->unpolish(muteButton);
+        muteButton->style()->polish(muteButton);
+    }
+}
+
+void Tile::showControls() {
+    if (controlPill && !controlPill->isVisible()) {
+        controlPill->show();
+        layoutControls();
+        update();
+    }
+    if (fullscreen)
+        hideTimer.start(2500);
 }
 
 void Tile::setStreamInfo(const QString& info) {
@@ -229,8 +321,25 @@ void Tile::setStreamInfo(const QString& info) {
         stats.restart();
         update();
     }
-    const auto hint = isWindow() ? "Нажмите на видео или Esc для выхода" : "Нажмите, чтобы развернуть";
-    setToolTip(info + "\nОтрисовка " + QString::number(qMax(0, displayedRate)) + " к/с\n" + hint);
+    QString tip = info + "\nОтрисовка " + QString::number(qMax(0, displayedRate)) + " к/с";
+    if (fullscreen)
+        tip += "\nEsc — выйти из полноэкранного режима";
+    setToolTip(tip);
+}
+
+void Tile::setAudioState(bool available, bool muted, const QString& hint) {
+    audioAvailable = available;
+    audioMuted = muted;
+    audioHint = hint;
+    updateAudioButton();
+    if (big)
+        big->setAudioState(available, muted, hint);
+}
+
+void Tile::setMuteHandler(std::function<void()> handler) {
+    onMuteToggle = std::move(handler);
+    if (big)
+        big->setMuteHandler(onMuteToggle);
 }
 
 void Tile::setImage(QImage image) {
@@ -246,9 +355,15 @@ void Tile::setImage(QImage image) {
 void Tile::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
+    const int radius = fullscreen ? 0 : 8;
+    if (radius > 0) {
+        QPainterPath clip;
+        clip.addRoundedRect(rect(), radius, radius);
+        p.setClipPath(clip);
+    }
     p.setBrush(QColor("#101116"));
     p.setPen(Qt::NoPen);
-    p.drawRoundedRect(rect(), 8, 8);
+    p.drawRect(rect());
     if (!frame.isNull()) {
         QRect target(QPoint(), frame.size().scaled(size(), Qt::KeepAspectRatio));
         target.moveCenter(rect().center());
@@ -266,40 +381,87 @@ void Tile::paintEvent(QPaintEvent*) {
             count = 0;
         }
     }
+    if (!controlPill || !controlPill->isVisible())
+        return;
+
+    const int scrimHeight = qMin(height(), fullscreen ? 96 : 68);
+    QLinearGradient scrim(0, height() - scrimHeight, 0, height());
+    scrim.setColorAt(0.0, QColor(12, 13, 18, 0));
+    scrim.setColorAt(1.0, QColor(12, 13, 18, 200));
+    p.fillRect(0, height() - scrimHeight, width(), scrimHeight, scrim);
+
+    const int margin = fullscreen ? 18 : 8;
+    const int maxBadgeWidth = controlPill->x() - margin - 10;
+    if (maxBadgeWidth < 48)
+        return;
+
     QString caption = title;
     if (displayedRate >= 0 && width() >= 370)
         caption += QString("  ·  %1×%2  ·  %3 к/с").arg(frame.width()).arg(frame.height()).arg(displayedRate);
-    QString s = fontMetrics().elidedText(caption, Qt::ElideRight, qMax(10, width() - 44));
-    QRect name(6, height() - 29, fontMetrics().horizontalAdvance(s) + 16, 23);
-    p.setBrush(QColor(14, 15, 20, 180));
-    p.drawRoundedRect(name, 5, 5);
-    p.setPen(Qt::white);
-    p.drawText(name, Qt::AlignCenter, s);
-    icon("maximize", "#ffffff", 16).paint(&p, width() - 23, height() - 24, 16, 16);
+    const int dotSpace = stream ? 14 : 0;
+    const int padX = fullscreen ? 12 : 9;
+    const QString elided =
+        fontMetrics().elidedText(caption, Qt::ElideRight, qMax(10, maxBadgeWidth - padX * 2 - dotSpace));
+    const int badgeHeight = fullscreen ? 34 : 26;
+    const int badgeWidth =
+        qMin(maxBadgeWidth, fontMetrics().horizontalAdvance(elided) + padX * 2 + dotSpace);
+    const int badgeY = qMax(margin, controlPill->y() + (controlPill->height() - badgeHeight) / 2);
+    const QRect badge(margin, badgeY, badgeWidth, badgeHeight);
+
+    p.setBrush(QColor(18, 19, 26, 215));
+    p.setPen(QPen(QColor(255, 255, 255, 26), 1));
+    p.drawRoundedRect(badge, 8, 8);
+    p.setPen(Qt::NoPen);
+    if (stream) {
+        p.setBrush(QColor("#e54865"));
+        p.drawEllipse(QPointF(badge.left() + padX + 3.5, badge.center().y() + 0.5), 3.5, 3.5);
+    }
+    p.setPen(QColor("#f1f1f5"));
+    const QRect textRect(badge.left() + padX + dotSpace, badge.top(), badge.width() - padX * 2 - dotSpace,
+                         badge.height());
+    p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
 }
 
-void Tile::mousePressEvent(QMouseEvent*) {
-    if (isWindow()) {
-        close();
-        return;
+void Tile::resizeEvent(QResizeEvent* e) {
+    QWidget::resizeEvent(e);
+    layoutControls();
+}
+
+void Tile::mouseMoveEvent(QMouseEvent* e) {
+    QWidget::mouseMoveEvent(e);
+    if (fullscreen)
+        showControls();
+}
+
+bool Tile::eventFilter(QObject* watched, QEvent* event) {
+    if (fullscreen && (watched == controlPill || watched == muteButton || watched == fullscreenButton)) {
+        if (event->type() == QEvent::Enter || event->type() == QEvent::MouseMove)
+            showControls();
+        else if (event->type() == QEvent::Leave && watched == controlPill)
+            hideTimer.start(2500);
     }
+    return QWidget::eventFilter(watched, event);
+}
+
+void Tile::openFullscreen() {
     if (!big) {
-        big = new Tile(title);
+        big = new Tile(title, stream, true);
         big->setAttribute(Qt::WA_DeleteOnClose);
         connect(big, &QObject::destroyed, this, [this] {
             stats.invalidate();
             count = 0;
             update();
         });
+        big->setMuteHandler(onMuteToggle);
+        big->setAudioState(audioAvailable, audioMuted, audioHint);
         big->setImage(frame);
         big->setWindowTitle(title);
-        big->setToolTip("Нажмите на видео или Esc для выхода");
         if (!streamInfo.isEmpty())
             big->setStreamInfo(streamInfo);
-        new QShortcut(QKeySequence(Qt::Key_Escape), big.data(), [w = big.data()] { w->close(); });
     }
     big->showFullScreen();
     big->raise();
+    big->activateWindow();
 }
 
 Preview::Preview() {

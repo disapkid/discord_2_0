@@ -225,6 +225,37 @@ struct WatchTest {
         w.streamMute->click();
         ASSERT_TRUE(!w.streamVolume->value() && MediaTest::silent(w.media)) << "Stream mute";
         w.streamMute->click();
+        auto* tile = w.tiles.value(qint64(first.me) * 3 + 2);
+        ASSERT_NE(tile, nullptr) << "Stream tile missing";
+        QTest::mouseClick(tile, Qt::LeftButton, Qt::NoModifier, tile->rect().center());
+        ASSERT_EQ(tile->fullscreenTile(), nullptr) << "Clicking stream video must not enter fullscreen";
+        auto* tileMute = tile->findChild<QToolButton*>("streamTileMute");
+        auto* tileFs = tile->findChild<QToolButton*>("streamTileFullscreen");
+        ASSERT_TRUE(tileMute && tileMute->isVisible() && tileMute->isEnabled()) << "Stream tile mute button";
+        ASSERT_TRUE(tileFs && tileFs->isVisible() && tileFs->isEnabled()) << "Stream tile fullscreen button";
+        tileMute->click();
+        ASSERT_TRUE(!w.streamVolume->value() && MediaTest::silent(w.media)) << "Stream tile mute";
+        tileMute->click();
+        ASSERT_GT(w.streamVolume->value(), 0) << "Stream tile unmute";
+        tileFs->click();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return tile->fullscreenTile() && tile->fullscreenTile()->isVisible(); },
+                                    8000))
+            << "Enter fullscreen via button";
+        auto* full = tile->fullscreenTile();
+        QTest::mouseClick(full, Qt::LeftButton, Qt::NoModifier, full->rect().center());
+        ASSERT_TRUE(tile->fullscreenTile() && tile->fullscreenTile()->isVisible())
+            << "Clicking fullscreen video must not exit fullscreen";
+        auto* fullMute = full->findChild<QToolButton*>("streamTileMute");
+        auto* fullFs = full->findChild<QToolButton*>("streamTileFullscreen");
+        ASSERT_TRUE(fullMute && fullMute->isVisible() && fullMute->isEnabled()) << "Fullscreen mute button";
+        ASSERT_TRUE(fullFs && fullFs->isVisible() && fullFs->isEnabled()) << "Fullscreen exit button";
+        fullMute->click();
+        ASSERT_TRUE(!w.streamVolume->value() && MediaTest::silent(w.media)) << "Fullscreen stream mute";
+        fullMute->click();
+        ASSERT_GT(w.streamVolume->value(), 0) << "Fullscreen stream unmute";
+        fullFs->click();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !tile->fullscreenTile(); }, 8000))
+            << "Exit fullscreen via button";
         ASSERT_NO_FATAL_FAILURE(click(second));
         ASSERT_TRUE(QTest::qWaitFor([&] { return joined(second); }, 8000)) << "Switch stream";
         ASSERT_TRUE(!w.streamVolume->isVisible() && MediaTest::silent(w.media)) << "Old sound after switch";
