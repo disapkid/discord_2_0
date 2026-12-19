@@ -17,6 +17,9 @@ endfunction()
 
 function(install_library name)
   set(build "${root}/build/${name}")
+  if(DEFINED CMAKE_CXX_FLAGS_RELEASE)
+    list(APPEND ARGN "-DCMAKE_CXX_FLAGS_RELEASE=${CMAKE_CXX_FLAGS_RELEASE}")
+  endif()
   execute_process(COMMAND "${CMAKE_COMMAND}" -G Ninja -S "${${name}}" -B "${build}"
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_INSTALL_LIBDIR=lib
       "-DCMAKE_INSTALL_PREFIX=${prefix}" "-DCMAKE_PREFIX_PATH=${prefix}"
@@ -45,4 +48,5 @@ install_library(jsoncpp -DJSONCPP_WITH_TESTS=OFF -DBUILD_OBJECT_LIBS=OFF)
 install_library(trantor -DBUILD_C-ARES=OFF -DTRANTOR_USE_TLS=openssl
                 "-DCMAKE_CXX_FLAGS=-Wno-error=unused-result -Wno-error=deprecated-declarations")
 install_library(drogon -DUSE_SUBMODULE=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF
+                "-DKRUG_DROGON_PCH=${KRUG_DROGON_PCH}"
                 -DBUILD_CTL=OFF -DBUILD_BROTLI=OFF -DBUILD_EXAMPLES=OFF -DBUILD_YAML_CONFIG=OFF)

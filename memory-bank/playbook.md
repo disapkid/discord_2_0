@@ -21,6 +21,8 @@ ctest --test-dir build-server --output-on-failure
 
 Сервер собирается на Linux и macOS. Команда `python3 tests/architecture_test.py` собирает и запускает GoogleTest в `build-architecture` без Qt или сервера. Проверяются расположение исходников и прямые include в полном репозитории. Интеграционный тест запускает временный сервер с отдельной базой на loopback. Нужен доступ к локальным портам.
 
+В Docker зависимости сервера собираются отдельным слоем до копирования исходников. Для небольших VPS используется один поток, флаги `-O1 -DNDEBUG` и предкомпиляция общих заголовков C++ для Drogon. Чтобы воспроизвести эту часть сборки отдельно, запусти `CMAKE_BUILD_PARALLEL_LEVEL=1 cmake -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DKRUG_DROGON_PCH=ON -P server/install-drogon.cmake` в чистом каталоге исходников.
+
 ## Правила и навыки агентов
 
 Общие правила меняй в [AGENTS.md](../AGENTS.md), навыки — в [.agents/skills](../.agents/skills). [CLAUDE.md](../CLAUDE.md) и [GEMINI.md](../GEMINI.md) импортируют правила. Claude Code находит все навыки через симлинк `.claude/skills` на общий каталог. Codex и Gemini CLI читают его напрямую.

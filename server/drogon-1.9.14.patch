@@ -1,3 +1,13 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,3 +65,7 @@
+ add_library(${PROJECT_NAME})
++if (KRUG_DROGON_PCH)
++    target_precompile_headers(${PROJECT_NAME} PRIVATE
++        <algorithm> <functional> <future> <memory> <sstream> <unordered_map> <vector>)
++endif ()
+ if (BUILD_SHARED_LIBS)
+     find_package(Threads)
 --- a/lib/src/HttpRequestParser.h
 +++ b/lib/src/HttpRequestParser.h
 @@ -135,4 +135,5 @@

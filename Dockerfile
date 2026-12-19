@@ -3,12 +3,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ cmake ninja-build patch pkg-config ca-certificates zlib1g-dev uuid-dev libsqlite3-dev libssl-dev libgtest-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY server/install-drogon.cmake server/drogon-1.9.14.patch server/
-RUN CMAKE_BUILD_PARALLEL_LEVEL=1 cmake -P server/install-drogon.cmake
+ARG KRUG_RELEASE_FLAGS="-O1 -DNDEBUG"
+RUN CMAKE_BUILD_PARALLEL_LEVEL=1 cmake -DCMAKE_CXX_FLAGS_RELEASE="${KRUG_RELEASE_FLAGS}" \
+    -DKRUG_DROGON_PCH=ON -P server/install-drogon.cmake
 COPY CMakeLists.txt start.sh ./
 COPY server/ server/
 COPY vendor/ vendor/
 COPY tests/ tests/
-RUN cmake -B build -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+RUN cmake -B build -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="${KRUG_RELEASE_FLAGS}" \
  && cmake --build build --parallel 1 \
  && ctest --test-dir build --no-tests=error --output-on-failure \
  && strip build/krug
