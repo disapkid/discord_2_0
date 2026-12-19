@@ -1003,6 +1003,7 @@ TEST_F(Network, DelayedUdpVoiceFromPrivateCallIsDroppedInPublicRoom) {
     for (const auto& u : dmUsers)
         if (u["id"] != a.id)
             EXPECT_FALSE(u.contains("callId"));
+    EXPECT_EQ(b.wait("ring").at("channel"), dm);
     b.voice(dm);
     c.voice(-1);
 
