@@ -1,4 +1,6 @@
 #include "application/detail/media_state.hpp"
+#include "video/ffmpeg_encoder.hpp"
+#include "video/h264_packet.hpp"
 
 quint64 channel(int id, int kind) {
     return (quint64(id) << 8) | quint64(kind);
@@ -440,6 +442,19 @@ bool Media::listeningOnly() const {
 
 bool Media::supportsH264() {
     return screen::canDecodeH264();
+}
+
+rtc::ScreenEncoderFactory Media::rtcScreenEncoder() const {
+    if (d->profile != screen::FullHD60 || !screen::FfmpegEncoder::vaapiAvailable())
+        return {};
+    return [] {
+        return [encoder = std::make_shared<screen::FfmpegEncoder>()](const QImage& image, qint64 now,
+                                                                     int bitrate, bool forceKey) {
+            auto data = encoder->encodeVaapi(image, now, bitrate, forceKey);
+            const bool key = screen::checkAccessUnit(data, true);
+            return rtc::H264Frame{std::move(data), key};
+        };
+    };
 }
 
 bool Media::inCall() const {

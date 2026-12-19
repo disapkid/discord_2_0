@@ -1,10 +1,13 @@
 #include "network/transport.hpp"
+#include "application/media.hpp"
+#include "video/screen_encoder.hpp"
 #include <gtest/gtest.h>
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QUuid>
 #include <QtEndian>
+#include <atomic>
 #include <cmath>
 
 namespace {
@@ -186,5 +189,80 @@ TEST(Rtc, VoiceCameraSubscribedScreenAndLegacyTransition) {
     a.net.sendRtcVideo(2, red);
     EXPECT_TRUE(wait([&] { return b.screen > screens; }));
     EXPECT_EQ(c.screen, 0);
+}
+
+// Synthetic 1080p constrained baseline 4.2, one grey IDR with a red bottom
+// corner followed by a P slice skipping all 8160 blocks.
+rtc::ScreenEncoder syntheticH264() {
+    const auto idr =
+        QByteArray::fromHex("000000016742c02ada01e0089f966a020202040000000168ce38800000000165b849") +
+        QByteArray(8158, '\x39') + QByteArray::fromHex("3868") + QByteArray(256, 81) + QByteArray(64, 90) +
+        QByteArray(64, '\xf0') + '\x80';
+    const auto delta = QByteArray::fromHex("0000000141e22001fe18");
+    return [idr, delta, key = false](const QImage&, qint64, int, bool force) mutable {
+        key = force || !key;
+        return rtc::H264Frame{key ? idr : delta, key};
+    };
+}
+
+TEST(Rtc, FullHdH264AndEncoderLossKeepCallAndDeliverVp8) {
+    Caller a, b;
+    const auto wait = [&](auto ready) {
+        QEventLoop loop;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &loop, [&] {
+            if (ready() || !a.error.isEmpty() || !b.error.isEmpty())
+                loop.quit();
+        });
+        timer.start(10);
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        loop.exec();
+        EXPECT_TRUE((a.error + b.error).isEmpty()) << (a.error + b.error).toStdString();
+        return ready();
+    };
+    a.login("Автор");
+    b.login("Читатель");
+    ASSERT_TRUE(wait([&] { return a.ready && b.ready; }));
+    Media media;
+    media.applySettings(false, screen::Motion, 100);
+    EXPECT_FALSE(media.rtcScreenEncoder());
+    media.applySettings(false, screen::FullHD60, 100);
+    const bool hardware = qEnvironmentVariableIntValue("KRUG_REQUIRE_RTC_VAAPI");
+    auto factory = hardware ? media.rtcScreenEncoder() : rtc::ScreenEncoderFactory(syntheticH264);
+    ASSERT_TRUE(factory);
+    auto lost = std::make_shared<std::atomic<bool>>(false);
+    a.net.setRtcScreenEncoder([factory, lost] {
+        return [encode = factory(), lost](const QImage& image, qint64 now, int rate, bool key) {
+            if (*lost)
+                return rtc::H264Frame{};
+            return encode(image, now, rate, key);
+        };
+    });
+    ASSERT_TRUE(a.join(true));
+    ASSERT_TRUE(b.join());
+    ASSERT_TRUE(wait([&] { return a.rtc && b.rtc && b.count() == 2; }));
+    ASSERT_TRUE(b.net.send({{"type", "watch"}, {"id", a.id}}));
+    int decoded = 0;
+    QObject::connect(&b.net, &Transport::rtcVideoIn, &b.net, [&](int sender, int kind, QImage image) {
+        if (sender != a.id || kind != 2 || image.size() != QSize(1920, 1080))
+            return;
+        const auto center = image.pixelColor(960, 540);
+        if (image.pixelColor(1919, 1079).red() > 200 &&
+            (hardware ? center.red() > 200 : center.red() > 110 && center.red() < 150))
+            ++decoded;
+    });
+    QImage frame(1920, 1080, QImage::Format_RGB32);
+    frame.fill(Qt::red);
+    QTimer send;
+    send.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&send, &QTimer::timeout, &send, [&] { a.net.sendRtcVideo(2, frame); });
+    send.start(17);
+    ASSERT_TRUE(wait([&] { return decoded >= 15 && a.net.rtcScreenCodec().startsWith("H.264"); }));
+    *lost = true;
+    ASSERT_TRUE(wait([&] { return a.net.rtcScreenCodec() == "VP8"; }));
+    const int before = b.screen;
+    ASSERT_TRUE(wait([&] { return b.screen >= before + 3; }));
+    EXPECT_TRUE(a.rtc && b.rtc);
+    EXPECT_EQ(a.legacy + b.legacy, 0);
 }
 } // namespace

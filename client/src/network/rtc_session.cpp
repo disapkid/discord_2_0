@@ -65,6 +65,9 @@ void RtcSession::outgoing(QJsonObject& command) {
     request = QUuid::createUuid().toString(QUuid::WithoutBraces);
     command["rtcId"] = request;
     command["rtc"] = command["rtc"].toBool() && !fallback;
+    // RTC decoding and recovery are independent of the legacy FFmpeg decoder.
+    command["rtcH264"] = true;
+    command["rtcH264Send"] = command.value("screen").toBool() && bool(screenEncoder);
     confirmed = false;
 }
 
@@ -122,7 +125,9 @@ void RtcSession::authorize(Route& route, const QString& url, const QJsonObject& 
         return;
     route.name = name;
     route.sources = grant["sources"];
-    route.client = std::make_unique<LiveKitRoom>(url, grant["token"].toString(), owner);
+    const bool h264 = owner && grant["h264"].toBool();
+    auto encoder = h264 && owner == self && screenEncoder ? screenEncoder() : rtc::ScreenEncoder{};
+    route.client = std::make_unique<LiveKitRoom>(url, grant["token"].toString(), owner, std::move(encoder));
     auto* client = route.client.get();
     // Queue failure handling on the room itself so replacing a grant cancels stale retries.
     connect(
@@ -134,8 +139,30 @@ void RtcSession::authorize(Route& route, const QString& url, const QJsonObject& 
             QTimer::singleShot(1000, client, [this] { failed(); });
         },
         Qt::QueuedConnection);
-    if (owner == self)
+    if (h264) {
+        // A congested signaling socket may drop the first request. Retry
+        // until replacing this grant destroys its timer, including on rejoin.
+        auto* retry = new QTimer(client);
+        auto requestVp8 = [this, name] { net.send({{"type", "rtcScreenFallback"}, {"name", name}}); };
+        connect(retry, &QTimer::timeout, client, requestVp8);
+        if (owner == self) {
+            connect(client, &LiveKitRoom::screenEncoderFailed, client, [retry, requestVp8] {
+                retry->start(2000);
+                requestVp8();
+            });
+        } else {
+            // A stationary screen refreshes every 1.5 seconds. A successful
+            // subscription alone does not imply a working decoder.
+            auto restart = [retry] { retry->start(6000); };
+            connect(client, &LiveKitRoom::connected, retry, restart);
+            connect(client, &LiveKitRoom::videoIn, retry, restart);
+        }
+    }
+    if (owner == self) {
+        connect(client, &LiveKitRoom::screenCodec, client,
+                [this](QString codec) { publish.codec = std::move(codec); });
         return;
+    }
     connect(client, &LiveKitRoom::audioIn, client, [this, owner](int id, QByteArray pcm) {
         if (confirmed && id > 0 && id != self && (!owner || id == owner))
             emit net.rtcAudioIn(id, owner != 0, std::move(pcm));

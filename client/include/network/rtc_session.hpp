@@ -1,4 +1,5 @@
 #pragma once
+#include "protocol/rtc_encoder.hpp"
 #include <QImage>
 #include <QJsonObject>
 #include <QTimer>
@@ -18,10 +19,13 @@ class RtcSession final : public QObject {
     bool legacy() const { return !enabled || (room && confirmed && !active); }
     void audio(QByteArray data);
     void video(int kind, QImage image);
+    rtc::ScreenEncoderFactory screenEncoder;
+    QString screenCodec() const { return publish.codec; }
 
   private:
     struct Route {
         QString name;
+        QString codec;
         QJsonValue sources;
         std::unique_ptr<LiveKitRoom> client;
     };

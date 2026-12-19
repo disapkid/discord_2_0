@@ -103,11 +103,12 @@ void Window::mediaSettings() {
     sounds->setObjectName("eventSounds");
     sounds->setChecked(prefs.value("devices/eventSounds", true).toBool());
     form.addRow(sounds);
-    auto quality = profilePicker(prefs.value("screen/profile", int(screen::FullHD60)).toInt());
+    const int previousQuality = prefs.value("screen/profile", int(screen::FullHD60)).toInt();
+    auto quality = profilePicker(previousQuality);
     form.addRow("Показ экрана", quality);
     auto guide =
         new QLabel("Если при показе растёт нагрузка на процессор, выберите «Движение» (720p, 30 к/с) "
-                   "или «Экономия» (720p, 15 к/с). В WebRTC кодировщик выбирает LiveKit.");
+                   "или «Экономия» (720p, 15 к/с). Кодек WebRTC виден в подсказке у частоты кадров.");
     guide->setWordWrap(true);
     guide->setStyleSheet("color:#a5a7b5");
     form.addRow(guide);
@@ -145,5 +146,7 @@ void Window::mediaSettings() {
     prefs.setValue("devices/eventSounds", sounds->isChecked());
     prefs.setValue("devices/noise", noise->isChecked());
     media.applySettings(noise->isChecked(), quality->currentIndex(), volume->value());
+    if (videoOn[2] && (previousQuality == screen::FullHD60) != (quality->currentIndex() == screen::FullHD60))
+        syncVoice();
 }
 } // namespace ui

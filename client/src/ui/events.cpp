@@ -284,23 +284,26 @@ void Window::connectSignals() {
     connect(&media, &Media::screenSize, this, [this](QSize size) {
         screenStatus->setText(QString("В эфире · %1 × %2").arg(size.width()).arg(size.height()));
     });
-    connect(
-        &media, &Media::screenRate, this,
-        [this](QSize size, int fps, QString codec, int sourceFps, int encodeMs, bool congested) {
-            screenStatus->setText(QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
-            auto info = QString("%1\nЗахват %2 к/с · Кодирование %3 к/с · %4 мс/кадр")
-                            .arg(codec)
-                            .arg(sourceFps)
-                            .arg(fps)
-                            .arg(encodeMs);
-            if (codec == "WebRTC")
-                info = QString("WebRTC · Захват %1 к/с · Подготовка %2 мс/кадр").arg(sourceFps).arg(encodeMs);
-            if (congested)
-                info += "\nОчередь отправки заполнена. Проверьте скорость отдачи.";
-            if (codec == "JPEG")
-                info += "\nДля 60 к/с выберите Full HD в настройках звука и видео.";
-            screenStatus->setToolTip(info);
-        });
+    connect(&media, &Media::screenRate, this,
+            [this](QSize size, int fps, QString codec, int sourceFps, int encodeMs, bool congested) {
+                screenStatus->setText(
+                    QString("%1 × %2 · %3 к/с").arg(size.width()).arg(size.height()).arg(fps));
+                auto info = QString("%1\nЗахват %2 к/с · Кодирование %3 к/с · %4 мс/кадр")
+                                .arg(codec)
+                                .arg(sourceFps)
+                                .arg(fps)
+                                .arg(encodeMs);
+                if (codec == "WebRTC") {
+                    const auto encoder = net.rtcScreenCodec();
+                    info = encoder.isEmpty() ? codec : codec + " · " + encoder;
+                    info += QString("\nЗахват %1 к/с · Подготовка %2 мс/кадр").arg(sourceFps).arg(encodeMs);
+                }
+                if (congested)
+                    info += "\nОчередь отправки заполнена. Проверьте скорость отдачи.";
+                if (codec == "JPEG")
+                    info += "\nДля 60 к/с выберите Full HD в настройках звука и видео.";
+                screenStatus->setToolTip(info);
+            });
     connect(&net, &Transport::audioIn, this, [this](const QByteArray& data) {
         if (room && data.size() >= 4) {
             const int id = qFromLittleEndian<qint32>(data.constData());

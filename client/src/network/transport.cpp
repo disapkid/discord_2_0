@@ -374,6 +374,14 @@ void Transport::sendRtcVideo(int kind, QImage image) {
     rtc_->video(kind, std::move(image));
 }
 
+void Transport::setRtcScreenEncoder(rtc::ScreenEncoderFactory factory) {
+    rtc_->screenEncoder = std::move(factory);
+}
+
+QString Transport::rtcScreenCodec() const {
+    return rtc_->screenCodec();
+}
+
 void Transport::sendVideo(QByteArray data) {
     if (!rtc_->legacy() || !videoReady_ || data.isEmpty())
         return;

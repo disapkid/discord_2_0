@@ -1,4 +1,5 @@
 #pragma once
+#include "protocol/rtc_encoder.hpp"
 
 #include <QByteArray>
 #include <QImage>
@@ -20,6 +21,7 @@ class Media final : public QObject {
     Q_ENUM(Cue)
     void playCue(Cue cue);
     static bool supportsH264();
+    rtc::ScreenEncoderFactory rtcScreenEncoder() const;
     void start();
     bool listeningOnly() const;
     bool inCall() const;

@@ -2,6 +2,7 @@
 #include "network/detail/rtc_video.hpp"
 #include "network/livekit_room.hpp"
 #include "protocol/livekit_runtime.hpp"
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QThreadPool>
 #include <QTimer>
@@ -80,6 +81,58 @@ struct AudioOutput {
     std::shared_ptr<livekit::AudioSource> source;
     std::shared_ptr<livekit::LocalAudioTrack> track;
 };
+
+struct ScreenOutput {
+    std::shared_ptr<livekit::EncodedVideoSource> source;
+    livekit::EncodedVideoSource::Frame frame;
+    rtc::ScreenRate rate;
+    QImage startupImage;
+    QElapsedTimer elapsed;
+    int frames = 0;
+    qint64 encodeNs = 0, since = 0;
+
+    bool prepare(const rtc::ScreenEncoder& encode, const QImage& image, bool repeat) {
+        if (!elapsed.isValid())
+            elapsed.start();
+        const auto now = elapsed.elapsed();
+        bool key = !source || repeat;
+        if (source) {
+            const auto feedback = source->takeFeedback();
+            key |= feedback.keyframe_requested;
+            if (const auto& target = feedback.rate_control)
+                rate.update(*target);
+        }
+        frame.data.clear();
+        // Drop before encoding so that subsequent deltas still reference a sent frame.
+        if (!rate.send(now, key))
+            return true;
+        const auto start = elapsed.nsecsElapsed();
+        auto unit = encode(repeat ? startupImage : image, now, rate.bitrate, key);
+        encodeNs += elapsed.nsecsElapsed() - start;
+        if (unit.data.isEmpty() || (key && !unit.key))
+            return false;
+        frame.is_keyframe = unit.key;
+        frame.data.assign(unit.data.cbegin(), unit.data.cend());
+        return true;
+    }
+
+    QString stats() {
+        ++frames;
+        if (!since && frames == 1)
+            return QStringLiteral("H.264 · VAAPI");
+        const auto duration = elapsed.elapsed() - since;
+        if (duration < 1000)
+            return {};
+        const auto info = QString("H.264 · VAAPI\nКодирование %1 к/с · %2 мс/кадр · цель %3 Мбит/с")
+                              .arg(qRound(frames * 1000.0 / duration))
+                              .arg(encodeNs / (1000000.0 * frames), 0, 'f', 1)
+                              .arg(rate.bitrate / 1000000.0, 0, 'f', 2);
+        since += duration;
+        frames = 0;
+        encodeNs = 0;
+        return info;
+    }
+};
 } // namespace
 
 struct LiveKitRoom::Session final : livekit::RoomDelegate {
@@ -92,6 +145,7 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
     LiveKitRoom* owner;
     const int screenOwner;
     bool disconnected = false;
+    bool encoderFailed = false;
     Frames outgoing;
     std::map<int, Frames> incoming;
     Stereo stereo;
@@ -171,7 +225,13 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
         return owner && !disconnected;
     }
 
-    void run(const QString& url, const QString& token) {
+    void reportCodec(const QString& codec) {
+        std::lock_guard lock(mutex);
+        if (owner)
+            QMetaObject::invokeMethod(owner, &LiveKitRoom::screenCodec, Qt::QueuedConnection, codec);
+    }
+
+    void run(const QString& url, const QString& token, rtc::ScreenEncoder encoder) {
         if (!active())
             return;
         livekit::Room room;
@@ -198,6 +258,7 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
         std::shared_ptr<livekit::VideoSource> video;
         std::shared_ptr<livekit::LocalVideoTrack> camera;
         livekit::VideoFrame frame;
+        ScreenOutput screen;
         using Clock = std::chrono::steady_clock;
         Clock::time_point startupEnd{}, repeatAt{};
 
@@ -212,7 +273,7 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
                 };
                 // A viewer can finish negotiating after the first stationary frame.
                 // Reuse the prepared frame briefly, only in this newly authorized room.
-                if (repeatAt < startupEnd && frame.dataSize())
+                if (repeatAt < startupEnd && (frame.dataSize() || !screen.startupImage.isNull()))
                     repeat = !changed.wait_until(lock, repeatAt, ready);
                 else
                     changed.wait(lock, ready);
@@ -257,42 +318,81 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
             }
             if ((repeat || !image.isNull()) && active()) {
                 const int w = image.width(), h = image.height();
+                // Probe with a real IDR before publishing. If no device works
+                // the original image goes straight to the normal VP8 track.
+                if (encoder) {
+                    encoderFailed = true;
+                    if (!screen.prepare(encoder, image, repeat)) {
+                        if (screen.source)
+                            return;
+                        encoder = {};
+                        encoderFailed = false;
+                    }
+                }
                 if (!video) {
-                    video = std::make_shared<livekit::VideoSource>(w, h);
-                    camera = livekit::LocalVideoTrack::createLocalVideoTrack(videoName(), video);
                     livekit::TrackPublishOptions settings;
                     settings.source = videoSource();
                     settings.simulcast = false;
-                    settings.video_encoding = screenOwner ? livekit::VideoEncodingOptions{12000000, 60}
-                                                          : livekit::VideoEncodingOptions{1800000, 30};
+                    settings.video_encoding =
+                        screenOwner
+                            ? livekit::VideoEncodingOptions{rtc::ScreenRate::maximum, rtc::ScreenRate::maxFps}
+                            : livekit::VideoEncodingOptions{1800000, 30};
+                    if (encoder) {
+                        settings.video_codec = livekit::VideoCodec::H264;
+                        settings.video_encoder = livekit::VideoEncoderBackend::PreEncoded;
+                        screen.source =
+                            std::make_shared<livekit::EncodedVideoSource>(livekit::VideoCodec::H264, w, h);
+                        video = screen.source;
+                    } else {
+                        if (screenOwner)
+                            settings.video_codec = livekit::VideoCodec::VP8;
+                        video = std::make_shared<livekit::VideoSource>(w, h);
+                    }
+                    camera = livekit::LocalVideoTrack::createLocalVideoTrack(videoName(), video);
                     local->publishTrack(camera, settings);
                     if (screenOwner)
                         startupEnd = Clock::now() + 1s;
                 }
-                if ((repeat || rtc::prepareFrame(image, frame)) && active()) {
+                if (screen.source) {
+                    if (!screen.frame.data.empty()) {
+                        if (!active() || !screen.source->captureFrame(screen.frame))
+                            return;
+                        if (auto info = screen.stats(); !info.isEmpty())
+                            reportCodec(info);
+                        if (!repeat)
+                            screen.startupImage = Clock::now() < startupEnd ? image : QImage{};
+                    }
+                    encoderFailed = false;
+                } else if ((repeat || rtc::prepareFrame(image, frame)) && active()) {
                     video->captureFrame(frame);
-                    repeatAt = Clock::now() + 150ms;
                 }
+                if (screenOwner && !screen.source && repeatAt == Clock::time_point{})
+                    reportCodec("VP8");
+                repeatAt = Clock::now() + 150ms;
             }
         }
     }
 };
 
-LiveKitRoom::LiveKitRoom(QString url, QString token, int screenOwner, QObject* parent)
-    : QObject(parent), session_(std::make_shared<Session>(this, screenOwner)) {
+LiveKitRoom::LiveKitRoom(QString url, QString token, int screenOwner, rtc::ScreenEncoder encoder)
+    : session_(std::make_shared<Session>(this, screenOwner)) {
     if (!initializeLiveKit()) {
         QMetaObject::invokeMethod(this, &LiveKitRoom::failed, Qt::QueuedConnection);
         return;
     }
-    auto connectRoom = [session = session_, url = std::move(url), token = std::move(token)] {
+    auto connectRoom = [session = session_, url = std::move(url), token = std::move(token),
+                        encoder = std::move(encoder)]() mutable {
         try {
-            session->run(url, token);
+            session->run(url, token, std::move(encoder));
         } catch (const std::exception&) {
             // Never log SDK exceptions that may contain a URL or bearer token.
         }
         std::lock_guard lock(session->mutex);
         if (session->owner)
-            QMetaObject::invokeMethod(session->owner, &LiveKitRoom::failed, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(session->owner,
+                                      session->encoderFailed ? &LiveKitRoom::screenEncoderFailed
+                                                             : &LiveKitRoom::failed,
+                                      Qt::QueuedConnection);
     };
     // Membership and permissions can change together in a burst. Coalesce
     // superseded grants before starting a blocking ICE negotiation.

@@ -154,7 +154,7 @@ if(BUILD_TESTING)
     set(KRUG_LIVEKIT_SERVER "" CACHE FILEPATH "livekit-server executable for WebRTC E2E")
     if(KRUG_LIVEKIT_SERVER)
       add_executable(rtc_test ../tests/rtc_test.cpp ../tests/qt_test_main.cpp)
-      target_link_libraries(rtc_test PRIVATE krug_network GTest::gtest)
+      target_link_libraries(rtc_test PRIVATE krug_network krug_media GTest::gtest)
       target_compile_definitions(rtc_test PRIVATE KRUG_LOOPBACK_TEST)
       add_test(NAME rtc COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/rtc_loopback.py"
                $<TARGET_FILE:krug> "${KRUG_LIVEKIT_SERVER}" $<TARGET_FILE:rtc_test>)

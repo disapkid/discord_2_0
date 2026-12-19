@@ -2,6 +2,46 @@
 #include <gtest/gtest.h>
 
 namespace {
+TEST(RtcVideo, ScreenFeedbackBoundsRateAndPreservesKeyframesAndRecovery) {
+    rtc::ScreenRate rate;
+    EXPECT_EQ(rate.bitrate, 12000000);
+    rate.update({5200000, 30}, 30);
+    EXPECT_TRUE(rate.send(0, true));
+    EXPECT_EQ(rate.bitrate, 5000000);
+    EXPECT_FALSE(rate.send(16, false));
+    EXPECT_TRUE(rate.send(18, true));
+    EXPECT_TRUE(rate.send(51, false));
+    rate.update({4800000, 60}, 60);
+    EXPECT_TRUE(rate.send(100, false));
+    EXPECT_EQ(rate.bitrate, 5000000);
+    EXPECT_TRUE(rate.send(1600, false));
+    EXPECT_EQ(rate.bitrate, 5000000);
+    rate.update({0, 0}, 0);
+    EXPECT_TRUE(rate.send(1700, false));
+    EXPECT_EQ(rate.bitrate, 250000);
+    EXPECT_FALSE(rate.send(2400, false));
+    EXPECT_TRUE(rate.send(2700, false));
+    rate.update({30000000, 60}, 60);
+    EXPECT_TRUE(rate.send(2710, false));
+    EXPECT_EQ(rate.bitrate, 250000);
+    EXPECT_TRUE(rate.send(3300, false));
+    EXPECT_EQ(rate.bitrate, 12000000);
+}
+
+TEST(RtcVideo, FullHdResumesAtCaptureRateAfterStillAndNetworkPause) {
+    rtc::ScreenRate rate;
+    EXPECT_TRUE(rate.send(0, true));
+    rate.update({0, 1});
+    EXPECT_TRUE(rate.send(1500, false));
+    EXPECT_FALSE(rate.send(1600, false));
+    rate.update({5400000, 1});
+    // The real capture clock can alternate between 10 ms and 20 ms intervals.
+    for (int i = 0; i < 60; ++i) {
+        rate.update({5400000, i < 30 ? 30.0 : 59.0});
+        EXPECT_TRUE(rate.send(1700 + (100 * i / 60) * 10, false));
+    }
+}
+
 TEST(RtcVideo, PaddedOddFramesKeepColorsAndReuseStorage) {
     constexpr int w = 65, h = 37, stride = 4 * w + 12;
     QByteArray pixels(stride * h, 0);

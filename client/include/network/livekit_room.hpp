@@ -1,4 +1,5 @@
 #pragma once
+#include "protocol/rtc_encoder.hpp"
 
 #include <QByteArray>
 #include <QImage>
@@ -12,7 +13,7 @@ class LiveKitRoom final : public QObject {
     Q_OBJECT
   public:
     // screenOwner == 0 for the call, otherwise the sharing user's ID.
-    LiveKitRoom(QString url, QString token, int screenOwner, QObject* parent = nullptr);
+    LiveKitRoom(QString url, QString token, int screenOwner, rtc::ScreenEncoder encoder = {});
     ~LiveKitRoom() override;
 
     // 20 ms signed PCM16, 24 kHz mono microphone or 48 kHz stereo desktop.
@@ -22,6 +23,8 @@ class LiveKitRoom final : public QObject {
   signals:
     void connected();
     void failed();
+    void screenCodec(QString codec);
+    void screenEncoderFailed();
     // NetEq delivers 10 ms of PCM16 at 48 kHz, mono or interleaved stereo.
     void audioIn(int userId, QByteArray pcm);
     void videoIn(int userId, QImage image);

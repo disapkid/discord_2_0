@@ -122,6 +122,7 @@ void Window::leave() {
 
 void Window::syncVoice() {
     if (room && online) {
+        net.setRtcScreenEncoder(videoOn[2] ? media.rtcScreenEncoder() : rtc::ScreenEncoderFactory{});
         if (!net.send({{"type", "voice"},
                        {"active", true},
                        {"rtc", true},

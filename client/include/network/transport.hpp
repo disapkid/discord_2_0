@@ -1,4 +1,5 @@
 #pragma once
+#include "protocol/rtc_encoder.hpp"
 
 #include <QByteArray>
 #include <QImage>
@@ -28,6 +29,8 @@ class Transport : public QObject {
     void sendAudio(QByteArray data);
     qint64 videoBacklog() const;
     void sendRtcVideo(int kind, QImage image);
+    void setRtcScreenEncoder(rtc::ScreenEncoderFactory factory);
+    QString rtcScreenCodec() const;
     void sendVideo(QByteArray data);
     void upload(int channel, QString path, QString body, QString nonce, int reply);
     void download(QString id, QString path);

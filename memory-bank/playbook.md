@@ -59,7 +59,7 @@ ctest --test-dir build --output-on-failure
 
 ```sh
 cmake -S . -B build -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_LIVEKIT_SERVER="$(command -v livekit-server)"
-cmake --build build --target krug rtc_test rtc_video_test media_test integration_test
+cmake --build build --target krug rtc_test rtc_video_test media_test integration_test ffmpeg_encoder_test
 ctest --test-dir build -R '^(rtc|rtc_video|media|LiveKit.*)$' --no-tests=error -V
 ```
 
@@ -68,6 +68,16 @@ ctest --test-dir build -R '^(rtc|rtc_video|media|LiveKit.*)$' --no-tests=error -
 Для сравнения нагрузки на Linux зафиксируйте профиль, источник, разрешение и состояние предпросмотра. В звонке на двоих сравните голос без показа, неподвижный рабочий стол и один и тот же движущийся фрагмент. Отдельно замерьте CPU ведущего и зрителя, например командой `pidstat -u -p PID 1 30` из пакета sysstat, подставив PID приложения. Убедитесь, что в подсказке ведущего указан WebRTC. Сверьте фактическое разрешение и частоту у зрителя, первый кадр при повторной подписке и возврат детализации «Авто» после остановки движения. Частота на неподвижном экране специально снижена.
 
 ## GPU и FPS
+
+Для проверки VAAPI на Linux соберите с `KRUG_FFMPEG=ON` и локальным LiveKit, как в разделе WebRTC. Проверьте доступ к устройству и кодирование H.264 под тем же пользователем, который запускает клиент.
+
+```sh
+vainfo --display drm --device /dev/dri/renderD128
+KRUG_REQUIRE_RTC_VAAPI=1 ctest --test-dir build -R '^ffmpeg_encoder$' --no-tests=error -V
+KRUG_REQUIRE_RTC_VAAPI=1 ctest --test-dir build -R '^rtc$' --no-tests=error -V
+```
+
+При нескольких GPU укажите нужный узел `renderD*`. В строгом режиме нужны реальный VAAPI, ключевой кадр H.264 уровня 4.2 и изображение у подписчика. В обычном прогоне звонок использует синтетический Annex B. В обоих случаях имитируется потеря кодировщика. Проверьте также аппаратный запуск на движущемся фрагменте 1920×1080 в Full HD. В подсказке ведущего должны появиться `WebRTC · H.264 · VAAPI`, частота кодирования, время и целевой битрейт. Подключение зрителя 1.2.0 должно включить VP8 только для просматриваемого экрана. Повторите без доступа к VAAPI и со старым сервером. В обоих случаях должно быть изображение VP8.
 
 ```sh
 ctest --test-dir build -R '^(media|screen_color|live_encoder|ffmpeg_encoder|h264|watch)$' -V
