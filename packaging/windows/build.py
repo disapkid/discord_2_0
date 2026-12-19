@@ -31,7 +31,7 @@ def manifest(root):
         name = '\\'.join(parts)
         paths.append(name)
         install += [f'SetOutPath "{folder}"', 'IfErrors stageFailed',
-                    f'File "{literal(path.as_posix())}"', 'IfErrors stageFailed']
+                    f'File "{literal(path)}"', 'IfErrors stageFailed']
         remove.append(f'Delete "$INSTDIR\\{name}"')
     for folder in sorted(folders, key=lambda x: (-x.count('\\'), x)):
         remove.append(f'RMDir "$INSTDIR\\{folder}"')
@@ -59,9 +59,10 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         payload = Path(temp).resolve() / 'payload.nsh'
         payload.write_text(manifest(client), encoding='utf-8-sig')
+        # The Windows NSIS preprocessor resolves !include using native paths.
         subprocess.run(['makensis', prefix+'V3', prefix+'INPUTCHARSET', 'UTF8',
-                        prefix+'DPAYLOAD='+literal(payload.as_posix()),
-                        prefix+'DOUTPUT='+literal(output.as_posix()),
+                        prefix+'DPAYLOAD='+literal(payload),
+                        prefix+'DOUTPUT='+literal(output),
                         str(Path(__file__).resolve().with_name('setup.nsi'))], check=True)
 
 if __name__ == '__main__':
