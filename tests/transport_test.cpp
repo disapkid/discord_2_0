@@ -5,6 +5,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
+#include <QPointer>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -162,8 +163,40 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
 
     const QJsonObject join{{"type", "voice"}, {"room", -1}, {"active", true}, {"camera", true}};
     ASSERT_TRUE(a.client.send(join) && b.client.send(join)) << "Join not queued";
-    ASSERT_TRUE(wait([&] { return b.inVoice(a.id) && b.inVoice(b.id); }))
-        << "Voice presence" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(wait([&] {
+        return a.inVoice(a.id) && b.inVoice(a.id) && b.inVoice(b.id) && a.client.udpCallId() != 0 &&
+               b.client.udpCallId() != 0;
+    })) << "Voice presence" << (a.error + b.error).toStdString();
+    const auto firstCallId = a.client.udpCallId();
+    ASSERT_TRUE(wait([&] {
+        return a.client.udpAudioReady() && a.client.udpVideoReady() && b.client.udpAudioReady() &&
+               b.client.udpVideoReady();
+    })) << "Encrypted multi-port UDP ready";
+    ASSERT_TRUE(a.client.udpAudioPort() != a.client.udpVideoPort() &&
+                b.client.udpAudioPort() != b.client.udpVideoPort())
+        << "Audio and video did not separate across UDP ports";
+    // Switching rooms must rotate the UDP callId so delayed frames from an earlier room cannot cross rooms.
+    QJsonObject switchRoom = join;
+    switchRoom.insert("room", -2);
+    ASSERT_TRUE(a.client.send(switchRoom) && a.client.send(join)) << "Room switch not queued";
+    ASSERT_TRUE(wait([&] {
+        return a.member(a.id).value("room").toInt() == -1 && a.client.udpCallId() != 0 &&
+               a.client.udpCallId() != firstCallId;
+    })) << "UDP callId did not rotate across room switch" << (a.error + b.error).toStdString();
+    // Rapid leave + failed join to nonexistent room + rejoin to the same room before replies arrive:
+    // the error for the invalid room must NOT cancel the subsequent valid join.
+    const auto switchedCallId = a.client.udpCallId();
+    const QJsonObject leaveVoice{{"type", "voice"}, {"active", false}};
+    QJsonObject badJoin = join;
+    badJoin.insert("room", -9999);
+    a.error.clear();
+    ASSERT_TRUE(a.client.send(leaveVoice) && a.client.send(badJoin) && a.client.send(join))
+        << "Rapid rejoin with intermediate invalid room not queued";
+    ASSERT_TRUE(wait([&] {
+        return !a.error.isEmpty() && a.member(a.id).value("room").toInt() == -1 &&
+               a.client.udpCallId() != 0 && a.client.udpCallId() != switchedCallId;
+    })) << "UDP callId did not recover after rapid leave+badJoin+rejoin" << (a.error + b.error).toStdString();
+    a.error.clear();
     QByteArray audio(960, 'a'), video(70000, 'v'), sender(4, '\0');
     video[0] = 1; // Synthetic camera payload. This checks transport only.
     qToLittleEndian<quint32>(a.id, sender.data());
@@ -175,6 +208,7 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
 
     auto present = join;
     present.insert("screen", true);
+    present.insert("screenAudio", true);
     ASSERT_TRUE(a.client.send(present)) << "Screen start not queued";
     ASSERT_TRUE(wait([&] {
         return a.member(a.id).value("screen").toBool() && b.member(a.id).value("screen").toBool();
@@ -199,6 +233,48 @@ TEST(Transport, ChatFilesCallsSubscriptionsAndSessionRecovery) {
     a.client.sendVideo(desktop);
     ASSERT_TRUE(wait([&] { return b.video == sender + desktop; }))
         << "Subscribed screen delivery" << (a.error + b.error).toStdString();
+    // Dropping and reconnecting the fallback /video WebSocket must keep the subscription alive over UDP.
+    QPointer<QWebSocket> oldVideoSocket;
+    for (auto* socket : b.client.findChildren<QWebSocket*>()) {
+        if (socket->requestUrl().path() == "/video") {
+            oldVideoSocket = socket;
+            socket->abort();
+            break;
+        }
+    }
+    ASSERT_FALSE(oldVideoSocket.isNull()) << "Fallback /video socket not found";
+    ASSERT_TRUE(wait([&] { return oldVideoSocket.isNull(); })) << "Fallback /video socket did not close";
+    const auto desktopAfterDrop = QByteArray(1, screenKind) + "screen-after-ws-drop";
+    b.video.clear();
+    a.client.sendVideo(desktopAfterDrop);
+    ASSERT_TRUE(wait([&] { return b.video == sender + desktopAfterDrop; }))
+        << "UDP screen delivery after /video WS drop" << (a.error + b.error).toStdString();
+    ASSERT_TRUE(b.ready) << "mediaReady dropped while UDP video remained active";
+    ASSERT_TRUE(wait([&] {
+        for (auto* socket : b.client.findChildren<QWebSocket*>()) {
+            if (socket->requestUrl().path() == "/video" &&
+                socket->state() == QAbstractSocket::ConnectedState)
+                return true;
+        }
+        return false;
+    })) << "Fallback /video socket did not reconnect";
+    const auto desktopAfterReconnect = QByteArray(1, screenKind) + "screen-after-ws-reconnect";
+    b.video.clear();
+    a.client.sendVideo(desktopAfterReconnect);
+    ASSERT_TRUE(wait([&] { return b.video == sender + desktopAfterReconnect; }))
+        << "UDP screen delivery after /video WS reconnect" << (a.error + b.error).toStdString();
+    // Large (>256-fragment) non-predicted JPEG screen frame must assemble end-to-end over UDP.
+    QByteArray bigJpeg(396445, 'j');
+    bigJpeg[0] = screenKind;
+    b.video.clear();
+    a.client.sendVideo(bigJpeg);
+    ASSERT_TRUE(wait([&] { return b.video == sender + bigJpeg; }))
+        << "Large UDP JPEG screen delivery" << (a.error + b.error).toStdString();
+    const QByteArray stereo = QByteArray("KSA1", 4) + QByteArray(3840, 's');
+    b.audio.clear();
+    a.client.sendAudio(stereo);
+    ASSERT_TRUE(wait([&] { return b.audio == sender + stereo; }))
+        << "Fragmented screen audio over UDP" << (a.error + b.error).toStdString();
     ASSERT_TRUE(b.watch(0)) << "Unwatch not queued";
     ASSERT_TRUE(wait([&] { return a.member(a.id).value("screenViewers") == QJsonArray{}; }))
         << "Viewer left" << (a.error + b.error).toStdString();

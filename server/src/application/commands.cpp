@@ -44,7 +44,10 @@ void Hub::manageChannel(Peer& p, const string& type, int id, const Json& cmd) {
         for (auto* peer : peers)
             if (peer->call.room == id) {
                 leaveVideoRoom(*peer);
+                if (udp)
+                    udp->resetCall(peer->udpId);
                 peer->call.room = 0;
+                peer->udpCallId = 0;
                 peer->call.muted = peer->call.deaf = peer->call.screenHD = peer->call.screenVP8 =
                     peer->call.screenH264 = false;
                 ended = true;

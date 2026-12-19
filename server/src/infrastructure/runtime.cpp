@@ -50,12 +50,14 @@ Settings readSettings() {
     const auto registration = env("KRUG_REGISTRATION", "open");
     if (registration != "open" && registration != "closed")
         throw std::runtime_error("KRUG_REGISTRATION must be open or closed");
+    const auto udpPorts = domain::udp::parseUdpPorts(env("KRUG_UDP_PORTS"));
     return {host,
             origin,
             env("KRUG_DB", "krug.sqlite"),
             env("KRUG_NAME", "Доскорд"),
             port,
-            registration == "closed"};
+            registration == "closed",
+            udpPorts};
 }
 
 FileStorage::FileStorage(string directory) : directory(std::move(directory)) {

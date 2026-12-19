@@ -37,7 +37,7 @@ void Hub::relay(Peer& sender, string frame, bool video) {
             return;
         }
     } else if (screenAudio) {
-        if (!sender.call.screenAudio || !sender.call.screen || sender.call.deaf || !sender.videoReady() ||
+        if (!sender.call.screenAudio || !sender.call.screen || sender.call.deaf || !mediaReady(sender) ||
             !sender.screenAudioFrames.allow(75))
             return;
     } else if (sender.call.muted || frame.size() != 960 || !sender.audio.allow(85))
@@ -55,9 +55,15 @@ void Hub::relay(Peer& sender, string frame, bool video) {
             !target->call.canReceive(sender.call, stream, codec, target->watching == &sender))
             continue;
         if (video) {
+            if (udp && target->udpCallId &&
+                udp->sendVideo(target->udpId, target->udpCallId, sender.id, kind, packet, encoding))
+                continue;
             if (target->video)
                 target->video->pushVideo(sender.id, kind, packet, encoding);
-        } else if (!screenAudio || target->videoReady()) {
+        } else if (!screenAudio || mediaReady(*target)) {
+            if (udp && target->udpCallId &&
+                udp->sendAudio(target->udpId, target->udpCallId, frame, screenAudio))
+                continue;
             target->out.push(frame, screenAudio ? ChatQueue::Kind::ScreenAudio : ChatQueue::Kind::Voice);
         }
     }

@@ -8,6 +8,7 @@ services:
       KRUG_REGISTRATION: "${KRUG_REGISTRATION:-open}"
       KRUG_ORIGIN: "https://${KRUG_DOMAIN:?Set KRUG_DOMAIN in .env}:${KRUG_HTTPS_PORT:-8443}"
       KRUG_NAME: "${KRUG_NAME:-Доскорд}"
+      KRUG_UDP_PORTS: "${KRUG_UDP_PORTS:-8788-8795}"
     volumes:
       - chat:/data
     security_opt:

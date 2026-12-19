@@ -10,6 +10,7 @@
 #include <functional>
 
 class QWebSocket;
+class UdpMediaClient;
 
 class Transport : public QObject {
     Q_OBJECT
@@ -29,6 +30,11 @@ class Transport : public QObject {
     void download(QString id, QString path);
     void invite();
     QString origin() const { return origin_; }
+    bool udpAudioReady() const;
+    bool udpVideoReady() const;
+    quint16 udpAudioPort() const;
+    quint16 udpVideoPort() const;
+    quint32 udpCallId() const;
 
   signals:
     void eventReceived(QJsonObject obj);
@@ -51,11 +57,20 @@ class Transport : public QObject {
     QString videoKey_;
     QWebSocket* chat_ = nullptr;
     QWebSocket* video_ = nullptr;
+    UdpMediaClient* udp_ = nullptr;
     bool remember_ = false;
     bool chatReady_ = false;
     bool videoReady_ = false;
+    bool mediaEmitted_ = false;
     QTimer retryChat_, retryVideo_;
     int backoff_ = 1000;
+    int me_ = 0;
+    int desiredRoom_ = 0;
+    int confirmedRoom_ = 0;
+    quint32 confirmedCallId_ = 0;
+    quint32 blockedCallId_ = 0;
+    QString desiredRoomNonce_;
+    quint64 nextVoiceNonce_ = 0;
 
     QString settingsKey() const;
     QNetworkRequest request(const QString& path, bool authenticated = true) const;
@@ -68,4 +83,6 @@ class Transport : public QObject {
     void retry();
     void clear();
     void forget();
+    void syncMediaReady();
+    void syncCallFromUsers(const QJsonArray& users);
 };

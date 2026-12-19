@@ -1,6 +1,8 @@
 #include "support/process.hpp"
 #include "application/ports.hpp"
 #include "application/protocol.hpp"
+#include "domain/udp_media.hpp"
+#include "monocypher/monocypher.h"
 #include <gtest/gtest.h>
 #include <httplib.h>
 #include <algorithm>
@@ -56,13 +58,16 @@ struct Server {
     string origin;
     std::unique_ptr<Process> process;
 
-    void start(string mode = "open") {
+    void start(string mode = "open", string udpPorts = "") {
         process.reset();
         const string port = std::to_string(freePort());
         origin = "http://127.0.0.1:" + port;
-        process = std::make_unique<Process>(tmp.path, Args{"/usr/bin/env", "-i", "KRUG_PORT=" + port,
-                                                           "KRUG_DB=" + db.string(), "KRUG_INVITE=" + invite,
-                                                           "KRUG_REGISTRATION=" + mode, KRUG_TEST_SERVER});
+        Args cmd{"/usr/bin/env", "-i", "KRUG_PORT=" + port, "KRUG_DB=" + db.string(),
+                 "KRUG_INVITE=" + invite, "KRUG_REGISTRATION=" + mode};
+        if (!udpPorts.empty())
+            cmd.push_back("KRUG_UDP_PORTS=" + udpPorts);
+        cmd.push_back(KRUG_TEST_SERVER);
+        process = std::make_unique<Process>(tmp.path, std::move(cmd));
         auto deadline = std::chrono::steady_clock::now() + 10s;
         while (std::chrono::steady_clock::now() < deadline) {
             const auto health = Client(origin).Get("/health");
@@ -842,6 +847,357 @@ TEST_F(Network, BanRevokesAllSessionsAndMediaAndSurvivesRestart) {
     a.send("ban", {{"id", target}, {"banned", false}});
     a.state(target, {{"banned", false}});
     server.auth("Пётр", false);
+}
+
+TEST_F(Network, AdvertisesMultiPortUdpAndDropsUnauthenticatedDatagrams) {
+    const auto session = server.auth("Иван");
+    {
+        Peer owner(server, session);
+        ASSERT_TRUE(owner.hello.contains("udpPorts"));
+        const auto& ports = owner.hello.at("udpPorts");
+        ASSERT_TRUE(ports.is_array() && ports.size() == 2u);
+        const int p0 = ports.at(0).get<int>();
+        const int p1 = ports.at(1).get<int>();
+        EXPECT_NE(p0, p1);
+        EXPECT_GE(p0, 1024);
+        EXPECT_LE(p0, 65535);
+        EXPECT_GE(p1, 1024);
+        EXPECT_LE(p1, 65535);
+        EXPECT_EQ(owner.hello.at("udpId").get<string>().size(), 16u);
+        EXPECT_EQ(owner.hello.at("udpKey").get<string>().size(), 64u);
+
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        ASSERT_GE(fd, 0);
+        timeval tv{};
+        tv.tv_usec = 150000;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(static_cast<uint16_t>(p0));
+        const string garbage = "KU" + string(60, '\x5a');
+        ASSERT_EQ(::sendto(fd, garbage.data(), garbage.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                           sizeof dst),
+                  static_cast<ssize_t>(garbage.size()));
+        char reply[128]{};
+        EXPECT_LT(::recvfrom(fd, reply, sizeof reply, 0, nullptr, nullptr), 0);
+        ::close(fd);
+    }
+    server.start("open", "off");
+    Peer owner(server, session);
+    EXPECT_FALSE(owner.hello.contains("udpPorts"));
+    EXPECT_FALSE(owner.hello.contains("udpKey"));
+}
+
+TEST_F(Network, OneWayUdpProbeKeepsVoiceOnWebSocketUntilConfirmed) {
+    Peer a(server, server.auth("Иван")), b(server, server.auth("Анна"));
+    a.voice();
+    b.voice();
+    a.state(b.id, {{"voice", true}});
+
+    ASSERT_TRUE(b.hello.contains("udpPorts"));
+    const auto port = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(0).get<int>());
+    const auto udpId = domain::udp::parseUdpId(b.hello.at("udpId").get<string>());
+    ASSERT_TRUE(udpId.has_value());
+    std::array<std::uint8_t, domain::udp::keySize> key{};
+    ASSERT_TRUE(domain::udp::decodeHex(b.hello.at("udpKey").get<string>(), key.data(), key.size()));
+
+    auto sealClient = [&](std::uint64_t counter, std::string_view plain) {
+        string out(domain::udp::overhead + plain.size(), '\0');
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+        domain::udp::writeEnvelopeHeader(
+            bytes, {domain::udp::Channel::Audio, domain::udp::Direction::ClientToServer, *udpId, counter});
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, bytes);
+        crypto_aead_lock(bytes + domain::udp::overhead, bytes + domain::udp::headerSize, key.data(), nonce,
+                         bytes, domain::udp::headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        return out;
+    };
+    auto openServer = [&](const std::uint8_t* raw, std::size_t size, string& plain) {
+        const auto hdr = domain::udp::parseEnvelopeHeader(raw, size);
+        if (!hdr || hdr->direction != domain::udp::Direction::ServerToClient ||
+            hdr->channel != domain::udp::Channel::Audio || hdr->id != *udpId)
+            return false;
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, raw);
+        plain.resize(size - domain::udp::overhead);
+        return crypto_aead_unlock(reinterpret_cast<std::uint8_t*>(plain.data()),
+                                  raw + domain::udp::headerSize, key.data(), nonce, raw,
+                                  domain::udp::headerSize, raw + domain::udp::overhead, plain.size()) == 0;
+    };
+
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    timeval tv{};
+    tv.tv_sec = 2;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port);
+
+    // Send authenticated C2S Ping probes without ever echoing serverToken (simulates S2C UDP drop).
+    std::uint64_t counter = 1;
+    const auto ping1 = sealClient(counter++, domain::udp::buildPing(0x11111111u, 0));
+    ASSERT_EQ(::sendto(fd, ping1.data(), ping1.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(ping1.size()));
+    std::uint8_t pongBuf[domain::udp::maxDatagram]{};
+    const ssize_t pongLen = ::recvfrom(fd, pongBuf, sizeof pongBuf, 0, nullptr, nullptr);
+    ASSERT_EQ(pongLen, 1191);
+    string pongPlain;
+    ASSERT_TRUE(openServer(pongBuf, static_cast<std::size_t>(pongLen), pongPlain));
+    const auto pong = domain::udp::parseProbe(pongPlain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong.has_value());
+    EXPECT_EQ(pong->clientToken, 0x11111111u);
+    ASSERT_NE(pong->serverToken, 0u);
+
+    // Repeated unconfirmed probes must still keep downlink voice on WebSocket.
+    const auto ping2 = sealClient(counter++, domain::udp::buildPing(0x22222222u, 0));
+    ASSERT_EQ(::sendto(fd, ping2.data(), ping2.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(ping2.size()));
+    const ssize_t pongLen2 = ::recvfrom(fd, pongBuf, sizeof pongBuf, 0, nullptr, nullptr);
+    ASSERT_GT(pongLen2, 0);
+    ASSERT_TRUE(openServer(pongBuf, static_cast<std::size_t>(pongLen2), pongPlain));
+    const auto pong2 = domain::udp::parseProbe(pongPlain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong2.has_value());
+    ASSERT_NE(pong2->serverToken, 0u);
+
+    const string voiceWs(960, 'w');
+    a.binary(voiceWs);
+    b.receive(a, voiceWs);
+
+    // Once the client echoes serverToken in Ack, server confirms Ack and downlink voice switches to UDP.
+    const auto ack = sealClient(counter++, domain::udp::buildAck(pong2->serverToken));
+    ASSERT_EQ(::sendto(fd, ack.data(), ack.size(), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst),
+              static_cast<ssize_t>(ack.size()));
+    std::uint8_t rxBuf[domain::udp::maxDatagram]{};
+    const ssize_t ackLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(ackLen, 0);
+    string rxPlain;
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(ackLen), rxPlain));
+    const auto serverAck = domain::udp::parseAck(rxPlain);
+    ASSERT_TRUE(serverAck.has_value());
+    EXPECT_EQ(*serverAck, pong2->serverToken);
+
+    const string voiceUdp(960, 'u');
+    a.binary(voiceUdp);
+    const ssize_t rxLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(rxLen, 0);
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(rxLen), rxPlain));
+    const auto rxAudio = domain::udp::parseAudioPacket(rxPlain);
+    ASSERT_TRUE(rxAudio.has_value());
+    EXPECT_NE(rxAudio->callId, 0u);
+    EXPECT_EQ(rxAudio->data, prefix(a.id) + voiceUdp);
+
+    // Sending a fresh Ping(echoedToken=0) on a DIFFERENT server UDP port (simulating failover) must
+    // immediately clear the confirmed endpoint and restore WebSocket downlink delivery.
+    const auto secondPort = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(1).get<int>());
+    ASSERT_NE(secondPort, port);
+    sockaddr_in dst2 = dst;
+    dst2.sin_port = htons(secondPort);
+    const auto resetPing = sealClient(counter++, domain::udp::buildPing(0x33333333u, 0));
+    ASSERT_EQ(::sendto(fd, resetPing.data(), resetPing.size(), 0, reinterpret_cast<const sockaddr*>(&dst2),
+                       sizeof dst2),
+              static_cast<ssize_t>(resetPing.size()));
+    const ssize_t pongLen3 = ::recvfrom(fd, pongBuf, sizeof pongBuf, 0, nullptr, nullptr);
+    ASSERT_GT(pongLen3, 0);
+    ASSERT_TRUE(openServer(pongBuf, static_cast<std::size_t>(pongLen3), pongPlain));
+    const auto pong3 = domain::udp::parseProbe(pongPlain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong3.has_value());
+    EXPECT_EQ(pong3->clientToken, 0x33333333u);
+
+    const string voiceWsAfterReset(960, 'r');
+    a.binary(voiceWsAfterReset);
+    b.receive(a, voiceWsAfterReset);
+    ::close(fd);
+}
+
+TEST_F(Network, DelayedUdpVoiceFromPrivateCallIsDroppedInPublicRoom) {
+    Peer a(server, server.auth("Иван")), b(server, server.auth("Анна")), c(server, server.auth("Катя"));
+    a.send("dm", {{"id", b.id}});
+    const int dm = a.wait("channels").at("open");
+
+    a.send("voice", {{"active", true}, {"room", dm}});
+    const auto dmUsers = a.state(a.id, {{"room", dm}, {"voice", true}});
+    const auto selfDm = findItem(dmUsers, {{"id", a.id}});
+    ASSERT_TRUE(selfDm.contains("callId"));
+    const auto dmCallId = selfDm.at("callId").get<std::uint32_t>();
+    ASSERT_NE(dmCallId, 0u);
+    for (const auto& u : dmUsers)
+        if (u["id"] != a.id)
+            EXPECT_FALSE(u.contains("callId"));
+    EXPECT_EQ(b.wait("ring").at("channel"), dm);
+    b.voice(dm);
+    c.voice(-1);
+
+    // Switch Alice from the private DM call to public room -1 over /ws.
+    a.send("voice", {{"active", true}, {"room", -1}});
+    const auto pubUsers = a.state(a.id, {{"room", -1}, {"voice", true}});
+    const auto pubCallId = findItem(pubUsers, {{"id", a.id}}).at("callId").get<std::uint32_t>();
+    ASSERT_NE(pubCallId, 0u);
+    ASSERT_NE(pubCallId, dmCallId);
+    c.state(a.id, {{"room", -1}, {"voice", true}});
+
+    const auto port = static_cast<std::uint16_t>(a.hello.at("udpPorts").at(0).get<int>());
+    const auto udpId = domain::udp::parseUdpId(a.hello.at("udpId").get<string>());
+    ASSERT_TRUE(udpId.has_value());
+    std::array<std::uint8_t, domain::udp::keySize> key{};
+    ASSERT_TRUE(domain::udp::decodeHex(a.hello.at("udpKey").get<string>(), key.data(), key.size()));
+
+    auto sealClient = [&](std::uint64_t counter, std::string_view plain) {
+        string out(domain::udp::overhead + plain.size(), '\0');
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+        domain::udp::writeEnvelopeHeader(
+            bytes, {domain::udp::Channel::Audio, domain::udp::Direction::ClientToServer, *udpId, counter});
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, bytes);
+        crypto_aead_lock(bytes + domain::udp::overhead, bytes + domain::udp::headerSize, key.data(), nonce,
+                         bytes, domain::udp::headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        return out;
+    };
+
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port);
+
+    // Send a delayed UDP voice packet bearing the old DM callId followed by a new packet for public room -1.
+    const string privateVoice(960, 'x');
+    const string publicVoice(960, 'o');
+    const auto oldDgram = sealClient(1, domain::udp::buildAudioPacket(dmCallId, privateVoice));
+    const auto newDgram = sealClient(2, domain::udp::buildAudioPacket(pubCallId, publicVoice));
+    ASSERT_EQ(::sendto(fd, oldDgram.data(), oldDgram.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(oldDgram.size()));
+    std::this_thread::sleep_for(30ms);
+    ASSERT_EQ(::sendto(fd, newDgram.data(), newDgram.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(newDgram.size()));
+
+    // Carol in room -1 must only receive the public-room voice packet, never the delayed private one.
+    c.receive(a, publicVoice);
+    c.history();
+    ::close(fd);
+}
+
+TEST_F(Network, VideoMtuBlackholeFallsBackToWebSocketKeepingWatch) {
+    Peer a(server, server.auth("Иван")), b(server, server.auth("Анна"));
+    a.attach();
+    b.attach();
+    a.voice(-1, {{"screen", true}, {"screenVP8", true}, {"screenH264", true}});
+    b.voice(-1, {{"screenVP8", true}, {"screenH264", true}});
+    b.watch(a, {b.id});
+
+    const auto port = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(0).get<int>());
+    const auto udpId = domain::udp::parseUdpId(b.hello.at("udpId").get<string>());
+    ASSERT_TRUE(udpId.has_value());
+    std::array<std::uint8_t, domain::udp::keySize> key{};
+    ASSERT_TRUE(domain::udp::decodeHex(b.hello.at("udpKey").get<string>(), key.data(), key.size()));
+
+    auto sealClient = [&](std::uint64_t counter, std::string_view plain) {
+        string out(domain::udp::overhead + plain.size(), '\0');
+        auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
+        domain::udp::writeEnvelopeHeader(
+            bytes, {domain::udp::Channel::Video, domain::udp::Direction::ClientToServer, *udpId, counter});
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, bytes);
+        crypto_aead_lock(bytes + domain::udp::overhead, bytes + domain::udp::headerSize, key.data(), nonce,
+                         bytes, domain::udp::headerSize,
+                         reinterpret_cast<const std::uint8_t*>(plain.data()), plain.size());
+        return out;
+    };
+    auto openServer = [&](const std::uint8_t* raw, std::size_t size, string& plain) {
+        const auto hdr = domain::udp::parseEnvelopeHeader(raw, size);
+        if (!hdr || hdr->direction != domain::udp::Direction::ServerToClient ||
+            hdr->channel != domain::udp::Channel::Video || hdr->id != *udpId)
+            return false;
+        std::uint8_t nonce[domain::udp::nonceSize]{};
+        domain::udp::buildNonce(nonce, raw);
+        plain.resize(size - domain::udp::overhead);
+        return crypto_aead_unlock(reinterpret_cast<std::uint8_t*>(plain.data()),
+                                  raw + domain::udp::headerSize, key.data(), nonce, raw,
+                                  domain::udp::headerSize, raw + domain::udp::overhead, plain.size()) == 0;
+    };
+
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_GE(fd, 0);
+    timeval tv{};
+    tv.tv_sec = 2;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port);
+
+    // Confirm UDP video with full-size 1191-byte Ping/Pong probes matching a full video fragment.
+    std::uint64_t counter = 1;
+    const auto ping1 =
+        sealClient(counter++, domain::udp::buildPing(0x10101010u, 0, domain::udp::videoProbePlainSize));
+    ASSERT_EQ(ping1.size(), 1191u);
+    ASSERT_EQ(::sendto(fd, ping1.data(), ping1.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(ping1.size()));
+    std::uint8_t rxBuf[domain::udp::maxDatagram]{};
+    const ssize_t pongLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_EQ(pongLen, 1191);
+    string plain;
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(pongLen), plain));
+    const auto pong = domain::udp::parseProbe(plain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong.has_value());
+    ASSERT_NE(pong->serverToken, 0u);
+
+    const auto ack = sealClient(counter++, domain::udp::buildAck(pong->serverToken));
+    ASSERT_EQ(::sendto(fd, ack.data(), ack.size(), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst),
+              static_cast<ssize_t>(ack.size()));
+    const ssize_t ackLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(ackLen, 0);
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(ackLen), plain));
+    ASSERT_EQ(domain::udp::parseAck(plain), pong->serverToken);
+
+    // Before MTU restriction, predicted screen keyframes arrive over UDP and populate RetransmitCache.
+    const string keyFrame = string("\2KH26\1\x01\0\0\0", 10) + string(600, 'k');
+    a.binary(keyFrame, true);
+    const ssize_t fragLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(fragLen, 0);
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(fragLen), plain));
+    const auto frag = domain::udp::parseFragment(plain);
+    ASSERT_TRUE(frag.has_value());
+    EXPECT_EQ(frag->data, prefix(a.id) + keyFrame);
+
+    // Unwatching must clear RetransmitCache so NACK for the old screen msgId gets no retransmission.
+    b.send("watch", {{"id", 0}});
+    a.state(a.id, {{"screenViewers", Json::array()}});
+    const auto staleNack = sealClient(counter++, domain::udp::buildNack({frag->header.msgId, {0}}));
+    ASSERT_EQ(::sendto(fd, staleNack.data(), staleNack.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(staleNack.size()));
+    timeval shortTv{};
+    shortTv.tv_usec = 150000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &shortTv, sizeof shortTv);
+    EXPECT_LT(::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr), 0);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    // Re-subscribe, then simulate MTU <= 1100 blackhole on S2C: full-size 1191-byte Pongs are dropped,
+    // client resets with echoedToken=0; server must fall back to /video WS WITHOUT losing watch.
+    b.watch(a, {b.id});
+    const auto resetPing =
+        sealClient(counter++, domain::udp::buildPing(0x20202020u, 0, domain::udp::videoProbePlainSize));
+    ASSERT_EQ(::sendto(fd, resetPing.data(), resetPing.size(), 0, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof dst),
+              static_cast<ssize_t>(resetPing.size()));
+    const ssize_t pongLen2 = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_EQ(pongLen2, 1191); // Would be dropped by >1100B MTU filter on S2C.
+
+    const string wsFrame = string("\2KH26\1\x02\0\0\0", 10) + string(2400, 'w');
+    a.binary(wsFrame, true);
+    b.receive(a, wsFrame, true);
+    ::close(fd);
 }
 
 } // namespace

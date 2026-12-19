@@ -45,8 +45,31 @@ jobs:
           cd "$RUNNER_TEMP/krug"
           test -x start.sh
           test -x download-clients.sh
-          KRUG_DOMAIN=chat.example.org docker compose config --quiet
-          KRUG_DOMAIN=chat.example.org KRUG_TLS_MODE=cert docker compose config --quiet
+          KRUG_DOMAIN=chat.example.org docker compose -f compose.yaml config --quiet
+          KRUG_DOMAIN=chat.example.org KRUG_TLS_MODE=cert docker compose -f compose.yaml config --quiet
+          KRUG_DOMAIN=chat.example.org KRUG_UDP_PORTS=off docker compose -f compose.yaml config --quiet
+          KRUG_DOMAIN=chat.example.org KRUG_UDP_PORTS=8788,8790 docker compose -f compose.yaml config --quiet
+          for udp in "" "8788" "8788-8795" "8788,8790" "8788,8790-8791" "off"; do
+            rm -f .env compose.udp.yaml
+            if [[ -n "$udp" ]]; then
+              KRUG_CONFIG_ONLY=1 KRUG_UDP_PORTS="$udp" ./start.sh chat.example.org
+            else
+              KRUG_CONFIG_ONLY=1 ./start.sh chat.example.org
+            fi
+            rendered=$(docker compose config)
+            if [[ "$udp" == "off" ]]; then
+              test ! -e compose.udp.yaml
+              ! grep -q 'protocol: udp' <<< "$rendered"
+            else
+              test -f compose.udp.yaml
+              grep -q 'protocol: udp' <<< "$rendered"
+            fi
+          done
+          rm -f .env compose.udp.yaml
+          mkdir -p tls && printf 'fixture\n' > tls/fullchain.pem && printf 'fixture\n' > tls/privkey.pem
+          KRUG_CONFIG_ONLY=1 KRUG_UDP_PORTS=8788,8790 ./start.sh chat.example.org
+          docker compose config --quiet
+          rm -rf .env compose.udp.yaml tls
       - name: Сборка и запуск контейнера из архива
         run: |
           docker build -t doscord:test "$RUNNER_TEMP/krug"
