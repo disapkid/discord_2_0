@@ -168,7 +168,7 @@ class Reassembler {
     std::deque<std::uint64_t> completed;
     std::size_t totalBytes = 0;
     std::uint32_t newestCallId = 0;
-    std::uint32_t newestId = 0;
+    std::map<std::uint8_t, std::uint32_t> newestByStream;
     bool hasNewest = false;
 
     static constexpr std::size_t maxSlots = 16;

@@ -73,10 +73,12 @@ void UdpMediaClient::configure(const QString& host, const QVector<quint16>& port
         return;
     const auto idBytes = udpIdHex.toLatin1();
     const auto parsedId = parseUdpId(std::string_view(idBytes.constData(), std::size_t(idBytes.size())));
-    const auto keyBytes = udpKeyHex.toLatin1();
+    auto keyBytes = udpKeyHex.toLatin1();
     std::array<std::uint8_t, keySize> decodedKey{};
-    if (!parsedId || !decodeHex(std::string_view(keyBytes.constData(), std::size_t(keyBytes.size())),
-                                decodedKey.data(), decodedKey.size())) {
+    const bool keyOk = parsedId && decodeHex(std::string_view(keyBytes.constData(), std::size_t(keyBytes.size())),
+                                             decodedKey.data(), decodedKey.size());
+    crypto_wipe(keyBytes.data(), std::size_t(keyBytes.size()));
+    if (!keyOk) {
         crypto_wipe(decodedKey.data(), decodedKey.size());
         return;
     }
@@ -105,28 +107,28 @@ void UdpMediaClient::configure(const QString& host, const QVector<quint16>& port
 
     QHostAddress direct;
     if (direct.setAddress(host)) {
-        startSockets(direct);
+        startSockets({direct});
         return;
     }
     if (host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0) {
-        startSockets(QHostAddress::LocalHost);
+        startSockets({QHostAddress::LocalHost, QHostAddress::LocalHostIPv6});
         return;
     }
     const auto gen = generation_;
     QHostInfo::lookupHost(host, this, [this, gen](const QHostInfo& info) {
         if (gen != generation_ || !configured_ || info.error() != QHostInfo::NoError)
             return;
-        QHostAddress chosen;
+        QVector<QHostAddress> addrs;
         for (const auto& addr : info.addresses()) {
-            if (addr.protocol() == QAbstractSocket::IPv4Protocol) {
-                chosen = addr;
-                break;
-            }
-            if (chosen.isNull() && addr.protocol() == QAbstractSocket::IPv6Protocol)
-                chosen = addr;
+            if (addr.protocol() == QAbstractSocket::IPv4Protocol && !addrs.contains(addr))
+                addrs.push_back(addr);
         }
-        if (!chosen.isNull())
-            startSockets(chosen);
+        for (const auto& addr : info.addresses()) {
+            if (addr.protocol() == QAbstractSocket::IPv6Protocol && !addrs.contains(addr))
+                addrs.push_back(addr);
+        }
+        if (!addrs.isEmpty())
+            startSockets(addrs);
     });
 }
 
@@ -146,6 +148,8 @@ void UdpMediaClient::stop() {
     };
     closeSocket(audioSocket_);
     closeSocket(videoSocket_);
+    serverAddrs_.clear();
+    addrIndex_ = 0;
     serverAddr_.clear();
     ports_.clear();
     udpId_ = 0;
@@ -203,10 +207,27 @@ qint64 UdpMediaClient::videoBacklog() const {
     return videoTxBytes_ + (videoSocket_ ? videoSocket_->bytesToWrite() : 0);
 }
 
-void UdpMediaClient::startSockets(const QHostAddress& addr) {
-    if (!configured_ || ports_.isEmpty())
+void UdpMediaClient::startSockets(const QVector<QHostAddress>& addrs) {
+    if (!configured_ || ports_.isEmpty() || addrs.isEmpty())
         return;
-    serverAddr_ = addr;
+    serverAddrs_ = addrs;
+    addrIndex_ = 0;
+    openCurrentAddress();
+}
+
+void UdpMediaClient::openCurrentAddress() {
+    if (!configured_ || ports_.isEmpty() || addrIndex_ < 0 || addrIndex_ >= serverAddrs_.size())
+        return;
+    auto closeSocket = [](QUdpSocket*& s) {
+        if (auto* old = std::exchange(s, nullptr)) {
+            old->disconnect();
+            old->close();
+            old->deleteLater();
+        }
+    };
+    closeSocket(audioSocket_);
+    closeSocket(videoSocket_);
+    serverAddr_ = serverAddrs_.at(addrIndex_);
     bindSocket(audioSocket_, Channel::Audio);
     bindSocket(videoSocket_, Channel::Video);
     if (!audioSocket_ && !videoSocket_)
@@ -262,7 +283,7 @@ void UdpMediaClient::probeTick() {
         if (st.ready) {
             if (nowMs - st.lastRxMs > 12000) {
                 st.ready = false;
-                st.confirmRetry = false;
+                st.confirmRetries = 0;
                 st.serverToken = 0;
                 st.attemptsOnPort = 0;
                 st.totalProbes = 0;
@@ -277,13 +298,17 @@ void UdpMediaClient::probeTick() {
                 st.reassembler.clear();
                 changed = true;
                 sendProbe(channel, nowMs);
-            } else if (st.confirmRetry) {
-                st.confirmRetry = false;
-                if (st.serverToken)
-                    sendDatagram(channel, buildAck(st.serverToken));
+            } else if (st.confirmRetries > 0 && st.serverToken) {
+                --st.confirmRetries;
+                sendDatagram(channel, buildAck(st.serverToken));
             } else if (nowMs - st.lastProbeMs >= 4000) {
                 sendProbe(channel, nowMs);
             }
+            return;
+        }
+        if (st.confirmRetries > 0 && st.serverToken) {
+            --st.confirmRetries;
+            sendDatagram(channel, buildAck(st.serverToken));
             return;
         }
         const int fullSweep = int(ports_.size()) * 2;
@@ -296,6 +321,17 @@ void UdpMediaClient::probeTick() {
         }
         sendProbe(channel, nowMs);
     };
+    const int fullSweep = int(ports_.size()) * 2;
+    if (!audio_.ready && !video_.ready && serverAddrs_.size() > 1 && addrIndex_ + 1 < serverAddrs_.size() &&
+        audio_.totalProbes >= fullSweep && video_.totalProbes >= fullSweep &&
+        nowMs - audio_.lastProbeMs >= 700 && nowMs - video_.lastProbeMs >= 700) {
+        ++addrIndex_;
+        audio_.attemptsOnPort = audio_.totalProbes = audio_.confirmRetries = 0;
+        video_.attemptsOnPort = video_.totalProbes = video_.confirmRetries = 0;
+        audio_.serverToken = video_.serverToken = 0;
+        openCurrentAddress();
+        return;
+    }
     check(Channel::Audio, audioSocket_, audio_);
     check(Channel::Video, videoSocket_, video_);
     if (changed)
@@ -431,10 +467,16 @@ void UdpMediaClient::readPending(Channel channel) {
                     st.attemptsOnPort = 0;
                     st.totalProbes = 0;
                     st.serverToken = probe->serverToken;
+                    st.confirmRetries = 2;
                     sendDatagram(channel, buildAck(st.serverToken));
+                }
+            }
+        } else if (type == PacketType::Ack) {
+            if (const auto token = parseAck(plaintext)) {
+                if (*token == st.serverToken) {
+                    st.confirmRetries = 0;
                     if (!st.ready) {
                         st.ready = true;
-                        st.confirmRetry = true;
                         emit stateChanged();
                     }
                 }

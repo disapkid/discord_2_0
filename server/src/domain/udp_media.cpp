@@ -470,14 +470,27 @@ std::optional<AssembledMessage> Reassembler::push(const FragmentView& frag, std:
     if (!h.callId || !h.count || h.count > maxFragments || h.index >= h.count || frag.data.empty() ||
         frag.data.size() > maxChunkSize)
         return std::nullopt;
-    if (isCompleted(h.callId, h.msgId) ||
-        (hasNewest && newestCallId == h.callId && idNewer(newestId, h.msgId) && (newestId - h.msgId) > 128))
+    if (hasNewest && idNewer(newestCallId, h.callId))
         return std::nullopt;
-    if (!hasNewest || newestCallId != h.callId || idNewer(h.msgId, newestId)) {
+    if (isCompleted(h.callId, h.msgId))
+        return std::nullopt;
+    if (!hasNewest || newestCallId != h.callId) {
         newestCallId = h.callId;
-        newestId = h.msgId;
         hasNewest = true;
+        newestByStream.clear();
+        for (auto cur = slots.begin(); cur != slots.end();) {
+            if (cur->second.callId != h.callId)
+                dropSlot(cur++);
+            else
+                ++cur;
+        }
     }
+    const auto newestIt = newestByStream.find(h.streamKind);
+    if (newestIt != newestByStream.end() && idNewer(newestIt->second, h.msgId) &&
+        (newestIt->second - h.msgId) > 128)
+        return std::nullopt;
+    if (newestIt == newestByStream.end() || idNewer(h.msgId, newestIt->second))
+        newestByStream[h.streamKind] = h.msgId;
     if (h.count == 1) {
         markCompleted(h.callId, h.msgId);
         if (h.flags & flagKey) {
@@ -583,7 +596,9 @@ std::vector<NackPacket> Reassembler::collectNacks(std::int64_t nowMs) {
             ++it;
             continue;
         }
-        const bool newerArrived = hasNewest && newestCallId == slot.callId && idNewer(newestId, it->first);
+        const auto newestIt = newestByStream.find(slot.streamKind);
+        const bool newerArrived = hasNewest && newestCallId == slot.callId &&
+                                  newestIt != newestByStream.end() && idNewer(newestIt->second, it->first);
         const bool quietTail = nowMs - slot.lastMs >= 12;
         const bool due = slot.nackRounds == 0 ? (newerArrived || quietTail || nowMs - slot.firstMs >= 6)
                                               : (nowMs - slot.lastNackMs >= 30);
@@ -615,7 +630,7 @@ void Reassembler::clear() {
     completed.clear();
     totalBytes = 0;
     newestCallId = 0;
-    newestId = 0;
+    newestByStream.clear();
     hasNewest = false;
 }
 

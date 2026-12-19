@@ -175,10 +175,13 @@ void Transport::syncCallFromUsers(const QJsonArray& users) {
         const int serverRoom = u.value("voice").toBool() ? u.value("room").toInt() : 0;
         const quint32 serverCallId =
             (serverRoom && u.contains("callId")) ? quint32(u.value("callId").toInteger()) : 0;
+        const int prevConfirmedRoom = confirmedRoom_;
         if (confirmedCallId_ && confirmedCallId_ != serverCallId)
             udp_->retireCallId(confirmedCallId_);
         confirmedRoom_ = serverRoom;
         confirmedCallId_ = serverCallId;
+        if (!serverRoom && prevConfirmedRoom && desiredRoom_ == prevConfirmedRoom)
+            desiredRoom_ = 0;
         if (serverRoom && serverCallId && serverRoom == desiredRoom_)
             udp_->setCallId(serverCallId);
         else if (!serverRoom || !serverCallId)
@@ -463,10 +466,12 @@ bool Transport::send(QJsonObject obj) {
 }
 
 void Transport::sendAudio(QByteArray data) {
-    if (!chatReady_ || data.isEmpty())
+    if (!chatReady_ || data.isEmpty() || !desiredRoom_ || desiredRoom_ != confirmedRoom_)
         return;
-    if (udp_ && udp_->sendAudio(data))
-        return;
+    if (udp_ && udp_->audioReady()) {
+        if (udp_->sendAudio(data) || !udp_->callId())
+            return;
+    }
     // Give voice priority if a stream packet is already queued.
     if (chat_->bytesToWrite() < (data.size() == 960 ? 9 : 5) * 960)
         chat_->sendBinaryMessage(data);
@@ -479,10 +484,12 @@ qint64 Transport::videoBacklog() const {
 }
 
 void Transport::sendVideo(QByteArray data) {
-    if (data.isEmpty())
+    if (data.isEmpty() || !desiredRoom_ || desiredRoom_ != confirmedRoom_)
         return;
-    if (udp_ && udp_->sendVideo(data))
-        return;
+    if (udp_ && udp_->videoReady()) {
+        if (udp_->sendVideo(data) || !udp_->callId())
+            return;
+    }
     if (!videoReady_)
         return;
     const bool predicted = screen::isPredictedVideo(data);

@@ -54,7 +54,7 @@ class UdpMediaClient final : public QObject {
         int attemptsOnPort = 0;
         int totalProbes = 0;
         bool ready = false;
-        bool confirmRetry = false;
+        int confirmRetries = 0;
         std::uint32_t pendingToken = 0;
         std::uint32_t serverToken = 0;
         std::int64_t lastProbeMs = -100000;
@@ -77,6 +77,8 @@ class UdpMediaClient final : public QObject {
     };
 
     quint64 generation_ = 0;
+    QVector<QHostAddress> serverAddrs_;
+    int addrIndex_ = 0;
     QHostAddress serverAddr_;
     QVector<quint16> ports_;
     std::uint64_t udpId_ = 0;
@@ -101,7 +103,8 @@ class UdpMediaClient final : public QObject {
     QTimer nackTimer_;
     QTimer paceTimer_;
 
-    void startSockets(const QHostAddress& addr);
+    void startSockets(const QVector<QHostAddress>& addrs);
+    void openCurrentAddress();
     void bindSocket(QUdpSocket*& slot, protocol::udp::Channel channel);
     void sendDatagram(protocol::udp::Channel channel, std::string_view plaintext);
     void sendProbe(protocol::udp::Channel channel, std::int64_t nowMs);

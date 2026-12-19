@@ -205,6 +205,39 @@ TEST(UdpMedia, ReassemblesOutOfOrderFragmentsAndRecoversDropsViaNack) {
 
     // Expired retransmit cache entries must not be served.
     EXPECT_FALSE(cache.fragment(10, 3, 1500).has_value());
+
+    // Stale fragments from an older callId must be dropped and must not generate NACKs.
+    Reassembler isolated;
+    const std::string activeFrame(3000, 'n');
+    const auto activeCount = fragmentCountFor(activeFrame.size());
+    ASSERT_GE(activeCount, 3u);
+    EXPECT_FALSE(isolated.push(
+                     *parseFragment(buildFragment(10, 1, flagNackable, streamScreen, 0, activeCount, activeFrame)),
+                     4000)
+                     .has_value());
+    EXPECT_FALSE(isolated.push(
+                     *parseFragment(buildFragment(9, 99, flagNackable, streamScreen, 0, activeCount, activeFrame)),
+                     4001)
+                     .has_value());
+    const auto isolatedNacks = isolated.collectNacks(4020);
+    ASSERT_EQ(isolatedNacks.size(), 1u);
+    EXPECT_EQ(isolatedNacks[0].msgId, 1u);
+
+    // Camera frames (streamCamera) must not trigger premature newerArrived NACKs for in-flight screen frames.
+    Reassembler mixedStreams;
+    const std::string screenBig(20000, 's');
+    const auto screenCount = fragmentCountFor(screenBig.size());
+    ASSERT_GT(screenCount, 5u);
+    EXPECT_FALSE(mixedStreams.push(
+                     *parseFragment(buildFragment(12, 50, flagNackable | flagKey, streamScreen, 0, screenCount,
+                                                  screenBig)),
+                     5000)
+                     .has_value());
+    const auto camDone = mixedStreams.push(
+        *parseFragment(buildFragment(12, 51, 0, streamCamera, 0, 1, "cam-jpeg")), 5002);
+    ASSERT_TRUE(camDone.has_value());
+    EXPECT_EQ(camDone->streamKind, streamCamera);
+    EXPECT_TRUE(mixedStreams.collectNacks(5003).empty());
 }
 
 } // namespace

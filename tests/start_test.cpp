@@ -159,7 +159,7 @@ TEST_F(Launcher, GeneratesUdpComposeOverrideForRangeListAndOff) {
 }
 
 TEST_F(Launcher, RejectsInvalidUdpPortsBeforeStartingDocker) {
-    for (auto udp : {"80", "443", "65536", "08788", "8790-8788", "8788-8820", "8788,", ",8788",
+    for (auto udp : {"80", "443", "65536", "08788", "87 88", "8790-8788", "8788-8820", "8788,", ",8788",
                      "8788,,8790", "garbage"}) {
         SCOPED_TRACE(udp);
         EXPECT_NE(launch({domain}, "", udp), 0);

@@ -969,23 +969,49 @@ TEST_F(Network, OneWayUdpProbeKeepsVoiceOnWebSocketUntilConfirmed) {
     a.binary(voiceWs);
     b.receive(a, voiceWs);
 
-    // Once the client echoes serverToken in Ack, downlink voice switches to encrypted UDP.
+    // Once the client echoes serverToken in Ack, server confirms Ack and downlink voice switches to UDP.
     const auto ack = sealClient(counter++, domain::udp::buildAck(pong2->serverToken));
     ASSERT_EQ(::sendto(fd, ack.data(), ack.size(), 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst),
               static_cast<ssize_t>(ack.size()));
-    std::this_thread::sleep_for(50ms);
+    std::uint8_t rxBuf[domain::udp::maxDatagram]{};
+    const ssize_t ackLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
+    ASSERT_GT(ackLen, 0);
+    string rxPlain;
+    ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(ackLen), rxPlain));
+    const auto serverAck = domain::udp::parseAck(rxPlain);
+    ASSERT_TRUE(serverAck.has_value());
+    EXPECT_EQ(*serverAck, pong2->serverToken);
 
     const string voiceUdp(960, 'u');
     a.binary(voiceUdp);
-    std::uint8_t rxBuf[domain::udp::maxDatagram]{};
     const ssize_t rxLen = ::recvfrom(fd, rxBuf, sizeof rxBuf, 0, nullptr, nullptr);
     ASSERT_GT(rxLen, 0);
-    string rxPlain;
     ASSERT_TRUE(openServer(rxBuf, static_cast<std::size_t>(rxLen), rxPlain));
     const auto rxAudio = domain::udp::parseAudioPacket(rxPlain);
     ASSERT_TRUE(rxAudio.has_value());
     EXPECT_NE(rxAudio->callId, 0u);
     EXPECT_EQ(rxAudio->data, prefix(a.id) + voiceUdp);
+
+    // Sending a fresh Ping(echoedToken=0) on a DIFFERENT server UDP port (simulating failover) must
+    // immediately clear the confirmed endpoint and restore WebSocket downlink delivery.
+    const auto secondPort = static_cast<std::uint16_t>(b.hello.at("udpPorts").at(1).get<int>());
+    ASSERT_NE(secondPort, port);
+    sockaddr_in dst2 = dst;
+    dst2.sin_port = htons(secondPort);
+    const auto resetPing = sealClient(counter++, domain::udp::buildPing(0x33333333u, 0));
+    ASSERT_EQ(::sendto(fd, resetPing.data(), resetPing.size(), 0, reinterpret_cast<const sockaddr*>(&dst2),
+                       sizeof dst2),
+              static_cast<ssize_t>(resetPing.size()));
+    const ssize_t pongLen3 = ::recvfrom(fd, pongBuf, sizeof pongBuf, 0, nullptr, nullptr);
+    ASSERT_GT(pongLen3, 0);
+    ASSERT_TRUE(openServer(pongBuf, static_cast<std::size_t>(pongLen3), pongPlain));
+    const auto pong3 = domain::udp::parseProbe(pongPlain, domain::udp::PacketType::Pong);
+    ASSERT_TRUE(pong3.has_value());
+    EXPECT_EQ(pong3->clientToken, 0x33333333u);
+
+    const string voiceWsAfterReset(960, 'r');
+    a.binary(voiceWsAfterReset);
+    b.receive(a, voiceWsAfterReset);
     ::close(fd);
 }
 

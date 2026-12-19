@@ -1,6 +1,7 @@
 #include "application/hub.hpp"
 #include "domain/udp_media.hpp"
 
+#include <algorithm>
 #include <ctime>
 #include <utility>
 
@@ -14,8 +15,7 @@ std::uint64_t makeUdpId() {
 } // namespace
 
 Peer::Peer(Outbox& out, string sid)
-    : out(out), sessionId(std::move(sid)), videoKey(identity::token()), udpKey(identity::token()),
-      udpId(makeUdpId()) {}
+    : out(out), sessionId(std::move(sid)), videoKey(identity::token()), udpId(makeUdpId()) {}
 void Peer::send(const Json& json) {
     out.push(json.dump());
 }
@@ -112,6 +112,8 @@ bool Hub::join(Peer& p) {
     p.id = db.lookupSession(p.sessionId, now());
     if (!p.id || peers.size() >= 24)
         return false;
+    while (std::any_of(peers.begin(), peers.end(), [&](const Peer* other) { return other->udpId == p.udpId; }))
+        p.udpId = makeUdpId();
     peers.insert(&p);
     Json hello{{"type", "hello"},
                {"me", p.id},
@@ -126,10 +128,12 @@ bool Hub::join(Peer& p) {
     if (udp) {
         const auto udpPorts = udp->ports();
         if (!udpPorts.empty()) {
-            udp->registerPeer(p.udpId, p.udpKey);
+            string udpKey = identity::token();
+            udp->registerPeer(p.udpId, udpKey);
             hello["udpPorts"] = udpPorts;
             hello["udpId"] = domain::udp::formatUdpId(p.udpId);
-            hello["udpKey"] = p.udpKey;
+            hello["udpKey"] = udpKey;
+            std::fill(udpKey.begin(), udpKey.end(), '\0');
         }
     }
     p.send(hello);

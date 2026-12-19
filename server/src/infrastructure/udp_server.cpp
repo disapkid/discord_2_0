@@ -158,6 +158,7 @@ struct Endpoint {
     socklen_t len = 0;
     bool confirmed = false;
     std::int64_t confirmedAtMs = -100000;
+    std::uint64_t confirmedCounter = 0;
     static constexpr std::int64_t ttlMs = 15000;
 
     int candFd = -1;
@@ -188,9 +189,9 @@ struct Endpoint {
     // Record an incoming Ping without promoting the endpoint to active media delivery.
     // Returns true if a previously alive endpoint was explicitly reset by the client.
     bool onPing(int socketFd, const sockaddr_storage& peerAddr, socklen_t peerLen, std::uint32_t echoedToken,
-                std::int64_t nowMs, std::uint32_t& outToken) {
+                std::uint64_t counter, std::int64_t nowMs, std::uint32_t& outToken) {
         bool lost = false;
-        if (echoedToken == 0 && confirmed && sameEndpoint(fd, addr, len, socketFd, peerAddr, peerLen)) {
+        if (echoedToken == 0 && confirmed && counter > confirmedCounter) {
             lost = alive(nowMs);
             confirmed = false;
         }
@@ -208,7 +209,7 @@ struct Endpoint {
     }
 
     bool onAck(int socketFd, const sockaddr_storage& peerAddr, socklen_t peerLen, std::uint32_t token,
-               std::int64_t nowMs) {
+               std::uint64_t counter, std::int64_t nowMs) {
         if (!token)
             return false;
         if (!sameEndpoint(candFd, candAddr, candLen, socketFd, peerAddr, peerLen))
@@ -220,6 +221,7 @@ struct Endpoint {
         len = peerLen;
         confirmed = true;
         confirmedAtMs = nowMs;
+        confirmedCounter = counter;
         return true;
     }
 };
@@ -230,6 +232,22 @@ struct ControlItem {
     sockaddr_storage addr{};
     socklen_t len = 0;
     std::string plaintext;
+};
+
+struct ActiveVideoTx {
+    int fd = -1;
+    sockaddr_storage addr{};
+    socklen_t addrLen = 0;
+    int sender = 0;
+    int kind = 0;
+    std::uint64_t baseCounter = 0;
+    std::uint32_t callId = 0;
+    std::uint32_t msgId = 0;
+    std::uint8_t flags = 0;
+    std::uint8_t streamKind = 0;
+    std::uint16_t fragCount = 0;
+    std::uint16_t nextIndex = 0;
+    VideoQueue::Packet payload;
 };
 
 struct UdpSession {
@@ -244,8 +262,10 @@ struct UdpSession {
     std::uint32_t downlinkCallId = 0;
     ChatQueue audioOut;
     VideoQueue videoOut;
+    std::optional<ActiveVideoTx> activeVideo;
     RetransmitCache videoCache;
-    std::deque<ControlItem> controlOut;
+    std::deque<ControlItem> probeOut;
+    std::deque<ControlItem> nackOut;
     domain::Rate nackBudget;
 
     UdpSession() = default;
@@ -253,14 +273,25 @@ struct UdpSession {
     UdpSession& operator=(const UdpSession&) = delete;
     ~UdpSession() { crypto_wipe(key.data(), key.size()); }
 
-    bool hasWork() const { return !controlOut.empty() || !audioOut.empty() || !videoOut.empty(); }
+    bool hasWork() const {
+        return !probeOut.empty() || !nackOut.empty() || !audioOut.empty() || activeVideo.has_value() ||
+               !videoOut.empty();
+    }
 
-    void pushControl(Channel ch, int fd, const sockaddr_storage& addr, socklen_t len, std::string plaintext) {
+    void pushProbe(Channel ch, int fd, const sockaddr_storage& addr, socklen_t len, std::string plaintext) {
         if (fd < 0 || !len || plaintext.empty())
             return;
-        if (controlOut.size() >= 96)
-            controlOut.pop_front();
-        controlOut.push_back({ch, fd, addr, len, std::move(plaintext)});
+        if (probeOut.size() >= 32)
+            probeOut.pop_front();
+        probeOut.push_back({ch, fd, addr, len, std::move(plaintext)});
+    }
+
+    void pushNack(Channel ch, int fd, const sockaddr_storage& addr, socklen_t len, std::string plaintext) {
+        if (fd < 0 || !len || plaintext.empty())
+            return;
+        if (nackOut.size() >= 96)
+            nackOut.pop_front();
+        nackOut.push_back({ch, fd, addr, len, std::move(plaintext)});
     }
 };
 
@@ -277,6 +308,8 @@ struct TxTask {
     std::uint8_t flags = 0;
     std::uint8_t streamKind = 0;
     std::uint16_t fragCount = 0;
+    std::uint16_t startIndex = 0;
+    std::uint16_t batchCount = 0;
     std::array<std::uint8_t, keySize> key{};
     std::string single;
     VideoQueue::Packet video;
@@ -424,23 +457,29 @@ struct UdpServer::Impl {
             if (type == PacketType::Ping) {
                 if (const auto probe = parseProbe(plaintext, PacketType::Ping)) {
                     std::uint32_t serverToken = 0;
-                    if (ep.onPing(fd, peerAddr, peerLen, probe->serverToken, nowMs, serverToken) &&
+                    if (ep.onPing(fd, peerAddr, peerLen, probe->serverToken, header->counter, nowMs,
+                                  serverToken) &&
                         header->channel == Channel::Video) {
                         s.videoWasAlive = false;
                         s.videoReassembler.clear();
+                        s.activeVideo.reset();
                         s.videoOut.discard(0, 0);
                         s.videoCache.clear();
                         videoLost = true;
                         targetHub = hub;
                     }
-                    s.pushControl(header->channel, fd, peerAddr, peerLen,
-                                  buildPong(probe->clientToken, serverToken));
+                    s.pushProbe(header->channel, fd, peerAddr, peerLen,
+                                buildPong(probe->clientToken, serverToken));
                     notifyTx = true;
                 }
             } else if (type == PacketType::Ack) {
                 if (const auto token = parseAck(plaintext)) {
-                    if (ep.onAck(fd, peerAddr, peerLen, *token, nowMs) && header->channel == Channel::Video)
-                        s.videoWasAlive = true;
+                    if (ep.onAck(fd, peerAddr, peerLen, *token, header->counter, nowMs)) {
+                        if (header->channel == Channel::Video)
+                            s.videoWasAlive = true;
+                        s.pushProbe(header->channel, fd, peerAddr, peerLen, buildAck(*token));
+                        notifyTx = true;
+                    }
                 }
             } else if (type == PacketType::Audio && header->channel == Channel::Audio) {
                 if (const auto pkt = parseAudioPacket(plaintext)) {
@@ -469,8 +508,8 @@ struct UdpServer::Impl {
                             if (!s.nackBudget.allow(180))
                                 break;
                             if (auto chunk = s.videoCache.fragment(nack->msgId, idx, nowMs)) {
-                                s.pushControl(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len,
-                                              std::move(*chunk));
+                                s.pushNack(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len,
+                                           std::move(*chunk));
                                 notifyTx = true;
                             }
                         }
@@ -499,6 +538,7 @@ struct UdpServer::Impl {
                 s.videoCache.prune(nowMs);
                 if (!s.videoEp.alive(nowMs)) {
                     s.videoReassembler.clear();
+                    s.activeVideo.reset();
                     if (s.videoWasAlive) {
                         s.videoWasAlive = false;
                         s.videoOut.discard(0, 0);
@@ -509,8 +549,7 @@ struct UdpServer::Impl {
                     continue;
                 }
                 for (const auto& nack : s.videoReassembler.collectNacks(nowMs)) {
-                    s.pushControl(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len,
-                                  buildNack(nack));
+                    s.pushNack(Channel::Video, s.videoEp.fd, s.videoEp.addr, s.videoEp.len, buildNack(nack));
                     notify = true;
                 }
             }
@@ -584,97 +623,164 @@ struct UdpServer::Impl {
         if (order.empty())
             return {};
         const std::size_t count = order.size();
+        auto takeControl = [&](auto&& pickQueue) -> TxTask {
+            for (std::size_t step = 0; step < count; ++step) {
+                const std::size_t idx = (txCursor + step) % count;
+                auto it = sessions.find(order[idx]);
+                if (it == sessions.end())
+                    continue;
+                auto& s = *it->second;
+                auto& q = pickQueue(s);
+                while (!q.empty()) {
+                    auto item = std::move(q.front());
+                    q.pop_front();
+                    if (item.fd < 0 || !item.len)
+                        continue;
+                    txCursor = (idx + 1) % count;
+                    TxTask task;
+                    task.kind = TxTask::Kind::Control;
+                    task.id = s.id;
+                    task.key = s.key;
+                    task.channel = item.channel;
+                    task.fd = item.fd;
+                    task.addr = item.addr;
+                    task.addrLen = item.len;
+                    task.baseCounter =
+                        item.channel == Channel::Audio ? s.audioTxCounter++ : s.videoTxCounter++;
+                    task.single = std::move(item.plaintext);
+                    return task;
+                }
+            }
+            return {};
+        };
+
+        // Strict global priority across all peers: probes -> NACK/retransmits -> audio -> video batches.
+        if (auto task = takeControl([](UdpSession& s) -> auto& { return s.probeOut; });
+            task.kind != TxTask::Kind::None)
+            return task;
+        if (auto task = takeControl([](UdpSession& s) -> auto& { return s.nackOut; });
+            task.kind != TxTask::Kind::None)
+            return task;
+
         for (std::size_t step = 0; step < count; ++step) {
             const std::size_t idx = (txCursor + step) % count;
             auto it = sessions.find(order[idx]);
-            if (it == sessions.end() || !it->second->hasWork())
+            if (it == sessions.end() || it->second->audioOut.empty())
                 continue;
-            txCursor = (idx + 1) % count;
             auto& s = *it->second;
+            auto item = s.audioOut.pop();
+            if (!s.downlinkCallId || !s.audioEp.alive(nowMs)) {
+                while (!s.audioOut.empty())
+                    s.audioOut.pop();
+                continue;
+            }
             TxTask task;
             task.id = s.id;
             task.key = s.key;
+            task.kind = TxTask::Kind::Audio;
+            task.channel = Channel::Audio;
+            task.fd = s.audioEp.fd;
+            task.addr = s.audioEp.addr;
+            task.addrLen = s.audioEp.len;
+            task.callId = s.downlinkCallId;
+            if (item.kind == ChatQueue::Kind::Voice) {
+                task.fragCount = 0;
+                task.baseCounter = s.audioTxCounter++;
+                task.single = buildAudioPacket(task.callId, item.data);
+            } else {
+                const auto frags = fragmentCountFor(item.data.size());
+                if (!frags)
+                    continue;
+                task.fragCount = frags;
+                task.msgId = s.audioMsgId++;
+                task.flags = flagScreenAudio;
+                task.streamKind = streamScreenAudio;
+                task.baseCounter = s.audioTxCounter;
+                s.audioTxCounter += frags;
+                task.single = std::move(item.data);
+            }
+            txCursor = (idx + 1) % count;
+            return task;
+        }
 
-            if (!s.controlOut.empty()) {
-                auto item = std::move(s.controlOut.front());
-                s.controlOut.pop_front();
-                if (item.fd < 0 || !item.len)
-                    continue;
-                task.kind = TxTask::Kind::Control;
-                task.channel = item.channel;
-                task.fd = item.fd;
-                task.addr = item.addr;
-                task.addrLen = item.len;
-                task.baseCounter = item.channel == Channel::Audio ? s.audioTxCounter++ : s.videoTxCounter++;
-                task.single = std::move(item.plaintext);
-                return task;
+        for (std::size_t step = 0; step < count; ++step) {
+            const std::size_t idx = (txCursor + step) % count;
+            auto it = sessions.find(order[idx]);
+            if (it == sessions.end())
+                continue;
+            auto& s = *it->second;
+            if (!s.activeVideo.has_value() && s.videoOut.empty())
+                continue;
+            if (!s.downlinkCallId || !s.videoEp.alive(nowMs)) {
+                s.activeVideo.reset();
+                s.videoOut.discard(0, 0);
+                continue;
             }
-            if (!s.audioOut.empty()) {
-                auto item = s.audioOut.pop();
-                if (!s.downlinkCallId || !s.audioEp.alive(nowMs)) {
-                    while (!s.audioOut.empty())
-                        s.audioOut.pop();
-                    continue;
-                }
-                task.kind = TxTask::Kind::Audio;
-                task.channel = Channel::Audio;
-                task.fd = s.audioEp.fd;
-                task.addr = s.audioEp.addr;
-                task.addrLen = s.audioEp.len;
-                task.callId = s.downlinkCallId;
-                if (item.kind == ChatQueue::Kind::Voice) {
-                    task.fragCount = 0;
-                    task.baseCounter = s.audioTxCounter++;
-                    task.single = buildAudioPacket(task.callId, item.data);
-                } else {
-                    const auto frags = fragmentCountFor(item.data.size());
-                    if (!frags)
-                        continue;
-                    task.fragCount = frags;
-                    task.msgId = s.audioMsgId++;
-                    task.flags = flagScreenAudio;
-                    task.streamKind = streamScreenAudio;
-                    task.baseCounter = s.audioTxCounter;
-                    s.audioTxCounter += frags;
-                    task.single = std::move(item.data);
-                }
-                return task;
-            }
-            if (!s.videoOut.empty()) {
+            if (!s.activeVideo.has_value()) {
                 auto pkt = s.videoOut.pop();
-                if (!pkt || pkt->size() <= 4 || !s.downlinkCallId || !s.videoEp.alive(nowMs)) {
-                    if (!s.downlinkCallId || !s.videoEp.alive(nowMs))
-                        s.videoOut.discard(0, 0);
+                if (!pkt || pkt->size() <= 4)
                     continue;
-                }
                 const auto frags = fragmentCountFor(pkt->size());
                 if (!frags)
                     continue;
-                const std::uint8_t streamKind = (*pkt)[4] == 1 ? streamCamera : streamScreen;
+                int senderId = 0;
+                for (int b = 0; b < 4; ++b)
+                    senderId |= static_cast<int>(static_cast<std::uint8_t>((*pkt)[static_cast<std::size_t>(b)]))
+                                << (8 * b);
+                const int kind = static_cast<std::uint8_t>((*pkt)[4]);
+                const std::uint8_t streamKind = kind == 1 ? streamCamera : streamScreen;
                 const bool predicted =
                     streamKind == streamScreen && pkt->size() > 14 &&
                     (pkt->compare(5, 4, "KH26") == 0 || pkt->compare(5, 4, "KVP8") == 0);
                 const bool isKey = predicted && (*pkt)[9] == 1;
                 const std::uint8_t flags =
                     (predicted ? flagNackable : std::uint8_t(0)) | (isKey ? flagKey : std::uint8_t(0));
-
-                task.kind = TxTask::Kind::Video;
-                task.channel = Channel::Video;
-                task.fd = s.videoEp.fd;
-                task.addr = s.videoEp.addr;
-                task.addrLen = s.videoEp.len;
-                task.callId = s.downlinkCallId;
-                task.msgId = s.videoMsgId++;
-                task.flags = flags;
-                task.streamKind = streamKind;
-                task.fragCount = frags;
-                task.baseCounter = s.videoTxCounter;
+                ActiveVideoTx av;
+                av.fd = s.videoEp.fd;
+                av.addr = s.videoEp.addr;
+                av.addrLen = s.videoEp.len;
+                av.sender = senderId;
+                av.kind = kind;
+                av.callId = s.downlinkCallId;
+                av.msgId = s.videoMsgId++;
+                av.flags = flags;
+                av.streamKind = streamKind;
+                av.fragCount = frags;
+                av.nextIndex = 0;
+                av.baseCounter = s.videoTxCounter;
                 s.videoTxCounter += frags;
                 if (flags & flagNackable)
-                    s.videoCache.store(task.callId, task.msgId, flags, streamKind, pkt, nowMs);
-                task.video = std::move(pkt);
-                return task;
+                    s.videoCache.store(av.callId, av.msgId, flags, streamKind, pkt, nowMs);
+                av.payload = std::move(pkt);
+                s.activeVideo = std::move(av);
             }
+            auto& av = *s.activeVideo;
+            const std::uint16_t start = av.nextIndex;
+            const std::uint16_t batch = static_cast<std::uint16_t>(
+                std::min<std::uint16_t>(16, static_cast<std::uint16_t>(av.fragCount - av.nextIndex)));
+            av.nextIndex = static_cast<std::uint16_t>(av.nextIndex + batch);
+
+            TxTask task;
+            task.kind = TxTask::Kind::Video;
+            task.id = s.id;
+            task.key = s.key;
+            task.channel = Channel::Video;
+            task.fd = av.fd;
+            task.addr = av.addr;
+            task.addrLen = av.addrLen;
+            task.callId = av.callId;
+            task.msgId = av.msgId;
+            task.flags = av.flags;
+            task.streamKind = av.streamKind;
+            task.fragCount = av.fragCount;
+            task.startIndex = start;
+            task.batchCount = batch;
+            task.baseCounter = av.baseCounter;
+            task.video = av.payload;
+            if (av.nextIndex >= av.fragCount)
+                s.activeVideo.reset();
+            txCursor = (idx + 1) % count;
+            return task;
         }
         return {};
     }
@@ -704,14 +810,13 @@ struct UdpServer::Impl {
                     sendRaw(task.fd, task.addr, task.addrLen, datagram);
                 }
             } else if (task.kind == TxTask::Kind::Video && task.video) {
-                for (std::uint16_t i = 0; i < task.fragCount; ++i) {
+                const auto end = static_cast<std::uint16_t>(task.startIndex + task.batchCount);
+                for (std::uint16_t i = task.startIndex; i < end; ++i) {
                     const auto plain = buildFragment(task.callId, task.msgId, task.flags, task.streamKind, i,
                                                      task.fragCount, *task.video);
                     auto datagram = sealDatagram(Channel::Video, Direction::ServerToClient, task.id,
                                                  task.baseCounter + i, task.key, plain);
                     sendRaw(task.fd, task.addr, task.addrLen, datagram);
-                    if (task.fragCount > 24 && ((i + 1) % 16) == 0)
-                        std::this_thread::sleep_for(std::chrono::microseconds(100));
                 }
             }
         }
@@ -778,6 +883,7 @@ void UdpServer::resetCall(std::uint64_t udpId) {
     s.videoReassembler.clear();
     while (!s.audioOut.empty())
         s.audioOut.pop();
+    s.activeVideo.reset();
     s.videoOut.discard(0, 0);
     s.videoCache.clear();
 }
@@ -815,9 +921,13 @@ bool UdpServer::sendVideo(std::uint64_t udpId, std::uint32_t callId, int sender,
 void UdpServer::discardVideo(std::uint64_t udpId, int sender, int kind) {
     std::lock_guard lock(d->mutex);
     if (auto it = d->sessions.find(udpId); it != d->sessions.end()) {
-        it->second->videoOut.discard(sender, kind);
+        auto& s = *it->second;
+        s.videoOut.discard(sender, kind);
+        if (s.activeVideo.has_value() && (!sender || s.activeVideo->sender == sender) &&
+            (!kind || s.activeVideo->kind == kind))
+            s.activeVideo.reset();
         if (!sender && !kind)
-            it->second->videoCache.clear();
+            s.videoCache.clear();
     }
 }
 

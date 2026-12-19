@@ -8,8 +8,8 @@
 struct Peer {
     Peer(Outbox& out, std::string sessionId);
     Outbox& out;
-    const std::string sessionId, videoKey, udpKey;
-    const std::uint64_t udpId;
+    const std::string sessionId, videoKey;
+    std::uint64_t udpId;
     std::uint32_t udpCallId = 0;
     std::uint32_t nextUdpCallSeq = 0;
     int id = 0;

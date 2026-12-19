@@ -285,4 +285,52 @@ TEST(HubUdpVideo, DelayedPrivateCallPacketIsDroppedAfterSwitchingToPublicRoom) {
     hub.leave(bob);
     hub.leave(alice);
 }
+
+TEST(HubUdpVideo, DeletingVoiceRoomResetsUdpCallStateAndRejectsFurtherMedia) {
+    SqliteStore db(":memory:");
+    TestFiles storage;
+    FakeUdpTransport fakeUdp;
+    fakeUdp.audioActiveFlag = true;
+    Hub hub(db, storage, "Тест", identity::token(), false, &fakeUdp);
+
+    const int ownerId = db.addUser("Владелец", "unused");
+    const int memberId = db.addUser("Участник", "unused");
+    const auto makeSession = [&](int user) {
+        auto id = identity::digest(identity::token());
+        db.saveSession(user, id, std::time(nullptr) + Session::lifetime);
+        return id;
+    };
+
+    MemoryOutbox ownerOut, memberOut;
+    Peer owner(ownerOut, makeSession(ownerId));
+    Peer member(memberOut, makeSession(memberId));
+    ASSERT_TRUE(hub.join(owner));
+    ASSERT_TRUE(hub.join(member));
+
+    std::string createVoice = Json{{"type", "createVoice"}, {"name", "Временная"}}.dump();
+    ASSERT_TRUE(hub.receive(owner, Hub::Input::Text, createVoice));
+    const auto rooms = db.voiceRooms();
+    int tempRoom = 0;
+    for (const auto& r : rooms)
+        if (r.at("name") == "Временная")
+            tempRoom = r.at("id").get<int>();
+    ASSERT_LT(tempRoom, 0);
+
+    std::string joinTemp = Json{{"type", "voice"}, {"active", true}, {"room", tempRoom}}.dump();
+    ASSERT_TRUE(hub.receive(owner, Hub::Input::Text, joinTemp));
+    ASSERT_TRUE(hub.receive(member, Hub::Input::Text, joinTemp));
+    const auto memberCallId = member.udpCallId;
+    ASSERT_NE(memberCallId, 0u);
+    const int resetsBefore = fakeUdp.resets;
+
+    std::string deleteVoice = Json{{"type", "deleteChannel"}, {"id", tempRoom}}.dump();
+    ASSERT_TRUE(hub.receive(owner, Hub::Input::Text, deleteVoice));
+    EXPECT_EQ(owner.udpCallId, 0u);
+    EXPECT_EQ(member.udpCallId, 0u);
+    EXPECT_GE(fakeUdp.resets, resetsBefore + 2);
+    EXPECT_FALSE(hub.receiveUdp(member.udpId, memberCallId, std::string(960, 'v'), false));
+
+    hub.leave(member);
+    hub.leave(owner);
+}
 } // namespace

@@ -109,10 +109,18 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
                     dgram.senderAddress(), quint16(dgram.senderPort()));
             } else if (type == PacketType::Ack) {
                 const auto sTok = parseAck(plain);
-                if (sTok && hdr.channel == Channel::Audio && *sTok == audioServerToken)
+                if (sTok && hdr.channel == Channel::Audio && *sTok == audioServerToken) {
                     audioAcked = true;
-                if (sTok && hdr.channel == Channel::Video && *sTok == videoServerToken)
+                    working.writeDatagram(
+                        sealServer(Channel::Audio, udpId, serverAudioCounter++, key, buildAck(*sTok)),
+                        dgram.senderAddress(), quint16(dgram.senderPort()));
+                }
+                if (sTok && hdr.channel == Channel::Video && *sTok == videoServerToken) {
                     videoAcked = true;
+                    working.writeDatagram(
+                        sealServer(Channel::Video, udpId, serverVideoCounter++, key, buildAck(*sTok)),
+                        dgram.senderAddress(), quint16(dgram.senderPort()));
+                }
             } else if (type == PacketType::Audio) {
                 auto pkt = parseAudioPacket(plain);
                 if (!pkt)
@@ -244,6 +252,61 @@ TEST(UdpClient, MultiPortFailoverAeadReplayFragmentationAndNack) {
     client.stop();
     EXPECT_FALSE(client.audioReady());
     EXPECT_FALSE(client.videoReady());
+}
+
+TEST(UdpClient, WaitsForServerAckConfirmationBeforeBecomingReady) {
+    QUdpSocket server;
+    ASSERT_TRUE(server.bind(QHostAddress::LocalHost, 0));
+    const quint16 port = server.localPort();
+
+    const QString udpIdHex = QStringLiteral("8877665544332211");
+    const QString udpKeyHex =
+        QStringLiteral("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+    const auto udpId = *parseUdpId(udpIdHex.toStdString());
+    std::array<std::uint8_t, keySize> key{};
+    ASSERT_TRUE(decodeHex(udpKeyHex.toStdString(), key.data(), key.size()));
+
+    std::uint64_t serverVideoCounter = 1;
+    constexpr std::uint32_t videoServerToken = 0x2468ace0u;
+    bool gotVideoAck = false;
+    QHostAddress clientAddr;
+    quint16 clientPort = 0;
+
+    QObject::connect(&server, &QUdpSocket::readyRead, &server, [&] {
+        while (server.hasPendingDatagrams()) {
+            const auto dgram = server.receiveDatagram();
+            EnvelopeHeader hdr;
+            std::string plain;
+            if (!openClient(dgram.data(), key, hdr, plain) || hdr.id != udpId ||
+                hdr.channel != Channel::Video)
+                continue;
+            const auto type = static_cast<PacketType>(plain[0]);
+            if (type == PacketType::Ping) {
+                if (const auto probe = parseProbe(plain, PacketType::Ping)) {
+                    server.writeDatagram(sealServer(Channel::Video, udpId, serverVideoCounter++, key,
+                                                    buildPong(probe->clientToken, videoServerToken)),
+                                         dgram.senderAddress(), quint16(dgram.senderPort()));
+                }
+            } else if (type == PacketType::Ack) {
+                if (const auto token = parseAck(plain); token && *token == videoServerToken) {
+                    gotVideoAck = true;
+                    clientAddr = dgram.senderAddress();
+                    clientPort = quint16(dgram.senderPort());
+                }
+            }
+        }
+    });
+
+    UdpMediaClient client;
+    client.configure(QStringLiteral("127.0.0.1"), {port}, udpIdHex, udpKeyHex);
+    ASSERT_TRUE(waitUntil([&] { return gotVideoAck; }, 3000));
+    // Client must NOT report videoReady until the server confirms Ack back.
+    EXPECT_FALSE(client.videoReady());
+
+    server.writeDatagram(
+        sealServer(Channel::Video, udpId, serverVideoCounter++, key, buildAck(videoServerToken)), clientAddr,
+        clientPort);
+    ASSERT_TRUE(waitUntil([&] { return client.videoReady(); }, 2000));
 }
 
 } // namespace

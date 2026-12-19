@@ -57,7 +57,7 @@ esac
 
 saved_udp=$(setting KRUG_UDP_PORTS)
 udp_ports=${KRUG_UDP_PORTS:-${saved_udp:-8788-8795}}
-udp_ports=$(printf '%s' "$udp_ports" | tr -d ' \t')
+udp_ports=$(printf '%s' "$udp_ports" | sed 's/^[ \t]*//;s/[ \t]*$//')
 [ -n "$udp_ports" ] || fail 'В KRUG_UDP_PORTS укажите до 16 UDP-портов от 1024 до 65535 (например 8788-8795 или 8788,8790) либо off.'
 udp_yaml=""
 case "$udp_ports" in
@@ -67,21 +67,25 @@ case "$udp_ports" in
         ;;
     *)
         udp_yaml=$(awk -v spec="$udp_ports" 'BEGIN {
+            gsub(/^[ \t]+|[ \t]+$/, "", spec)
             if (spec == "" || substr(spec, 1, 1) == "," || substr(spec, length(spec), 1) == ",")
                 exit 1
             n = split(spec, items, ",")
             count = 0
             for (i = 1; i <= n; i++) {
                 item = items[i]
+                gsub(/^[ \t]+|[ \t]+$/, "", item)
                 if (item == "")
                     exit 1
                 m = split(item, bounds, "-")
                 if (m < 1 || m > 2)
                     exit 1
+                gsub(/^[ \t]+|[ \t]+$/, "", bounds[1])
                 if (bounds[1] !~ /^[1-9][0-9][0-9][0-9][0-9]?$/)
                     exit 1
                 first = bounds[1] + 0
                 if (m == 2) {
+                    gsub(/^[ \t]+|[ \t]+$/, "", bounds[2])
                     if (bounds[2] !~ /^[1-9][0-9][0-9][0-9][0-9]?$/)
                         exit 1
                     last = bounds[2] + 0
@@ -131,6 +135,7 @@ case "$udp_ports" in
             else
                 printf "      - \"%d-%d:%d-%d/udp\"\n", start, prev, start, prev
         }') || fail 'В KRUG_UDP_PORTS укажите до 16 UDP-портов от 1024 до 65535 (например 8788-8795 или 8788,8790) либо off.'
+        udp_ports=$(printf '%s' "$udp_ports" | tr -d ' \t')
         compose_files=compose.yaml:compose.udp.yaml
         udp_label="$udp_ports"
         ;;
@@ -179,7 +184,11 @@ if [ "${KRUG_CONFIG_ONLY:-0}" = 1 ]; then
 fi
 [ -d download ] || mkdir -m 755 download
 if ! "$@" up -d --build; then
-    echo "Проверьте свободные порты TCP $ports и сообщения Docker выше." >&2
+    if [ -n "$udp_yaml" ]; then
+        echo "Проверьте свободные порты TCP $ports, UDP $udp_label и сообщения Docker выше." >&2
+    else
+        echo "Проверьте свободные порты TCP $ports и сообщения Docker выше." >&2
+    fi
     if [ "$mode" = auto ]; then
         echo 'Если 80 занят, см. раздел «Если порт 80 тоже занят» в README.md.' >&2
     fi
