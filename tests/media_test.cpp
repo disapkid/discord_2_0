@@ -7,10 +7,77 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <random>
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
 
 struct MediaTest {
+    static void processedMicrophone() {
+        Media m;
+        auto& d = *m.d;
+        d.running = true;
+        d.inputFormat.setChannelCount(1);
+        d.inputFormat.setSampleRate(48000);
+        d.inputFormat.setSampleFormat(QAudioFormat::Int16);
+        d.outputFormat = d.inputFormat;
+        d.startProcessing(true);
+        ASSERT_TRUE(d.processing.enabled());
+        QBuffer mic;
+        ASSERT_TRUE(mic.open(QIODevice::ReadWrite));
+        d.microphone = &mic;
+        int sent = 0;
+        QObject::connect(&m, &Media::audioOut, [&](QByteArray pcm) {
+            EXPECT_EQ(pcm.size(), 960);
+            ++sent;
+        });
+        auto feed = [&](int samples) {
+            d.pending.clear();
+            d.mix();
+            mic.buffer().append(QByteArray(2 * samples, 1));
+            d.collect();
+        };
+        feed(479);
+        EXPECT_EQ(sent, 0);
+        feed(481);
+        EXPECT_EQ(sent, 1);
+        feed(720);
+        m.setMuted(true);
+        feed(960);
+        EXPECT_EQ(sent, 1);
+        m.setMuted(false);
+        ASSERT_TRUE(d.processing.enabled());
+        feed(240);
+        EXPECT_EQ(sent, 1);
+        feed(720);
+        EXPECT_EQ(sent, 2);
+        m.applySettings(false, screen::Auto, 100);
+        ASSERT_TRUE(d.processing.enabled());
+        EXPECT_FALSE(d.suppressNoise);
+        // With silent far-end audio, a local tone must survive the entire
+        // render -> capture -> packet path, even with AEC and AGC enabled.
+        double energy = 0;
+        QObject::connect(&m, &Media::audioOut, [&](const QByteArray& pcm) {
+            for (int i = 0; i < pcm.size(); i += 2) {
+                const double x = qFromLittleEndian<qint16>(pcm.constData() + i) / 32768.;
+                energy += x * x;
+            }
+        });
+        QByteArray tone(960, 0);
+        for (int i = 0; i < 480; ++i)
+            qToLittleEndian<qint16>(qint16(7000 * std::sin(2 * 3.141592653589793 * i / 96)),
+                                    tone.data() + 2 * i);
+        for (int i = 0; i < 100; ++i) {
+            d.pending.clear();
+            d.mix();
+            mic.buffer().append(tone);
+            d.collect();
+        }
+        EXPECT_EQ(sent, 52);
+        EXPECT_GT(energy, 1.);
+        m.stop();
+        EXPECT_FALSE(d.processing.enabled());
+    }
+
     static void rtcPlayback() {
         Media m;
         m.d->running = true;
@@ -921,4 +988,37 @@ TEST(MediaPipeline, NetEqBlocksPlayImmediatelyAndRespectVolume) {
 
 TEST(MediaPipeline, RtcCaptureRequiresCurrentAudience) {
     MediaTest::rtcShare();
+}
+
+TEST(MediaPipeline, WebRtcCancelsDelayedPlayback) {
+    VoiceProcessing voice;
+    ASSERT_TRUE(voice.start(false));
+    std::mt19937 random(0xacab);
+    VoiceProcessing::Block current{};
+    std::array<VoiceProcessing::Block, 5> delay{};
+    double before = 0, after = 0;
+    for (int frame = 0; frame < 600; ++frame) {
+        for (auto& sample : current)
+            sample = (int(random() % 20000) - 10000) / 32768.f;
+        auto mic = delay[frame % 5];
+        delay[frame % 5] = current;
+        for (auto& sample : mic) {
+            sample *= .5f;
+            if (frame >= 400)
+                before += sample * sample;
+        }
+        ASSERT_TRUE(voice.render(current, 50));
+        ASSERT_TRUE(voice.capture(mic));
+        if (frame >= 400)
+            for (auto sample : mic)
+                after += sample * sample;
+    }
+    EXPECT_GT(before, 1.);
+    EXPECT_LT(after, before * .1);
+    voice.stop();
+    EXPECT_FALSE(voice.capture(current));
+}
+
+TEST(MediaPipeline, WebRtcMicrophonePreservesPacketTimingAndClearsOnMute) {
+    MediaTest::processedMicrophone();
 }

@@ -114,7 +114,7 @@ void Window::mediaSettings() {
     auto noise = new QCheckBox("Шумоподавление микрофона");
     noise->setObjectName("noiseSuppression");
     noise->setToolTip(
-        "RNNoise обрабатывает голос на вашем компьютере. Звук демонстрации передаётся отдельно.");
+        "WebRTC подавляет шум микрофона на вашем компьютере. Эхоподавление работает отдельно.");
     noise->setChecked(prefs.value("devices/noise", true).toBool());
     form.addRow(noise);
     auto listen = new QCheckBox("Входить без микрофона");

@@ -436,10 +436,9 @@ bool Media::inCall() const {
 }
 void Media::applySettings(bool noise, int quality, int volume) {
     QSettings prefs;
-    if (d->running && !d->listenOnly && noise != d->noise.enabled()) {
+    if (d->running && !d->listenOnly && noise != d->suppressNoise) {
+        d->suppressNoise = noise;
         d->resetMic();
-        if (!d->noise.enable(noise))
-            emit error("Не удалось включить шумоподавление.");
     }
     d->profile = screen::validProfile(quality);
     prefs.setValue("screen/profile", d->profile);

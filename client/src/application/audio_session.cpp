@@ -204,8 +204,8 @@ void Media::Impl::openAudio() {
         fail("Устройства не поддерживают передачу звука.");
         return;
     }
-    if (!noise.enable(!listenOnly && QSettings().value("devices/noise", true).toBool()))
-        emit q->error("Не удалось включить шумоподавление.");
+    if (!listenOnly)
+        startProcessing(QSettings().value("devices/noise", true).toBool());
     if (!listenOnly)
         source = new QAudioSource(mic, inputFormat, q);
     callOutput = output;
@@ -232,11 +232,33 @@ bool Media::Impl::audioOk() const {
            sink->state() != QtAudio::StoppedState;
 }
 
+void Media::Impl::processingFailed() {
+    processing.stop();
+    capturedSamples = 0;
+    if (noise.enable(suppressNoise))
+        emit q->error("Эхоподавление и автовыравнивание громкости недоступны.");
+    else
+        emit q->error("Не удалось включить обработку микрофона.");
+}
+
+void Media::Impl::startProcessing(bool suppress) {
+    capturedSamples = 0;
+    suppressNoise = suppress;
+    noise.enable(false);
+    if (!processing.start(suppress))
+        processingFailed();
+}
+
 void Media::Impl::resetMic() {
+    capturedSamples = 0;
+    captureBlock.fill(0.f);
+    processing.stop();
+    noise.enable(false);
+    if (running && !listenOnly && !muted && !deaf)
+        startProcessing(suppressNoise);
     raw.clear();
     packet.clear();
     down = toFilter = {};
-    noise.reset();
     if (microphone)
         microphone->readAll();
     silence(0);
@@ -271,7 +293,20 @@ void Media::Impl::collect() {
                 mark(0);
             emit q->audioOut(std::exchange(packet, {}));
         };
-        if (noise.enabled()) {
+        if (processing.enabled()) {
+            toFilter.push(value, inputFormat.sampleRate(), 48000, [&](float s) {
+                captureBlock[capturedSamples++] = s;
+                if (capturedSamples < captureBlock.size())
+                    return;
+                capturedSamples = 0;
+                if (!processing.capture(captureBlock)) {
+                    processingFailed();
+                    return;
+                }
+                for (float filtered : captureBlock)
+                    down.push(filtered, 48000, rate, transmit);
+            });
+        } else if (noise.enabled()) {
             toFilter.push(value, inputFormat.sampleRate(), 48000, [&](float s) {
                 noise.push(s, [&](float filtered) { down.push(filtered, 48000, rate, transmit); });
             });
@@ -340,6 +375,31 @@ void Media::Impl::mix() {
             }
         });
     }
+    if (processing.enabled())
+        playbackReference();
+}
+
+void Media::Impl::playbackReference() {
+    // Use the final device mix, including desktop audio, per-user gain and limiting.
+    const int stride = outputFormat.bytesPerFrame();
+    const int frames = stride ? int(pending.size() / stride) : 0;
+    if (!frames)
+        return;
+    VoiceProcessing::Block render{};
+    const int channels = std::min(2, outputFormat.channelCount());
+    const float level = sink ? sink->volume() : 1.f;
+    for (size_t i = 0; i < render.size(); ++i) {
+        const auto* sample = pending.constData() + (i * frames / render.size()) * stride;
+        for (int channel = 0; channel < channels; ++channel)
+            render[i] +=
+                level * outputFormat.normalizedSampleValue(sample + channel * outputFormat.bytesPerSample()) /
+                channels;
+    }
+    const auto queued = sink ? std::max<qsizetype>(0, sink->bufferSize() - sink->bytesFree()) : 0;
+    const auto input = source ? std::max<qsizetype>(0, source->bytesAvailable()) : 0;
+    const auto delay = outputFormat.durationForBytes(queued) + inputFormat.durationForBytes(input);
+    if (!processing.render(render, int(delay / 1000) + 10))
+        processingFailed();
 }
 
 void Media::Impl::play() {

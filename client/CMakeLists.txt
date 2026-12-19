@@ -84,8 +84,8 @@ add_library(krug_network STATIC src/network/transport.cpp include/network/transp
 target_link_libraries(krug_network PUBLIC krug_headers Qt6::Network Qt6::WebSockets Qt6::Gui PRIVATE krug_rtc_runtime)
 add_library(krug_media STATIC include/application/media.hpp src/application/media.cpp
   src/application/audio_session.cpp src/application/capture.cpp src/application/stream.cpp
-  src/application/audience.cpp)
-target_link_libraries(krug_media PUBLIC krug_headers Qt6::Multimedia PRIVATE krug_video krug_audio)
+  src/application/audience.cpp src/application/voice_processing.cpp)
+target_link_libraries(krug_media PUBLIC krug_headers Qt6::Multimedia PRIVATE krug_video krug_audio krug_rtc_runtime)
 add_library(krug_ui STATIC include/ui/messages.hpp include/ui/detail/window.hpp src/ui/messages.cpp src/ui/icons.cpp
   src/ui/message_composer.cpp src/ui/message_list.cpp src/ui/message_row.cpp
   src/ui/widgets.cpp src/ui/window.cpp src/ui/layout.cpp src/ui/call.cpp src/ui/channels.cpp

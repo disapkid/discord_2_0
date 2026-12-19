@@ -1,5 +1,6 @@
 #pragma once
 #include "application/media.hpp"
+#include "application/voice_processing.hpp"
 #include "audio/desktop_audio.hpp"
 #include "audio/noise_filter.hpp"
 #include "video/screen_encoder.hpp"
@@ -201,6 +202,10 @@ struct Media::Impl {
     QPointer<QIODevice> microphone, speakers;
     QAudioFormat inputFormat, outputFormat;
     Resampler down, up, toFilter;
+    VoiceProcessing processing;
+    VoiceProcessing::Block captureBlock{};
+    size_t capturedSamples = 0;
+    bool suppressNoise = true;
     NoiseFilter noise;
     StreamAudio stream;
     std::unique_ptr<DesktopAudio> desktop;
@@ -223,6 +228,9 @@ struct Media::Impl {
 
     bool audioOk() const;
 
+    void startProcessing(bool suppress);
+    void processingFailed();
+    void playbackReference();
     void resetMic();
 
     void collect();
