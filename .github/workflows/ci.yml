@@ -283,8 +283,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'Ожидается тег вида vX.Y.Z.' >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]]; then
+            echo 'Ожидается тег вида vX.Y.Z или vX.Y.Z-beta.N.' >&2
             exit 1
           fi
           sha256sum -c SHA256SUMS.txt
@@ -298,6 +298,8 @@ jobs:
             echo "Для $GITHUB_REF_NAME уже есть выпуск или черновик." >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-beta.* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
             --verify-tag --draft --title "Доскорд $GITHUB_REF_NAME" --generate-notes \
             Krug-Server.tar.gz Krug-Server-linux-amd64.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz *.pkg.tar.zst SHA256SUMS.txt

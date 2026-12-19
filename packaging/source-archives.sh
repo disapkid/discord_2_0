@@ -4,12 +4,13 @@ set -euo pipefail
 out=${1:?Укажите каталог для архивов}
 tag=${2:-}
 version=$(git show HEAD:CMakeLists.txt | sed -nE 's/^project\(krug VERSION ([0-9.]+) LANGUAGES CXX\)$/\1/p')
+release=$(git show HEAD:client/include/app/version.hpp | sed -nE 's/^inline constexpr char krugVersion\[\] = "([0-9.]+(-beta\.[1-9][0-9]*)?)";$/\1/p')
 if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
-   [[ -n "$tag" && "$tag" != "v$version" ]]; then
-    echo 'Тег должен иметь вид vX.Y.Z и соответствовать версии CMake.' >&2
+   [[ "${release%-beta.*}" != "$version" || ( -n "$tag" && "$tag" != "v$release" ) ]]; then
+    echo 'Тег vX.Y.Z или vX.Y.Z-beta.N должен совпадать с версиями клиента и CMake.' >&2
     exit 1
 fi
-git show HEAD:client/include/app/version.hpp | grep -Fx "inline constexpr char krugVersion[] = \"$version\";"
+git show HEAD:client/include/app/version.hpp | grep -Fx "inline constexpr char krugVersion[] = \"$release\";"
 git show HEAD:client/Info.plist | grep -Fx "<key>CFBundleShortVersionString</key><string>$version</string>"
 git show HEAD:client/Info.plist | grep -Fx "<key>CFBundleVersion</key><string>$version</string>"
 git show HEAD:packaging/windows/setup.nsi | grep -Fx "!define VERSION \"$version\""

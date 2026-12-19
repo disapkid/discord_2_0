@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QVersionNumber>
 namespace updates {
@@ -19,7 +20,12 @@ QString assetName(const QString& version) {
 #endif
 }
 bool Release::newerThan(const QString& current) const {
-    return !file.isEmpty() && QVersionNumber::fromString(version) > QVersionNumber::fromString(current);
+    if (file.isEmpty())
+        return false;
+    // Only the installed client may be a beta. Signed updates remain stable releases.
+    static const QRegularExpression beta(QStringLiteral(R"(^-beta\.[1-9][0-9]*\z)"));
+    return QVersionNumber::fromString(version) > QVersionNumber::fromString(current) ||
+           (current.startsWith(version) && beta.match(current.mid(version.size())).hasMatch());
 }
 
 bool Release::matches(const QString& path) const {

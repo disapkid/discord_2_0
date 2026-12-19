@@ -74,6 +74,12 @@ struct UpdateTest {
         auto release = parseRelease(json, key);
         ASSERT_TRUE(release.newerThan("2.9.9") && !release.newerThan("2.10.0") && !release.newerThan("3.0.0"))
             << "semver";
+        EXPECT_TRUE(release.newerThan("2.10.0-beta.1"));
+        EXPECT_TRUE(release.newerThan("2.10.0-beta.12"));
+        EXPECT_FALSE(release.newerThan("2.10.1-beta.1"));
+        EXPECT_FALSE(release.newerThan("2.10.0-beta.0"));
+        EXPECT_FALSE(release.newerThan("2.10.0-beta.1extra"));
+        EXPECT_TRUE(parseRelease(sign("2.10.0-beta.1"), key).file.isEmpty());
         ASSERT_TRUE(parseRelease(json, QByteArray::fromHex(publicKey)).file.isEmpty()) << "untrusted key";
         json[20] ^= 1;
         ASSERT_TRUE(parseRelease(json, key).file.isEmpty()) << "tampered";
