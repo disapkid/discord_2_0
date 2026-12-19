@@ -189,6 +189,13 @@ TEST(Rtc, VoiceCameraSubscribedScreenAndLegacyTransition) {
     a.net.sendRtcVideo(2, red);
     EXPECT_TRUE(wait([&] { return b.screen > screens; }));
     EXPECT_EQ(c.screen, 0);
+
+    // The viewer can start publishing voice without losing the incoming tracks.
+    const int received = b.voice, viewed = b.screen;
+    QObject::connect(&timer, &QTimer::timeout, &timer, [&] { b.net.sendAudio(voice); });
+    timer.start();
+    ASSERT_TRUE(wait([&] { return a.voice > 5 && b.voice > received + 5 && b.screen > viewed; }));
+    EXPECT_TRUE(a.rtc && b.rtc);
 }
 
 // Synthetic 1080p constrained baseline 4.2, one grey IDR with a red bottom

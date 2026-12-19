@@ -240,6 +240,9 @@ struct LiveKitRoom::Session final : livekit::RoomDelegate {
         options.connect_timeout = 5s;
         options.join_retries = 0;
         options.adaptive_stream = false;
+        // LiveKit 1.13.2 reserves receive sections with stereo Opus in single-PC
+        // offers. Keep them out of the publisher's BUNDLE with mono Opus.
+        options.single_peer_connection = false;
         if (!room.connect(url.toStdString(), token.toStdString(), options))
             return;
         const auto local = room.localParticipant().lock();

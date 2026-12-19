@@ -158,7 +158,9 @@ if(BUILD_TESTING)
       target_compile_definitions(rtc_test PRIVATE KRUG_LOOPBACK_TEST)
       add_test(NAME rtc COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/rtc_loopback.py"
                $<TARGET_FILE:krug> "${KRUG_LIVEKIT_SERVER}" $<TARGET_FILE:rtc_test>)
-      set_tests_properties(rtc PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS e2e TIMEOUT 90)
+      # libwebrtc can report invalid SDP while still delivering every track.
+      set_tests_properties(rtc PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS e2e TIMEOUT 90
+        FAIL_REGULAR_EXPRESSION "Bundled payload type collision")
     endif()
     add_executable(transport_test ../tests/transport_test.cpp)
     target_link_libraries(transport_test PRIVATE krug_network krug_media krug_video krug_audio)
