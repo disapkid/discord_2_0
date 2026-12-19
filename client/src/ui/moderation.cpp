@@ -160,23 +160,23 @@ void Window::profileMenu(int id, QPoint pos) {
         volumeAction->setDefaultWidget(volumeBox);
         menu.addAction(volumeAction);
 
-        auto lastNonZero = std::make_shared<int>(initialVolume > 0 ? initialVolume : 100);
         auto updateControls = [percent, muteBtn](int value) {
             percent->setText(QString("%1%").arg(value));
             muteBtn->setIcon(icon(value ? "volume-2" : "headphone-off", value ? weak : red, 15));
             muteBtn->setToolTip(value ? "Заглушить участника" : "Вернуть громкость");
         };
         connect(slider, &QSlider::valueChanged, &menu,
-                [this, id, origin, account, updateControls, lastNonZero](int value) {
+                [this, id, origin, account, updateControls](int value) {
                     if (!online || me != account || net.origin() != origin)
                         return;
-                    if (value > 0)
-                        *lastNonZero = value;
                     setPeerVolume(id, value);
                     updateControls(value);
                 });
-        connect(muteBtn, &QToolButton::clicked, &menu,
-                [slider, lastNonZero] { slider->setValue(slider->value() ? 0 : *lastNonZero); });
+        connect(muteBtn, &QToolButton::clicked, &menu, [this, id, origin, account, slider] {
+            if (!online || me != account || net.origin() != origin)
+                return;
+            slider->setValue(slider->value() ? 0 : lastPeerVolume(id));
+        });
 
         menu.addSeparator();
         dm = menu.addAction(icon("message-circle"), "Написать лично");

@@ -23,6 +23,7 @@ class Window : public QWidget {
     QVBoxLayout* center;
     QMap<qint64, Tile*> tiles;
     QMap<int, QLabel*> voiceFaces;
+    QHash<int, int> lastPeerVolumes;
     QSet<int> speaking;
     QSet<int> unread;
     QTimer toastTimer, ringTimer, watchTimer;
@@ -56,6 +57,8 @@ class Window : public QWidget {
     bool admin() const;
     QString readKey(int id) const;
     QString peerVolumeGroup() const;
+    QString lastPeerVolumeGroup() const;
+    int lastPeerVolume(int id) const;
     void loadPeerVolumes();
     void setPeerVolume(int id, int percent);
     void notice(QString text);

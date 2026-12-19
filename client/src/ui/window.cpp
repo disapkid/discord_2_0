@@ -67,8 +67,20 @@ QString Window::peerVolumeGroup() const {
            "/" + QString::number(me);
 }
 
+QString Window::lastPeerVolumeGroup() const {
+    return "peerVolumeLast/" +
+           QString::fromLatin1(
+               QCryptographicHash::hash(net.origin().toUtf8(), QCryptographicHash::Sha256).toHex()) +
+           "/" + QString::number(me);
+}
+
+int Window::lastPeerVolume(int id) const {
+    return std::clamp(lastPeerVolumes.value(id, 100), 1, 200);
+}
+
 void Window::loadPeerVolumes() {
     media.clearPeerVolumes();
+    lastPeerVolumes.clear();
     if (!online || !me || net.origin().isEmpty())
         return;
     QSettings settings;
@@ -76,8 +88,28 @@ void Window::loadPeerVolumes() {
     for (const auto& key : settings.childKeys()) {
         bool ok = false;
         const int id = key.toInt(&ok);
-        if (ok && id > 0 && id != me)
-            media.setPeerVolume(id, settings.value(key, 100).toInt());
+        if (ok && id > 0 && id != me) {
+            const int value = std::clamp(settings.value(key, 100).toInt(), 0, 200);
+            media.setPeerVolume(id, value);
+            if (value > 0 && value != 100)
+                lastPeerVolumes[id] = value;
+        }
+    }
+    settings.endGroup();
+    settings.beginGroup(lastPeerVolumeGroup());
+    for (const auto& key : settings.childKeys()) {
+        bool ok = false;
+        const int id = key.toInt(&ok);
+        if (ok && id > 0 && id != me) {
+            const int value = settings.value(key, 100).toInt();
+            if (value > 0) {
+                const int clamped = std::clamp(value, 1, 200);
+                if (clamped == 100)
+                    lastPeerVolumes.remove(id);
+                else
+                    lastPeerVolumes[id] = clamped;
+            }
+        }
     }
     settings.endGroup();
 }
@@ -93,6 +125,16 @@ void Window::setPeerVolume(int id, int percent) {
         settings.remove(key);
     else
         settings.setValue(key, percent);
+    if (percent > 0) {
+        const QString lastKey = lastPeerVolumeGroup() + "/" + QString::number(id);
+        if (percent == 100) {
+            lastPeerVolumes.remove(id);
+            settings.remove(lastKey);
+        } else {
+            lastPeerVolumes[id] = percent;
+            settings.setValue(lastKey, percent);
+        }
+    }
 }
 
 void Window::notice(QString text) {

@@ -209,6 +209,7 @@ void Window::connectSignals() {
         online = mediaReady = false;
         leave();
         media.clearPeerVolumes();
+        lastPeerVolumes.clear();
         current = me = 0;
         channels = users = Array{};
         ring = 0;

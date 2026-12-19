@@ -299,9 +299,9 @@ void Media::Impl::mix() {
     const auto audio = stream.take(now);
     int index = 0;
     for (float value : samples) {
-        up.push(softLimit(value), rate, outputFormat.sampleRate(), [&](float x) {
+        up.push(value, rate, outputFormat.sampleRate(), [&](float x) {
             if (audio.isEmpty())
-                return appendSample(pending, outputFormat, x);
+                return appendSample(pending, outputFormat, softLimit(x));
             const int at = std::min(479, index++ * 48000 / outputFormat.sampleRate());
             const auto* pair = audio.constData() + at * 4;
             const float l = stream.gain * qFromLittleEndian<qint16>(pair) / 32768.f;

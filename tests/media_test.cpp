@@ -107,6 +107,35 @@ struct MediaTest {
         EXPECT_GT(loud200, 0.70);
         EXPECT_LE(loud200, 1.0);
 
+        // Silent KSA1 stream audio must not double-limit loud voice in mono or stereo.
+        const auto loudPkt = makePacket(42, 0.60f);
+        const QByteArray silentKsa =
+            QByteArray("\x07\0\0\0KSA1", 8) + QByteArray(DesktopAudio::pcmBytes, '\0');
+        for (int channels : {1, 2}) {
+            SCOPED_TRACE(channels);
+            auto render = [&](bool withStream) {
+                Media peer;
+                peer.d->running = true;
+                peer.d->outputFormat.setSampleRate(48000);
+                peer.d->outputFormat.setChannelCount(channels);
+                peer.d->outputFormat.setSampleFormat(QAudioFormat::Float);
+                if (withStream) {
+                    peer.setStreamSource(7);
+                    peer.setStreamVolume(100);
+                    for (int i = 0; i < 3; ++i)
+                        peer.receiveAudio(silentKsa);
+                }
+                for (int i = 0; i < 3; ++i)
+                    peer.receiveAudio(loudPkt);
+                peer.d->mix();
+                return peer.d->pending;
+            };
+            const auto plain = render(false);
+            const auto withSilent = render(true);
+            ASSERT_EQ(plain.size(), withSilent.size());
+            EXPECT_EQ(plain, withSilent);
+        }
+
         // Per-user volume survives peer leave/rejoin and stop(), cleared only explicitly.
         m.setPeerVolume(42, 150);
         m.removePeer(42);
