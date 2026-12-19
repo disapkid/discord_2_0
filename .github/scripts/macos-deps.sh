@@ -13,7 +13,7 @@ extract_sources() {
     curl --fail --location --retry 3 -o "$dir.tar.gz" "$url"
     echo "$hash  $dir.tar.gz" | shasum -a 256 -c -
     mkdir "$dir"
-    tar -xzf "$dir.tar.gz" -C "$dir" --strip-components=1
+    tar -xf "$dir.tar.gz" -C "$dir" --strip-components=1
 }
 
 extract_sources gtest https://codeload.github.com/google/googletest/tar.gz/52eb8108c5bdec04579160ae17225d66034bd723 \
@@ -41,3 +41,10 @@ cmake -S yuv -B yuv-build -G Ninja -DLIBYUV_DISABLE_JPEG=ON -DCMAKE_BUILD_TYPE=R
 cmake --build yuv-build --target yuv
 cp yuv-build/libyuv.a "$prefix/lib/"
 cp -R yuv/include/. "$prefix/include/"
+
+# Qt ships matching universal dylibs but no public FFmpeg headers.
+extract_sources ffmpeg https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz \
+    40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6
+(cd ffmpeg && ./configure --disable-everything --disable-autodetect --disable-programs --disable-doc \
+    --disable-x86asm --disable-avcodec --disable-avformat --disable-avfilter --disable-avdevice \
+    --disable-swscale --enable-swresample --prefix="$prefix" && make -j3 install-headers)

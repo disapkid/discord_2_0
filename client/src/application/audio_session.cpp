@@ -258,7 +258,8 @@ void Media::Impl::resetMic() {
         startProcessing(suppressNoise);
     raw.clear();
     packet.clear();
-    down = toFilter = {};
+    down = {};
+    toFilter = {};
     if (microphone)
         microphone->readAll();
     silence(0);
@@ -270,53 +271,62 @@ void Media::Impl::collect() {
         return;
     raw.append(bytes);
     const int stride = inputFormat.bytesPerFrame();
-    int at = 0;
-    for (; at + stride <= raw.size(); at += stride) {
+    const int frames = int(raw.size() / stride);
+    if (!frames)
+        return;
+    std::vector<float> mono(frames);
+    for (int i = 0; i < frames; ++i) {
         float value = 0;
         for (int c = 0; c < inputFormat.channelCount(); ++c)
-            value +=
-                inputFormat.normalizedSampleValue(raw.constData() + at + c * inputFormat.bytesPerSample());
-        value /= inputFormat.channelCount();
-        if (!std::isfinite(value))
-            value = 0;
-        auto transmit = [this](float sample) {
-            const auto pcm = qToLittleEndian(qint16(std::clamp(sample, -1.0f, 1.0f) * 32767));
-            packet.append(reinterpret_cast<const char*>(&pcm), 2);
-            if (packet.size() != packetSize)
-                return;
-            qint64 power = 0;
-            for (int i = 0; i < packetSize; i += 2) {
-                int x = qFromLittleEndian<qint16>(packet.constData() + i);
-                power += x * x;
-            }
-            if (power > (packetSize / 2) * 600 * 600)
-                mark(0);
-            emit q->audioOut(std::exchange(packet, {}));
-        };
+            value += inputFormat.normalizedSampleValue(raw.constData() + i * stride +
+                                                       c * inputFormat.bytesPerSample());
+        mono[i] = std::isfinite(value) ? value / inputFormat.channelCount() : 0.f;
+    }
+    raw.remove(0, frames * stride);
+
+    std::vector<float> capture, wire;
+    if (!toFilter.convert(mono.data(), frames, inputFormat.sampleRate(), 48000, 1, capture))
+        return fail("Не удалось преобразовать звук микрофона.");
+    mono.clear();
+    for (float sample : capture) {
         if (processing.enabled()) {
-            toFilter.push(value, inputFormat.sampleRate(), 48000, [&](float s) {
-                captureBlock[capturedSamples++] = s;
-                if (capturedSamples < captureBlock.size())
+            captureBlock[capturedSamples++] = sample;
+            if (capturedSamples < captureBlock.size())
+                continue;
+            capturedSamples = 0;
+            if (!processing.capture(captureBlock)) {
+                processingFailed();
+                if (!running || muted || deaf)
                     return;
-                capturedSamples = 0;
-                if (!processing.capture(captureBlock)) {
-                    processingFailed();
-                    return;
-                }
-                for (float filtered : captureBlock)
-                    down.push(filtered, 48000, rate, transmit);
-            });
+                continue;
+            }
+            mono.insert(mono.end(), captureBlock.begin(), captureBlock.end());
         } else if (noise.enabled()) {
-            toFilter.push(value, inputFormat.sampleRate(), 48000, [&](float s) {
-                noise.push(s, [&](float filtered) { down.push(filtered, 48000, rate, transmit); });
-            });
+            noise.push(sample, [&](float filtered) { mono.push_back(filtered); });
         } else {
-            down.push(value, inputFormat.sampleRate(), rate, transmit);
+            mono.push_back(sample);
         }
+    }
+    if (!down.convert(mono.data(), int(mono.size()), 48000, rate, 1, wire))
+        return fail("Не удалось преобразовать звук микрофона.");
+    for (float sample : wire) {
+        const auto pcm = qToLittleEndian(qint16(std::clamp(sample, -1.0f, 1.0f) * 32767));
+        packet.append(reinterpret_cast<const char*>(&pcm), 2);
+        if (packet.size() != packetSize)
+            continue;
+        qint64 power = 0;
+        for (int i = 0; i < packetSize; i += 2) {
+            int x = qFromLittleEndian<qint16>(packet.constData() + i);
+            power += x * x;
+        }
+        if (power > (packetSize / 2) * 600 * 600)
+            mark(0);
+        if (!running || muted || deaf)
+            return;
+        emit q->audioOut(std::exchange(packet, {}));
         if (!running || muted || deaf)
             return;
     }
-    raw.remove(0, at);
 }
 
 void Media::Impl::mix() {
@@ -354,51 +364,48 @@ void Media::Impl::mix() {
     } else {
         audio = stream.take(now);
     }
-    int index = 0;
-    const int sourceRate = rtc ? 48000 : rate;
-    const float* input = rtc ? decoded.data() : samples.data();
-    for (int i = 0; i < sourceRate / 100; ++i) {
-        up.push(input[i], sourceRate, outputFormat.sampleRate(), [&](float x) {
-            if (audio.isEmpty())
-                return appendSample(pending, outputFormat, softLimit(x));
-            const int at = std::min(479, index++ * 48000 / outputFormat.sampleRate());
-            const auto* pair = audio.constData() + at * 4;
-            const float l = stream.gain * qFromLittleEndian<qint16>(pair) / 32768.f;
-            const float r = stream.gain * qFromLittleEndian<qint16>(pair + 2) / 32768.f;
-            if (outputFormat.channelCount() == 1)
-                appendSample(pending, outputFormat, softLimit(x + (l + r) * .5f));
-            else {
-                appendComponent(pending, outputFormat, softLimit(x + l));
-                appendComponent(pending, outputFormat, softLimit(x + r));
-                for (int c = 2; c < outputFormat.channelCount(); ++c)
-                    appendComponent(pending, outputFormat, 0.0f);
-            }
-        });
-    }
-    if (processing.enabled())
-        playbackReference();
-}
-
-void Media::Impl::playbackReference() {
-    // Use the final device mix, including desktop audio, per-user gain and limiting.
-    const int stride = outputFormat.bytesPerFrame();
-    const int frames = stride ? int(pending.size() / stride) : 0;
-    if (!frames)
-        return;
-    VoiceProcessing::Block render{};
+    std::vector<float> voice, device;
+    if (!rtc && (!up.convert(samples.data(), block, rate, 48000, 1, voice) || voice.size() != decoded.size()))
+        return fail("Не удалось преобразовать звук собеседников.");
     const int channels = std::min(2, outputFormat.channelCount());
     const float level = sink ? sink->volume() : 1.f;
-    for (size_t i = 0; i < render.size(); ++i) {
-        const auto* sample = pending.constData() + (i * frames / render.size()) * stride;
-        for (int channel = 0; channel < channels; ++channel)
-            render[i] +=
-                level * outputFormat.normalizedSampleValue(sample + channel * outputFormat.bytesPerSample()) /
-                channels;
+    VoiceProcessing::Block reference{};
+    std::array<float, 960> mixed{};
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        const float x = rtc ? decoded[i] : voice[i];
+        float left = 0.f, right = 0.f;
+        if (!audio.isEmpty()) {
+            const auto* pair = audio.constData() + i * 4;
+            left = stream.gain * qFromLittleEndian<qint16>(pair) / 32768.f;
+            right = stream.gain * qFromLittleEndian<qint16>(pair + 2) / 32768.f;
+        }
+        if (channels == 1) {
+            mixed[i] = softLimit(x + (left + right) * .5f);
+            reference[i] = level * mixed[i];
+        } else {
+            mixed[2 * i] = softLimit(x + left);
+            mixed[2 * i + 1] = softLimit(x + right);
+            reference[i] = level * (mixed[2 * i] + mixed[2 * i + 1]) * .5f;
+        }
     }
+    if (!render.convert(mixed.data(), int(decoded.size()), 48000, outputFormat.sampleRate(), channels,
+                        device))
+        return fail("Не удалось преобразовать звук для воспроизведения.");
+    for (size_t i = 0; i < device.size(); i += channels) {
+        for (int c = 0; c < channels; ++c)
+            appendComponent(pending, outputFormat, device[i + c]);
+        for (int c = channels; c < outputFormat.channelCount(); ++c)
+            appendComponent(pending, outputFormat, audio.isEmpty() ? device[i] : 0.f);
+    }
+    if (processing.enabled())
+        playbackReference(reference);
+}
+
+void Media::Impl::playbackReference(const VoiceProcessing::Block& reference) {
     const auto queued = sink ? std::max<qsizetype>(0, sink->bufferSize() - sink->bytesFree()) : 0;
     const auto input = source ? std::max<qsizetype>(0, source->bytesAvailable()) : 0;
     const auto delay = outputFormat.durationForBytes(queued) + inputFormat.durationForBytes(input);
-    if (!processing.render(render, int(delay / 1000) + 10))
+    if (!processing.render(reference, int(delay / 1000) + 10))
         processingFailed();
 }
 

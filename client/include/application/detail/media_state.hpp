@@ -3,6 +3,7 @@
 #include "application/voice_processing.hpp"
 #include "audio/desktop_audio.hpp"
 #include "audio/noise_filter.hpp"
+#include "audio/resampler.hpp"
 #include "video/screen_encoder.hpp"
 #include "video/vp8.hpp"
 #include "video/live_encoder.hpp"
@@ -69,37 +70,6 @@ qsizetype playbackTarget(const QAudioFormat& format, qsizetype capacity, qsizety
 float softLimit(float x);
 void appendSample(QByteArray& out, const QAudioFormat& format, float x);
 void appendComponent(QByteArray& out, const QAudioFormat& format, float x);
-struct Resampler {
-    int phase = 0;
-    float previous = 0;
-    template <class Write> void push(float sample, int from, int to, Write write) {
-        if (from > to) {
-            // Average the area under each output interval when downsampling.
-            int left = to;
-            while (left) {
-                int n = std::min(left, from - phase);
-                previous += sample * n;
-                phase += n;
-                left -= n;
-                if (phase == from) {
-                    write(previous / from);
-                    phase = 0;
-                    previous = 0;
-                }
-            }
-        } else if (from < to) {
-            while (phase < to) {
-                write(previous + (sample - previous) * (float(phase) / to));
-                phase += from;
-            }
-            phase -= to;
-            previous = sample;
-        } else {
-            write(sample);
-        }
-    }
-};
-
 struct StreamAudio {
     static constexpr int half = DesktopAudio::pcmBytes / 2;
     int source = 0;
@@ -201,7 +171,7 @@ struct Media::Impl {
     QHash<Cue, QSoundEffect*> cues;
     QPointer<QIODevice> microphone, speakers;
     QAudioFormat inputFormat, outputFormat;
-    Resampler down, up, toFilter;
+    Resampler down, up, toFilter, render;
     VoiceProcessing processing;
     VoiceProcessing::Block captureBlock{};
     size_t capturedSamples = 0;
@@ -230,7 +200,7 @@ struct Media::Impl {
 
     void startProcessing(bool suppress);
     void processingFailed();
-    void playbackReference();
+    void playbackReference(const VoiceProcessing::Block& reference);
     void resetMic();
 
     void collect();

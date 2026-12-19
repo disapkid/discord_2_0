@@ -146,6 +146,7 @@ void Media::stop() {
     d->microphone = d->speakers = nullptr;
     d->resetMic();
     d->up = {};
+    d->render = {};
     d->pending.clear();
     d->muted = d->deaf = false;
     d->screenH264 = d->screenVP8 = d->screenHD = d->screenConfirmed = d->screenHasViewers = false;
@@ -176,6 +177,7 @@ void Media::setDeaf(bool deaf) {
     d->talkers.clear();
     d->pending.clear();
     d->up = {};
+    d->render = {};
     for (int id : d->speakingUntil.keys())
         d->silence(id);
 }
@@ -188,6 +190,7 @@ void Media::setRtc(bool active) {
     d->talkers.clear();
     d->pending.clear();
     d->up = {};
+    d->render = {};
     d->stream.clear();
     d->viewers.clear();
     for (auto& cast : d->broadcasts) {
@@ -231,13 +234,19 @@ void Media::shareAudio(bool on) {
 void Media::setStreamSource(int id) {
     if (d->stream.source == id)
         return;
+    if (d->stream.source && d->stream.gain)
+        d->render = {};
     d->stream.clear();
     d->stream.source = id;
 }
 void Media::setStreamVolume(int percent) {
-    d->stream.gain = std::clamp(percent, 0, 100) / 100.f;
-    if (!d->stream.gain)
+    const float gain = std::clamp(percent, 0, 100) / 100.f;
+    if (!gain && d->stream.gain) {
+        if (d->stream.source)
+            d->render = {};
         d->stream.clear();
+    }
+    d->stream.gain = gain;
 }
 
 void Media::setPeerVolume(int id, int percent) {

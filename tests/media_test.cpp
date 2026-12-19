@@ -12,6 +12,96 @@
 #include "application/detail/media_state.hpp"
 
 struct MediaTest {
+    static void downsampledStream() {
+        Media m;
+        auto& d = *m.d;
+        d.running = true;
+        d.outputFormat.setChannelCount(2);
+        d.outputFormat.setSampleRate(16000);
+        d.outputFormat.setSampleFormat(QAudioFormat::Float);
+        m.setRtc(true);
+        m.setStreamSource(7);
+        m.setStreamVolume(100);
+        QByteArray pcm(1920, Qt::Uninitialized);
+        for (int i = 0; i < 480; ++i) {
+            const double angle = 2 * 3.141592653589793 * i / 48000;
+            qToLittleEndian<qint16>(qint16(16000 * std::sin(500 * angle)), pcm.data() + i * 4);
+            qToLittleEndian<qint16>(qint16(16000 * std::sin(14000 * angle)), pcm.data() + i * 4 + 2);
+        }
+        m.receiveRtcAudio(7, true, pcm);
+        d.mix();
+        ASSERT_EQ(d.pending.size(), 160 * d.outputFormat.bytesPerFrame());
+        double left = 0, right = 0;
+        // A nearest-neighbour conversion would alias the right channel into a loud 2 kHz tone.
+        for (int i = 16; i < 160; ++i) {
+            const auto* frame = d.pending.constData() + i * d.outputFormat.bytesPerFrame();
+            left += std::pow(d.outputFormat.normalizedSampleValue(frame), 2);
+            right += std::pow(d.outputFormat.normalizedSampleValue(frame + sizeof(float)), 2);
+        }
+        EXPECT_NEAR(std::sqrt(left / 144), .345, .01);
+        EXPECT_LT(std::sqrt(right / 144), .005);
+        m.setDeaf(true);
+        m.setDeaf(false);
+        d.mix();
+        EXPECT_EQ(d.pending, QByteArray(160 * d.outputFormat.bytesPerFrame(), 0));
+    }
+
+    static void streamFilterReset() {
+        Media m;
+        auto& d = *m.d;
+        d.running = true;
+        d.outputFormat.setChannelCount(2);
+        d.outputFormat.setSampleRate(44100);
+        d.outputFormat.setSampleFormat(QAudioFormat::Float);
+        m.setRtc(true);
+        m.setStreamSource(7);
+        const QByteArray silence(d.outputFormat.bytesForDuration(10000), 0);
+        auto play = [&](int source) {
+            m.receiveRtcAudio(source, true, QByteArray(1920, 32));
+            d.pending.clear();
+            d.mix();
+            EXPECT_NE(d.pending, silence);
+            d.pending.clear();
+        };
+        play(7);
+        m.setStreamSource(8);
+        d.mix();
+        EXPECT_EQ(d.pending, silence);
+        play(8);
+        m.setStreamVolume(0);
+        d.mix();
+        EXPECT_EQ(d.pending, silence);
+    }
+
+    static void fractionalCapture() {
+        Media m;
+        auto& d = *m.d;
+        d.running = true;
+        d.inputFormat.setChannelCount(2);
+        d.inputFormat.setSampleRate(44100);
+        d.inputFormat.setSampleFormat(QAudioFormat::Int16);
+        d.startProcessing(false);
+        ASSERT_TRUE(d.processing.enabled());
+        QBuffer mic;
+        ASSERT_TRUE(mic.open(QIODevice::ReadWrite));
+        d.microphone = &mic;
+        int packets = 0;
+        QObject::connect(&m, &Media::audioOut, [&](QByteArray pcm) {
+            EXPECT_EQ(pcm.size(), 960);
+            ++packets;
+        });
+        const int bytes = d.inputFormat.bytesPerFrame() * 882;
+        for (int n = 1; n <= 50; ++n) {
+            // Split the last stereo frame across reads, including a partial Int16 sample.
+            mic.buffer().append(QByteArray(bytes - 1, 1));
+            d.collect();
+            EXPECT_EQ(packets, n - 1);
+            mic.buffer().append(char(1));
+            d.collect();
+            EXPECT_EQ(packets, n);
+        }
+    }
+
     static void processedMicrophone() {
         Media m;
         auto& d = *m.d;
@@ -1021,4 +1111,39 @@ TEST(MediaPipeline, WebRtcCancelsDelayedPlayback) {
 
 TEST(MediaPipeline, WebRtcMicrophonePreservesPacketTimingAndClearsOnMute) {
     MediaTest::processedMicrophone();
+}
+
+TEST(MediaPipeline, FractionalCapturePreservesApmPacketTiming) {
+    MediaTest::fractionalCapture();
+}
+
+TEST(MediaPipeline, ScreenDownsamplingRejectsAliasingAndClearsOnDeaf) {
+    MediaTest::downsampledStream();
+}
+
+TEST(AudioResampler, FragmentedInputPreservesPhaseAndFrameCount) {
+    for (int source : {8000, 22050, 44100, 88200, 96000}) {
+        SCOPED_TRACE(source);
+        Resampler streaming, whole;
+        std::vector<float> input(source), expected, actual, part;
+        for (int i = 0; i < source; ++i)
+            input[i] = .6f * std::sin(2 * 3.141592653589793 * 997 * i / source);
+        ASSERT_TRUE(whole.convert(input.data(), source, source, 48000, 1, expected));
+        ASSERT_EQ(expected.size(), 48000u);
+        for (int i = 0; i < source;) {
+            const int count = std::min(1 + i % 233, source - i);
+            ASSERT_TRUE(streaming.convert(input.data() + i, count, source, 48000, 1, part));
+            actual.insert(actual.end(), part.begin(), part.end());
+            i += count;
+        }
+        ASSERT_EQ(actual.size(), expected.size());
+        float error = 0;
+        for (size_t i = 0; i < expected.size(); ++i)
+            error = std::max(error, std::abs(expected[i] - actual[i]));
+        EXPECT_LT(error, 1e-5f);
+    }
+}
+
+TEST(MediaPipeline, ScreenAudioDropsFilterHistoryOnSourceChangeOrMute) {
+    MediaTest::streamFilterReset();
 }

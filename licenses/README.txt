@@ -41,8 +41,9 @@ Desktop update signatures use Monocypher 4.0.3 (including the optional
 Ed25519 module). See Monocypher.txt and the notices in vendor/monocypher.
 https://monocypher.org/download/monocypher-4.0.3.tar.gz
 
-H.264 screen encoding and playback link directly to FFmpeg shared libraries libavcodec
-and libavutil (see FFmpeg above). Arch uses the system FFmpeg packages.
+Audio conversion links to FFmpeg shared libraries libswresample and libavutil.
+Optional H.264 encoding and decoding use libavcodec (see FFmpeg above).
+Arch uses the system FFmpeg packages.
 The Windows build uses the NVENC API header from nv-codec-headers
 n12.1.14.0 (MIT license, see NVENC.txt and vendor/nvcodec/nvEncodeAPI.h).
 https://github.com/FFmpeg/nv-codec-headers/tree/n12.1.14.0

@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Every update on main must finish its own tests, even after the next push.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 env:
@@ -132,7 +133,7 @@ jobs:
         run: |
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           bash .github/scripts/macos-deps.sh
-      - name: Клиент и сервер без FFmpeg
+      - name: Клиент и сервер без H.264
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON \
             -DBUILD_TESTING=ON -DKRUG_FFMPEG=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON \

@@ -41,7 +41,7 @@ launch() {
     printf '\nКлиент завершился с ошибкой. Проверьте вывод выше.\n'
     printf 'Недостающие зависимости по данным pacman (если есть)\n'
     pacman -T 'qt6-base>=6.12' qt6-svg qt6-websockets qt6-multimedia qt6-multimedia-ffmpeg qt6-wayland \
-        ffmpeg 'libavcodec.so=63-64' 'libavutil.so=61-64' libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal curl openssl-3 || true
+        ffmpeg 'libavcodec.so=63-64' 'libavutil.so=61-64' 'libswresample.so' libvpx libyuv libpulse rnnoise pipewire xdg-desktop-portal curl openssl-3 || true
     finish 1 "Для установки с зависимостями выберите пункт 1 или выполните sudo pacman -U ./$package"
 }
 
