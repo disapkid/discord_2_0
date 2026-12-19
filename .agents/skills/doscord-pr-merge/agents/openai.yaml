@@ -1,0 +1,3 @@
+interface:
+  display_name: "Слияние PR по ZBP"
+  short_description: "Ревью и слияние PR с максимум двумя багами P3 или P4"

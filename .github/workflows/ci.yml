@@ -113,37 +113,24 @@ jobs:
           retention-days: 7
 
   macos:
-    name: macOS · Qt, VP8 и E2E
-    runs-on: macos-26
+    name: macOS Intel · Qt, VP8 и E2E
+    runs-on: macos-26-intel
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Установка зависимостей
-        working-directory: ${{ runner.temp }}
         run: |
-          brew install ninja googletest openssl@3 libvpx qtbase qtsvg qtwebsockets qtmultimedia
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-          curl --fail --location --retry 3 -o noise.tar.gz https://github.com/xiph/rnnoise/releases/download/v0.2/rnnoise-0.2.tar.gz
-          echo '90fce4b00b9ff24c08dbfe31b82ffd43bae383d85c5535676d28b0a2b11c0d37  noise.tar.gz' | shasum -a 256 -c -
-          tar -xzf noise.tar.gz
-          # The 0.2 tarball omits the Opus helper used by vec_neon.h on arm64.
-          printf '%s\n' '#include <string.h>' '#define OPUS_CLEAR(dst,n) memset((dst), 0, (n) * sizeof(*(dst)))' > rnnoise-0.2/src/os_support.h
-          (cd rnnoise-0.2 && ./configure --disable-shared && make -j3)
-          mkdir -p deps/include deps/lib
-          cp rnnoise-0.2/include/rnnoise.h deps/include/
-          cp rnnoise-0.2/.libs/librnnoise.a deps/lib/
-          git init yuv
-          git -C yuv fetch --depth=1 https://chromium.googlesource.com/libyuv/libyuv 21e4fed99f7985967d2f41349e6492a20ef7eef0
-          git -C yuv checkout --detach FETCH_HEAD
-          cmake -S yuv -B yuv-build -G Ninja -DLIBYUV_DISABLE_JPEG=ON -DCMAKE_BUILD_TYPE=Release
-          cmake --build yuv-build --target yuv
-          cp yuv-build/libyuv.a deps/lib/
-          cp -R yuv/include/. deps/include/
+          bash .github/scripts/macos-deps.sh
       - name: Клиент и сервер без FFmpeg
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_FFMPEG=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/deps;$(brew --prefix)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKRUG_CLIENT=ON -DKRUG_SERVER=ON \
+            -DBUILD_TESTING=ON -DKRUG_FFMPEG=OFF -DCMAKE_REQUIRE_FIND_PACKAGE_Qt6Test=ON \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/qt/6.8.3/macos;$RUNNER_TEMP/deps" \
+            -DWrapOpenGL_AGL:FILEPATH="$(xcrun --show-sdk-path)/System/Library/Frameworks/OpenGL.framework" \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
           cmake --build build
           cmake --build build --target chat_e2e_test watch_test transport_test
           ctest --test-dir build --no-tests=error --timeout 120 --output-junit results.xml

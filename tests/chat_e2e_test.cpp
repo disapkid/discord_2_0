@@ -1,10 +1,12 @@
 #include "ui/window.hpp"
+#include "application/media.hpp"
 #include <gtest/gtest.h>
 #include <QApplication>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBrowser>
@@ -57,6 +59,9 @@ void selectChannel(QWidget& window, const QString& name) {
 
 TEST(Chat, InviteRegisterDeliverAndReloadHistory) {
     std::unique_ptr<QWidget> sender(createWindow()), reader(createWindow());
+    QSignalSpy senderCues(sender.get(), SIGNAL(soundRequested(Media::Cue)));
+    QSignalSpy readerCues(reader.get(), SIGNAL(soundRequested(Media::Cue)));
+    ASSERT_TRUE(senderCues.isValid() && readerCues.isValid());
     ASSERT_NO_FATAL_FAILURE(registerUser(*sender, "Анна"));
     ASSERT_NO_FATAL_FAILURE(registerUser(*reader, "Борис"));
 
@@ -67,10 +72,22 @@ TEST(Chat, InviteRegisterDeliverAndReloadHistory) {
     QTest::keyClick(input, Qt::Key_Return);
     ASSERT_TRUE(QTest::qWaitFor([&] { return hasMessage(*reader, text); }, 8000));
     EXPECT_TRUE(QTest::qWaitFor([&] { return input->toPlainText().isEmpty() && hasMessage(*sender, text); }));
+    ASSERT_EQ(senderCues.size(), 1);
+    EXPECT_EQ(senderCues.first().first().value<Media::Cue>(), Media::Cue::Sent);
 
     ASSERT_NO_FATAL_FAILURE(selectChannel(*reader, "игры"));
     ASSERT_TRUE(QTest::qWaitFor([&] { return !hasMessage(*reader, text); }));
     ASSERT_NO_FATAL_FAILURE(selectChannel(*reader, "общий"));
     EXPECT_TRUE(QTest::qWaitFor([&] { return hasMessage(*reader, text); }, 8000));
+    EXPECT_TRUE(readerCues.isEmpty());
+
+    ASSERT_NO_FATAL_FAILURE(selectChannel(*sender, "Борис"));
+    const QString direct = "Это личное сообщение";
+    input->setPlainText(direct);
+    QTest::keyClick(input, Qt::Key_Return);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return input->toPlainText().isEmpty() && hasMessage(*sender, direct); }));
+    ASSERT_NO_FATAL_FAILURE(selectChannel(*sender, "общий"));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return hasMessage(*sender, text); }, 8000));
+    EXPECT_EQ(senderCues.size(), 1);
 }
 } // namespace

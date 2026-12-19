@@ -32,6 +32,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QSettings>
+#include <QSoundEffect>
 #include <QVideoFrame>
 #include <QVideoSink>
 #include <QWindowCapture>
@@ -192,6 +193,8 @@ struct Media::Impl {
     bool joining = false, running = false, muted = false, deaf = false, preview = false;
     QAudioSource* source = nullptr;
     QAudioSink* sink = nullptr;
+    QAudioDevice callOutput;
+    QHash<Cue, QSoundEffect*> cues;
     QPointer<QIODevice> microphone, speakers;
     QAudioFormat inputFormat, outputFormat;
     Resampler down, up, toFilter;

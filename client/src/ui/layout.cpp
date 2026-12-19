@@ -396,6 +396,11 @@ void Window::buildChat() {
         notice("Соединение прервано. Повторите после подключения.");
     });
     connect(pane, &MessagePane::notice, this, [this](QString s) { notice(s); });
+    connect(pane, &MessagePane::messageSent, this, [this](int id) {
+        const auto destination = channel(id);
+        if (!deaf && !destination.isEmpty() && !destination.contains("peer"))
+            emit soundRequested(Media::Cue::Sent);
+    });
     connect(pane, &MessagePane::banRequested, this, &Window::chooseBan);
     connect(pane, &MessagePane::download, &net, &Transport::download);
     connect(pane, &MessagePane::upload, &net, &Transport::upload);

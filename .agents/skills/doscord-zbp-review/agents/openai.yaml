@@ -1,0 +1,3 @@
+interface:
+  display_name: "Ревью PR по ZBP"
+  short_description: "Оценка влияния и приоритета багов в PR Доскорда"

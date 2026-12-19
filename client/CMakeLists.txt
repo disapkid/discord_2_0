@@ -78,7 +78,7 @@ add_library(krug_media STATIC include/application/media.hpp src/application/medi
   src/application/audio_session.cpp src/application/capture.cpp src/application/stream.cpp
   src/application/audience.cpp)
 target_link_libraries(krug_media PUBLIC krug_headers Qt6::Multimedia PRIVATE krug_video krug_audio)
-add_library(krug_ui STATIC include/ui/messages.hpp src/ui/messages.cpp src/ui/icons.cpp
+add_library(krug_ui STATIC include/ui/messages.hpp include/ui/detail/window.hpp src/ui/messages.cpp src/ui/icons.cpp
   src/ui/message_composer.cpp src/ui/message_list.cpp src/ui/message_row.cpp
   src/ui/widgets.cpp src/ui/window.cpp src/ui/layout.cpp src/ui/call.cpp src/ui/channels.cpp
   src/ui/moderation.cpp src/ui/events.cpp src/ui/media_dialogs.cpp)
@@ -86,7 +86,8 @@ target_link_libraries(krug_ui PUBLIC krug_headers Qt6::Widgets PRIVATE
   krug_network krug_media krug_updates Qt6::Svg)
 qt_add_executable(KrugDesktop WIN32 MACOSX_BUNDLE src/app/main.cpp ${ICON_FILE})
 file(GLOB ICONS CONFIGURE_DEPENDS icons/*.svg)
-qt_add_resources(KrugDesktop "krug" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES logo.svg ${ICONS})
+set(UI_RESOURCES logo.svg ${ICONS} sounds/join.wav sounds/leave.wav sounds/sent.wav)
+qt_add_resources(KrugDesktop "krug" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${UI_RESOURCES})
 target_link_libraries(KrugDesktop PRIVATE krug_ui)
 set_target_properties(KrugDesktop PROPERTIES OUTPUT_NAME "Krug"
   MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
@@ -132,7 +133,7 @@ if(BUILD_TESTING)
       foreach(test watch chat_e2e)
         add_executable(${test}_test ../tests/${test}_test.cpp)
         target_link_libraries(${test}_test PRIVATE krug_ui Qt6::Test)
-        qt_add_resources(${test}_test "${test}_icons" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES logo.svg ${ICONS})
+        qt_add_resources(${test}_test "${test}_ui" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${UI_RESOURCES})
       endforeach()
       target_link_libraries(watch_test PRIVATE krug_network krug_media krug_video krug_audio)
     endif()
