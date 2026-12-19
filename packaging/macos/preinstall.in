@@ -5,6 +5,10 @@ set -euo pipefail
 
 fail() { printf 'Доскорд · %s\n' "$1" >&2; exit 1; }
 unknown() { fail 'В выбранной папке уже есть неизвестный объект Krug.app. Выберите другую папку.'; }
+# Older Intel clients can still download this package. Check the hardware even
+# when installing the component directly, before touching an existing copy.
+[[ $(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null) == 1 ]] ||
+    fail 'Для установки нужен Mac с процессором Apple Silicon.'
 [[ $# -ge 3 && $2 == /* && $3 == /* ]] || fail 'Не удалось определить папку установки.'
 incoming='@PACKAGE_VERSION@'
 volume=${3%/}

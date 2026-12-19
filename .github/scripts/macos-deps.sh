@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Keep the same Qt SDK on Intel and Apple Silicon, independent of Homebrew bottles.
+# Use the pinned Qt SDK on Apple Silicon, independent of Homebrew bottles.
 set -euo pipefail
+test "$(uname -m)" = arm64
 cd "${RUNNER_TEMP:?}"
 prefix=$RUNNER_TEMP/deps
 mkdir -p "$prefix/include" "$prefix/lib"

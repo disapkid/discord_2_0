@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the universal desktop client installer on macOS, with no server or startup job.
+# Build the Apple Silicon desktop client installer, with no server or startup job.
 set -euo pipefail
 
 if [[ $# != 2 || ! -d "$1/Contents" || "$2" != *.pkg ]]; then
@@ -23,18 +23,32 @@ pattern='^(0|[1-9][0-9]{0,9})([.](0|[1-9][0-9]{0,9})){2}$'
     echo 'Unexpected app identifier or version.' >&2
     exit 1
 }
-for name in MacOS/Krug Frameworks/liblivekit.dylib Frameworks/liblivekit_ffi.dylib; do
-    archs=" $(lipo -archs "$app/Contents/$name") "
-    [[ "$archs" == *" x86_64 "* && "$archs" == *" arm64 "* ]] || {
-        echo "Для $name ожидается универсальная сборка Intel и Apple Silicon." >&2
-        exit 1
-    }
-done
+[[ "$(lipo -archs "$app/Contents/MacOS/Krug")" == arm64 ]] || {
+    echo "Для клиента нужна сборка arm64 для Apple Silicon." >&2
+    exit 1
+}
 mkdir -p "$tmp/root" "$tmp/resources" "$tmp/scripts"
 sed "s/@PACKAGE_VERSION@/$version/g" "$project/packaging/macos/preinstall.in" > "$tmp/scripts/preinstall"
 chmod 755 "$tmp/scripts/preinstall"
 copy="$tmp/root/Krug.app"
-ditto --noextattr --norsrc --noqtn "$app" "$copy"
+# ditto thins universal Qt binaries and silently omits Intel-only files.
+# Walk the original bundle so a missing plugin also fails the build.
+ditto --arch arm64 --noextattr --norsrc --noqtn "$app" "$copy"
+for name in Frameworks/liblivekit.dylib Frameworks/liblivekit_ffi.dylib PlugIns/platforms/libqcocoa.dylib; do
+    [[ "$(lipo -archs "$copy/Contents/$name")" == arm64 ]] || {
+        echo "В пакете нет версии $name для Apple Silicon." >&2
+        exit 1
+    }
+done
+find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
+    name=${binary#"$app"/}
+    kind=$(file -b "$binary")
+    [[ $kind == Mach-O* ]] || continue
+    [[ -f "$copy/$name" && "$(lipo -archs "$copy/$name")" == arm64 ]] || {
+        echo "Несовместимый компонент для Apple Silicon: $name" >&2
+        exit 1
+    }
+done
 ditto --noextattr --norsrc --noqtn "$project/licenses" "$copy/Contents/Resources/licenses"
 codesign --force --deep --sign - "$copy"
 codesign --verify --deep --strict --all-architectures "$copy"
@@ -62,6 +76,7 @@ cat > "$tmp/resources/welcome.html" <<'HTML'
 <style>body{font:14px -apple-system,Helvetica,sans-serif;line-height:1.45}h1{font-size:22px}</style>
 </head><body>
 <h1>Добро пожаловать в «Доскорд»</h1>
+<p>Для установки нужен Mac с процессором Apple Silicon и macOS 12.3 или новее.</p>
 <p>По умолчанию выбран каталог «Программы». На шаге настройки можно выбрать другую папку. Для обновления выберите ту же папку, где находится Krug.app.</p>
 <p>Перед обновлением закройте «Доскорд». Установщик проверит версию в выбранной папке. Более новая версия останется на месте.</p>
 <p>После установки откройте <b>Доскорд</b> (Krug.app) в выбранной папке. Введите адрес сервера и войдите в свой аккаунт. Для регистрации понадобится код приглашения от владельца сервера.</p>
@@ -74,7 +89,7 @@ cat > "$tmp/distribution.xml" <<XML
 <installer-gui-script minSpecVersion="2">
   <title>Доскорд</title>
   <welcome file="welcome.html" mime-type="text/html"/>
-  <options customize="always" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+  <options customize="always" require-scripts="false" hostArchitectures="arm64"/>
   <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
   <volume-check><allowed-os-versions><os-version min="12.3"/></allowed-os-versions></volume-check>
   <choices-outline><line choice="client"/></choices-outline>
@@ -90,6 +105,7 @@ XML
 productbuild --distribution "$tmp/distribution.xml" --resources "$tmp/resources" \
     --package-path "$tmp" "$tmp/Krug.pkg"
 pkgutil --expand-full "$tmp/Krug.pkg" "$tmp/check"
+test "$(xmllint --xpath 'string(//options/@hostArchitectures)' "$tmp/check/Distribution")" = arm64
 test -x "$tmp/check/client.pkg/Scripts/preinstall"
 cmp "$tmp/scripts/preinstall" "$tmp/check/client.pkg/Scripts/preinstall"
 codesign --verify --deep --strict --all-architectures "$tmp/check/client.pkg/Payload/Krug.app"
