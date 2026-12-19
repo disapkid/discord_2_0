@@ -241,6 +241,9 @@ void Window::display(int id, int kind, QImage image) {
             watchTitle->setText("Экран · " + peer["name"].toString());
         }
         tile = new Tile(user(id)["name"].toString() + (isStream ? " · Экран" : ""), isStream);
+#ifdef Q_OS_MACOS
+        tile->setFullscreenHandler([this](Tile* page) { showVideoPage(page); });
+#endif
         if (isStream) {
             tile->setMuteHandler([this] { toggleStreamMute(); });
             updateStreamSound();
@@ -249,5 +252,79 @@ void Window::display(int id, int kind, QImage image) {
     }
     tile->setImage(image);
 }
+
+#ifdef Q_OS_MACOS
+// A second fullscreen NSWindow switches Spaces. Use the existing window so
+// the call stays on its original display, including when already fullscreen.
+void Window::showVideoPage(Tile* page) {
+    if (!isVisible() || !windowHandle() || fullscreenVideo) {
+        if (page != fullscreenVideo)
+            page->close();
+        return;
+    }
+    fullscreenVideo = page;
+    pages->addWidget(page);
+    pages->setCurrentWidget(page);
+    page->setFocus();
+    connect(page, &QObject::destroyed, pages, [this] {
+        // QWidget emits destroyed before QObject has cleared its QPointers.
+        fullscreenVideo.clear();
+        syncVideoWindow();
+    });
+    if (videoTransition != VideoTransition::Idle)
+        return;
+    beforeVideo = windowState() & ~Qt::WindowActive;
+    windowHandle()->installEventFilter(this);
+    syncVideoWindow();
+}
+
+void Window::syncVideoWindow() {
+    if (videoTransition != VideoTransition::Idle)
+        return;
+    if (fullscreenVideo) {
+        if (isVisible() && !isFullScreen() && !isMinimized()) {
+            videoTransition = VideoTransition::Entering;
+            videoDeadline.start();
+            showFullScreen();
+        }
+    } else if (isVisible() && isFullScreen() && !isMinimized() && !(beforeVideo & Qt::WindowFullScreen)) {
+        videoTransition = VideoTransition::Leaving;
+        videoDeadline.start();
+        setWindowState(beforeVideo);
+    } else if (windowHandle()) {
+        windowHandle()->removeEventFilter(this);
+    }
+}
+
+void Window::finishVideoTransition() {
+    videoDeadline.stop();
+    const bool entering = videoTransition == VideoTransition::Entering;
+    videoTransition = VideoTransition::Idle;
+    // Only act on a *different* request received during the animation.
+    // Never retry a transition that macOS declined.
+    if (entering != bool(fullscreenVideo))
+        QTimer::singleShot(0, this, &Window::syncVideoWindow);
+    else if (!fullscreenVideo && windowHandle())
+        windowHandle()->removeEventFilter(this);
+}
+
+bool Window::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == windowHandle() && event->type() == QEvent::WindowStateChange) {
+        const auto state = windowHandle()->windowState();
+        // Cocoa reports completion on QWindow after the animation. A peer may
+        // have stopped sharing, or the viewer reopened the video in between.
+        if ((videoTransition == VideoTransition::Entering && state == Qt::WindowFullScreen) ||
+            (videoTransition == VideoTransition::Leaving && state != Qt::WindowFullScreen)) {
+            finishVideoTransition();
+        } else if (videoTransition == VideoTransition::Idle && fullscreenVideo &&
+                   static_cast<QWindowStateChangeEvent*>(event)->oldState().testFlag(Qt::WindowFullScreen) &&
+                   state != Qt::WindowFullScreen && state != Qt::WindowMinimized) {
+            // A follow-up Normal -> Maximized is not another fullscreen exit.
+            fullscreenVideo->close();
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+#endif
 
 } // namespace ui

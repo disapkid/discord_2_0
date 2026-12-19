@@ -120,9 +120,11 @@ void Window::drawChannels() {
     }
     clear(channelList);
     voiceFaces.clear();
-    addButton = tool("plus", "Создать текстовый канал", weak, 26, 17);
-    addButton->setVisible(admin());
-    connect(addButton, &QToolButton::clicked, this, [this] { channelEditor(false); });
+    QToolButton* addButton = nullptr;
+    if (admin()) {
+        addButton = tool("plus", "Создать текстовый канал", weak, 26, 17);
+        connect(addButton, &QToolButton::clicked, this, [this] { channelEditor(false); });
+    }
     section("ТЕКСТОВЫЕ КАНАЛЫ", addButton);
     for (auto v : channels) {
         auto ch = v.toObject();

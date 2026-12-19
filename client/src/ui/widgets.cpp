@@ -459,6 +459,8 @@ void Tile::openFullscreen() {
         if (!streamInfo.isEmpty())
             big->setStreamInfo(streamInfo);
     }
+    if (showVideo)
+        return showVideo(big);
     big->showFullScreen();
     big->raise();
     big->activateWindow();

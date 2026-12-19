@@ -31,6 +31,209 @@ struct MediaTest {
 
 namespace ui {
 struct WatchTest {
+    static void prepareCall(Window& w) {
+        w.buildChat();
+        w.pages->setCurrentWidget(w.mainPage);
+        w.me = 1;
+        w.room = -1;
+        w.mediaReady = true;
+    }
+
+    static void videoWindow() {
+        Window w;
+        prepareCall(w);
+        w.show();
+        ASSERT_TRUE(QTest::qWaitForWindowExposed(&w, 2000));
+
+        // A short-lived top-level button can change the active desktop on macOS.
+        // Looking at topLevelWidgets() after the roster update misses the flash.
+        struct WindowObserver : QObject {
+            QWindow* target;
+            bool entered = false;
+            bool eventFilter(QObject* receiver, QEvent* event) override {
+                if (receiver == target && event->type() == QEvent::WindowStateChange)
+                    entered = target->windowState() == Qt::WindowFullScreen;
+                if (event->type() == QEvent::Show && receiver->isWidgetType()) {
+                    auto* widget = static_cast<QWidget*>(receiver);
+                    EXPECT_FALSE(widget->isWindow())
+                        << widget->metaObject()->className() << " " << widget->accessibleName().toStdString();
+                }
+                return false;
+            }
+        } observer;
+        observer.target = w.windowHandle();
+        qApp->installEventFilter(&observer);
+        w.showFullScreen();
+        ASSERT_TRUE(
+            QTest::qWaitFor([&] { return observer.entered && w.isVisible() && w.isFullScreen(); }, 2000));
+        Object self{{"id", 1}, {"room", -1}, {"role", "owner"}, {"name", "Иван"}};
+        Object peer{{"id", 2}, {"room", -1}, {"name", "Катя"}};
+        auto roster = [&] { w.receive({{"type", "users"}, {"users", Array{self, peer}}}); };
+        roster();
+        peer["screen"] = true;
+        roster();
+        w.watchScreen(2);
+        QImage frame(128, 72, QImage::Format_RGB32);
+        frame.fill(Qt::blue);
+        emit w.media.frame(2, 2, frame);
+        auto* tile = w.tiles.value(2 * 3 + 2);
+        ASSERT_NE(tile, nullptr);
+        auto* enter = tile->findChild<QToolButton*>("streamTileFullscreen");
+        ASSERT_TRUE(enter);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return enter->isVisible(); }, 2000));
+#ifndef Q_OS_MACOS
+        qApp->removeEventFilter(&observer);
+#endif
+        QTest::mouseClick(enter, Qt::LeftButton);
+        auto* full = tile->fullscreenTile();
+        ASSERT_TRUE(full && full->isVisible());
+#ifdef Q_OS_MACOS
+        EXPECT_EQ(full->window(), &w);
+        EXPECT_EQ(full->geometry(), w.rect());
+#else
+        qApp->installEventFilter(&observer);
+#endif
+        peer["camera"] = true;
+        roster();
+        emit w.media.frame(2, 1, frame);
+        EXPECT_EQ(w.tiles.size(), 2);
+        EXPECT_TRUE(full->isVisible());
+        peer["screen"] = false;
+        QPointer<Tile> overlay = full;
+        roster();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !overlay; }, 2000));
+        EXPECT_TRUE(w.isFullScreen());
+        EXPECT_TRUE(w.isVisible());
+        EXPECT_EQ(w.pages->currentWidget(), w.mainPage);
+        EXPECT_EQ(w.tiles.size(), 1);
+    }
+
+#ifdef Q_OS_MACOS
+    enum class Exit { Controls, CloseWindow, MissingConfirmation };
+    static void videoExit(Exit scenario = Exit::Controls) {
+        Window w;
+        prepareCall(w);
+        w.show();
+        ASSERT_TRUE(QTest::qWaitForWindowExposed(&w, 2000));
+        w.updatePeople({Object{{"id", 1}, {"room", -1}, {"name", "Иван"}},
+                        Object{{"id", 2}, {"room", -1}, {"camera", true}, {"name", "Катя"}}});
+        QImage frame(128, 72, QImage::Format_RGB32);
+        frame.fill(Qt::green);
+        emit w.media.frame(2, 1, frame);
+        auto* tile = w.tiles.value(2 * 3 + 1);
+        ASSERT_NE(tile, nullptr);
+        auto* enter = tile->findChild<QToolButton*>("streamTileFullscreen");
+        ASSERT_TRUE(enter);
+        auto open = [&] {
+            ASSERT_TRUE(QTest::qWaitFor([&] { return enter->isVisible() && w.isActiveWindow(); }, 2000));
+            QTest::mouseClick(enter, Qt::LeftButton);
+            ASSERT_TRUE(QTest::qWaitFor([&] { return w.isFullScreen() && tile->fullscreenTile(); }, 2000));
+            ASSERT_EQ(w.pages->currentWidget(), tile->fullscreenTile());
+        };
+        auto settled = [&] { return w.videoTransition == Window::VideoTransition::Idle; };
+        auto stableVideo = [&] {
+            ASSERT_NO_FATAL_FAILURE(open());
+            ASSERT_TRUE(QTest::qWaitFor(settled, 2000));
+            QCoreApplication::processEvents();
+            ASSERT_TRUE(w.isFullScreen() && tile->fullscreenTile() && tile->fullscreenTile()->isVisible());
+        };
+        auto exitButton = [&] {
+            auto* exit = tile->fullscreenTile()->findChild<QToolButton*>("streamTileFullscreen");
+            ASSERT_TRUE(exit && exit->isVisible());
+            QTest::mouseClick(exit, Qt::LeftButton);
+        };
+        struct DelayFullscreen : QObject {
+            QWindow* target;
+            bool intercepted = false;
+            bool eventFilter(QObject* receiver, QEvent* event) override {
+                if (receiver == target && event->type() == QEvent::WindowStateChange &&
+                    target->windowState() == Qt::WindowFullScreen) {
+                    intercepted = true;
+                    return true;
+                }
+                return false;
+            }
+        } delay;
+        delay.target = w.windowHandle();
+        if (scenario == Exit::MissingConfirmation) {
+            // Suppress the entry notification altogether, as AppKit can do if
+            // the first transition starts while the main window is appearing.
+            qApp->installEventFilter(&delay);
+            const int normalTimeout = w.videoDeadline.interval();
+            w.videoDeadline.setInterval(100);
+            ASSERT_NO_FATAL_FAILURE(open());
+            ASSERT_TRUE(QTest::qWaitFor([&] { return delay.intercepted && settled(); }, 2000));
+            qApp->removeEventFilter(&delay);
+            EXPECT_FALSE(w.videoDeadline.isActive());
+            w.videoDeadline.setInterval(normalTimeout);
+            ASSERT_TRUE(tile->fullscreenTile());
+            QTest::keyClick(tile->fullscreenTile(), Qt::Key_Escape);
+            ASSERT_TRUE(QTest::qWaitFor([&] { return !tile->fullscreenTile() && settled(); }, 2000));
+            EXPECT_EQ(w.windowState(), Qt::WindowNoState);
+            EXPECT_EQ(w.pages->currentWidget(), w.mainPage);
+            return;
+        }
+        ASSERT_NO_FATAL_FAILURE(stableVideo());
+        if (scenario == Exit::CloseWindow) {
+            QPointer<Tile> full = tile->fullscreenTile();
+            ASSERT_TRUE(w.close());
+            w.leave();
+            ASSERT_TRUE(QTest::qWaitFor([&] { return !full; }, 2000));
+            EXPECT_FALSE(w.isVisible());
+            return;
+        }
+        QTest::keyClick(tile->fullscreenTile(), Qt::Key_Escape);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !tile->fullscreenTile() && !w.isFullScreen(); }, 2000));
+        ASSERT_TRUE(QTest::qWaitFor(settled, 2000));
+        EXPECT_EQ(w.windowState(), Qt::WindowNoState);
+        EXPECT_EQ(w.pages->currentWidget(), w.mainPage);
+        ASSERT_NO_FATAL_FAILURE(stableVideo());
+        ASSERT_NO_FATAL_FAILURE(exitButton());
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !tile->fullscreenTile() && settled(); }, 2000));
+        EXPECT_EQ(w.windowState(), Qt::WindowNoState);
+        // Cocoa can emit a second zoom notification on the way back from
+        // fullscreen. Reproduce that notification after Qt handles the exit.
+        struct ZoomAfterExit : QObject {
+            bool eventFilter(QObject* receiver, QEvent* event) override {
+                if (event->type() == QEvent::WindowStateChange &&
+                    static_cast<QWindowStateChangeEvent*>(event)->oldState().testFlag(Qt::WindowFullScreen) &&
+                    static_cast<QWindow*>(receiver)->windowState() == Qt::WindowMaximized) {
+                    QWindowStateChangeEvent zoomed(Qt::WindowNoState);
+                    QCoreApplication::sendEvent(receiver, &zoomed);
+                }
+                return false;
+            }
+        } zoom;
+        w.windowHandle()->installEventFilter(&zoom);
+        w.showMaximized();
+        ASSERT_NO_FATAL_FAILURE(stableVideo());
+        ASSERT_NO_FATAL_FAILURE(exitButton());
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !tile->fullscreenTile() && w.isMaximized(); }, 2000));
+        EXPECT_EQ(w.pages->currentWidget(), w.mainPage);
+        // A second click can get ahead of the previous native exit notification.
+        ASSERT_NO_FATAL_FAILURE(stableVideo());
+        QTest::keyClick(tile->fullscreenTile(), Qt::Key_Escape);
+        ASSERT_TRUE(
+            QTest::qWaitFor([&] { return !tile->fullscreenTile() && w.isMaximized() && settled(); }, 2000));
+        // Hold only the next entry notification, as if Cocoa were still animating.
+        qApp->installEventFilter(&delay);
+        ASSERT_NO_FATAL_FAILURE(open());
+        QPointer<Tile> full = tile->fullscreenTile();
+        w.leave();
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !full && delay.intercepted; }, 2000));
+        qApp->removeEventFilter(&delay);
+        EXPECT_EQ(w.pages->currentWidget(), w.mainPage);
+        EXPECT_TRUE(w.isFullScreen());
+        QWindowStateChangeEvent entered(Qt::WindowMaximized);
+        QCoreApplication::sendEvent(w.windowHandle(), &entered);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return w.isMaximized() && !w.isFullScreen(); }, 2000));
+        ASSERT_TRUE(QTest::qWaitFor(settled, 2000));
+        EXPECT_TRUE(w.isMaximized());
+        EXPECT_FALSE(w.videoDeadline.isActive());
+        EXPECT_TRUE(w.isVisible());
+    }
+#endif
+
     static void run(const QString& url, const QString& invite) {
         Window w, first, second;
         QSignalSpy cues(&w, &Window::soundRequested);
@@ -392,6 +595,24 @@ struct WatchTest {
     }
 };
 } // namespace ui
+
+TEST(Watch, VideoUpdatesKeepFullscreenOnCurrentDesktop) {
+    ui::WatchTest::videoWindow();
+}
+
+#ifdef Q_OS_MACOS
+TEST(Watch, VideoExitRestoresWindowState) {
+    ui::WatchTest::videoExit();
+}
+
+TEST(Watch, VideoExitDoesNotReopenClosedWindow) {
+    ui::WatchTest::videoExit(ui::WatchTest::Exit::CloseWindow);
+}
+
+TEST(Watch, VideoExitRecoversWithoutNativeConfirmation) {
+    ui::WatchTest::videoExit(ui::WatchTest::Exit::MissingConfirmation);
+}
+#endif
 
 TEST(Watch, SubscribeSwitchRepairAndModerate) {
     const auto args = QCoreApplication::arguments();

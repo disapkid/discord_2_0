@@ -14,7 +14,7 @@ class Window : public QWidget {
     QLineEdit *address, *nickname, *password, *code;
     QLabel *warning, *chatTitle, *chatIcon, *memberCount, *ownName, *ownPic, *status, *voiceTitle,
         *voiceSubtitle, *screenStatus, *toast, *incomingText;
-    QToolButton *inviteButton, *addButton, *peopleButton, *callButton, *mic, *deafen, *camera, *share, *hang;
+    QToolButton *inviteButton, *peopleButton, *callButton, *mic, *deafen, *camera, *share, *hang;
     QPushButton *submit, *mode;
     QWidget *mainPage, *sidebar, *members = nullptr, *voicePanel, *videoBox, *incoming;
     QVBoxLayout *channelList, *memberList;
@@ -108,6 +108,17 @@ class Window : public QWidget {
     void arrange();
     void removeTile(int id, int kind);
     void display(int id, int kind, QImage image);
+#ifdef Q_OS_MACOS
+    enum class VideoTransition { Idle, Entering, Leaving };
+    QPointer<Tile> fullscreenVideo;
+    Qt::WindowStates beforeVideo;
+    VideoTransition videoTransition = VideoTransition::Idle;
+    QTimer videoDeadline;
+    void showVideoPage(Tile* page);
+    void syncVideoWindow();
+    void finishVideoTransition();
+    bool eventFilter(QObject* watched, QEvent* event) override;
+#endif
     void connectSignals();
 
   public:

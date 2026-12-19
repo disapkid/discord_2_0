@@ -198,6 +198,12 @@ void Window::notification(QString title, QString body) {
 }
 
 void Window::connectSignals() {
+#ifdef Q_OS_MACOS
+    // AppKit may cancel an animation without sending a state change to Qt.
+    videoDeadline.setSingleShot(true);
+    videoDeadline.setInterval(3000);
+    connect(&videoDeadline, &QTimer::timeout, this, &Window::finishVideoTransition);
+#endif
     connect(this, &Window::soundRequested, &media, &Media::playCue);
     connect(&media, &Media::chooseScreen, this, &Window::pickSource);
     connect(&net, &Transport::eventReceived, this, &Window::receive);

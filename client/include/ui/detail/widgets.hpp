@@ -46,6 +46,7 @@ class Tile : public QWidget {
     QString streamInfo;
     QString audioHint;
     std::function<void()> onMuteToggle;
+    std::function<void(Tile*)> showVideo;
     QWidget* controlPill = nullptr;
     QToolButton* muteButton = nullptr;
     QToolButton* fullscreenButton = nullptr;
@@ -62,6 +63,7 @@ class Tile : public QWidget {
     void setStreamInfo(const QString& info);
     void setAudioState(bool available, bool muted, const QString& hint);
     void setMuteHandler(std::function<void()> handler);
+    void setFullscreenHandler(std::function<void(Tile*)> handler) { showVideo = std::move(handler); }
     void setImage(QImage image);
     Tile* fullscreenTile() const { return big.data(); }
     void paintEvent(QPaintEvent*) override;
