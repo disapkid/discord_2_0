@@ -52,12 +52,32 @@ jobs:
           KRUG_DOMAIN=chat.example.org KRUG_TLS_MODE=cert docker compose config --quiet
       - name: Сборка и запуск контейнера из архива
         run: |
-          docker build -t doscord:test "$RUNNER_TEMP/krug"
-          id=$(docker run --rm -d -p 127.0.0.1::8787 -e KRUG_BIND=0.0.0.0 -e KRUG_ORIGIN=https://chat.example.org doscord:test)
-          trap 'docker stop "$id" >/dev/null' EXIT
-          address=$(docker port "$id" 8787/tcp)
-          curl -fsS --retry 6 --retry-all-errors --retry-delay 1 --max-time 5 -D headers "http://$address/health" || { docker logs "$id"; exit 1; }
-          grep -i '^X-Krug: 1' headers
+          set -euo pipefail
+          for package in source binary; do
+            context="$RUNNER_TEMP/krug"
+            if [[ "$package" == binary ]]; then
+              mkdir "$RUNNER_TEMP/prebuilt"
+              tar -xzf dist/Krug-Server-linux-amd64.tar.gz -C "$RUNNER_TEMP/prebuilt"
+              context="$RUNNER_TEMP/prebuilt/krug"
+              test ! -e "$context/server"
+              test -x "$context/start.sh"
+              KRUG_DOMAIN=chat.example.org KRUG_LIVEKIT_SECRET="$(openssl rand -hex 32)" docker compose -f "$context/compose.yaml" config --quiet
+            fi
+            docker build -t "doscord:$package" "$context"
+            id=$(docker run --rm -d -p 127.0.0.1::8787 -e KRUG_BIND=0.0.0.0 -e KRUG_ORIGIN=https://chat.example.org "doscord:$package")
+            trap 'docker stop "$id" >/dev/null' EXIT
+            address=$(docker port "$id" 8787/tcp)
+            curl -fsS --retry 6 --retry-all-errors --retry-delay 1 --max-time 5 -D headers "http://$address/health" || { docker logs "$id"; exit 1; }
+            grep -i '^X-Krug: 1' headers
+            docker cp "$id:/usr/local/bin/krug" "$RUNNER_TEMP/krug-$package"
+            docker stop "$id" >/dev/null
+            trap - EXIT
+            if [[ "$package" == source ]]; then
+              bash packaging/server-bundle.sh dist "$RUNNER_TEMP/krug-source"
+            else
+              cmp "$RUNNER_TEMP/krug-source" "$RUNNER_TEMP/krug-binary"
+            fi
+          done
       - name: Повторная сборка после изменения одного файла
         run: |
           set -euo pipefail
@@ -225,16 +245,18 @@ jobs:
           test -s "${packages[0]}"
           unzip -tq Krug-source.zip
           tar -tzf Krug-Server.tar.gz > /dev/null
+          tar -tzf Krug-Server-linux-amd64.tar.gz krug/krug-linux-amd64 > /dev/null
           tar -xzf Krug-Arch-Setup.tar.gz -C "$RUNNER_TEMP"
           (cd "$RUNNER_TEMP/Krug-Arch-Setup" && sha256sum -c SHA256SUMS)
           cmp "${packages[0]}" "$RUNNER_TEMP/Krug-Arch-Setup/${packages[0]}"
-          sha256sum Krug-Server.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz "${packages[0]}" > SHA256SUMS.txt
+          sha256sum Krug-Server.tar.gz Krug-Server-linux-amd64.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz "${packages[0]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
           path: |
             dist/Krug-Server.tar.gz
+            dist/Krug-Server-linux-amd64.tar.gz
             dist/Krug-source.zip
             dist/Krug-Arch-Setup.tar.gz
             dist/*.pkg.tar.zst
@@ -278,4 +300,4 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "Доскорд $GITHUB_REF_NAME" --generate-notes \
-            Krug-Server.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz *.pkg.tar.zst SHA256SUMS.txt
+            Krug-Server.tar.gz Krug-Server-linux-amd64.tar.gz Krug-source.zip Krug-Arch-Setup.tar.gz *.pkg.tar.zst SHA256SUMS.txt

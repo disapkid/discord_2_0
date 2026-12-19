@@ -22,7 +22,7 @@ RUN --mount=type=cache,id=krug-server-${TARGETARCH},target=/var/cache/ccache,sha
  && ctest --test-dir build --no-tests=error --output-on-failure \
  && strip build/krug
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libsqlite3-0 libssl3 libstdc++6 zlib1g libuuid1 && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data && chown 10001:10001 /data
