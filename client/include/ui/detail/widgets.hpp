@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <functional>
 namespace ui {
 
 using Object = QJsonObject;
@@ -38,15 +39,35 @@ class Tile : public QWidget {
     QElapsedTimer stats;
     int count = 0, displayedRate = -1;
     bool newImage = false;
+    bool stream = false;
+    bool fullscreen = false;
+    bool audioAvailable = false;
+    bool audioMuted = false;
     QString streamInfo;
+    QString audioHint;
+    std::function<void()> onMuteToggle;
+    QWidget* controlPill = nullptr;
+    QToolButton* muteButton = nullptr;
+    QToolButton* fullscreenButton = nullptr;
+    QTimer hideTimer;
+
+    void layoutControls();
+    void updateAudioButton();
+    void showControls();
+    void openFullscreen();
 
   public:
-    explicit Tile(QString title);
+    explicit Tile(QString title, bool stream = false, bool fullscreen = false);
     ~Tile() override;
     void setStreamInfo(const QString& info);
+    void setAudioState(bool available, bool muted, const QString& hint);
+    void setMuteHandler(std::function<void()> handler);
     void setImage(QImage image);
+    Tile* fullscreenTile() const { return big.data(); }
     void paintEvent(QPaintEvent*) override;
-    void mousePressEvent(QMouseEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 };
 
 // The presenter's own reduced copy of the shared screen or window.

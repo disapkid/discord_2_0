@@ -13,14 +13,23 @@ void Window::updateStreamSound() {
     media.setStreamSource(available ? watching : 0);
     const int volume = streamVolume->value();
     const auto hint = !available ? (deaf ? QString("Звук звонка отключён") : QString("Показ без звука"))
-                      : volume   ? QString("Отключить звук демонстрации · %1%").arg(volume)
-                                 : QString("Включить звук демонстрации");
+                      : volume   ? QString("Заглушить стрим · %1%").arg(volume)
+                                 : QString("Включить звук стрима");
     streamMute->setToolTip(hint);
     streamMute->setAccessibleName(hint);
-    streamMute->setIcon(icon(available && volume ? "volume-2" : "headphone-off", weak, 17));
+    streamMute->setIcon(icon(available && volume ? "volume-2" : "headphone-off",
+                             available && !volume ? red : weak, 17));
     streamMute->setEnabled(available);
     streamVolume->setVisible(available);
     streamVolume->setToolTip(QString("Громкость демонстрации · %1%").arg(volume));
+    if (watching)
+        if (auto* tile = tiles.value(qint64(watching) * 3 + 2))
+            tile->setAudioState(available, volume == 0, hint);
+}
+
+void Window::toggleStreamMute() {
+    if (streamMute->isEnabled())
+        streamVolume->setValue(streamVolume->value() ? 0 : previousVolume);
 }
 
 void Window::resetWatch() {
@@ -225,11 +234,16 @@ void Window::display(int id, int kind, QImage image) {
         return;
     auto& tile = tiles[qint64(id) * 3 + kind];
     if (!tile) {
-        if (kind == 2) {
+        const bool isStream = kind == 2;
+        if (isStream) {
             watchTimer.stop();
             watchTitle->setText("Экран · " + peer["name"].toString());
         }
-        tile = new Tile(user(id)["name"].toString() + (kind == 2 ? " · Экран" : ""));
+        tile = new Tile(user(id)["name"].toString() + (isStream ? " · Экран" : ""), isStream);
+        if (isStream) {
+            tile->setMuteHandler([this] { toggleStreamMute(); });
+            updateStreamSound();
+        }
         arrange();
     }
     tile->setImage(image);

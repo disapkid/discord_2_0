@@ -347,8 +347,7 @@ void Window::buildCenter(QHBoxLayout* root) {
             previousVolume = value;
         updateStreamSound();
     });
-    connect(streamMute, &QToolButton::clicked, this,
-            [this] { streamVolume->setValue(streamVolume->value() ? 0 : previousVolume); });
+    connect(streamMute, &QToolButton::clicked, this, [this] { toggleStreamMute(); });
     streamVolume->setValue(QSettings().value("devices/streamVolume", 80).toInt());
     media.setStreamVolume(streamVolume->value());
     auto close = action("Выйти из просмотра", "stopWatching");
