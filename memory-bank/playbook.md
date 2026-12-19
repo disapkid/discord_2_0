@@ -18,6 +18,12 @@ ctest --test-dir build-server --output-on-failure
 
 Сервер собирается на Linux и macOS. Команда `python3 tests/architecture_test.py` собирает и запускает GoogleTest в `build-architecture` без Qt или сервера. Проверяются расположение исходников и прямые include в полном репозитории. Интеграционный тест запускает временный сервер с отдельной базой на loopback. Нужен доступ к локальным портам.
 
+## Правила и навыки агентов
+
+Общие правила меняй в [AGENTS.md](../AGENTS.md), навыки — в [.agents/skills](../.agents/skills). [CLAUDE.md](../CLAUDE.md) и [GEMINI.md](../GEMINI.md) импортируют правила. Claude Code находит все навыки через симлинк `.claude/skills` на общий каталог. Codex и Gemini CLI читают его напрямую.
+
+В доверенном проекте проверь правила и список навыков через `/context` в Claude Code и через `/memory show` и `/skills list` в Gemini CLI. На Windows для работы симлинка нужен режим разработчика или право создавать симлинки и настройка Git `core.symlinks=true` при клонировании.
+
 ## Клиент и совместная проверка
 
 ```sh
