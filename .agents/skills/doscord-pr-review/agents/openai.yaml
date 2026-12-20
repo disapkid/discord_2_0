@@ -1,3 +1,0 @@
-interface:
-  display_name: "Ревью Доскорда"
-  short_description: "Поиск регрессий и проверка PR в GitHub"
