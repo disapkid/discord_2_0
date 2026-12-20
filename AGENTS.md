@@ -5,8 +5,14 @@
 ## Перед изменениями
 
 - Сверь текущую ветку и правки в рабочем дереве. Открой [карту модулей](memory-bank/architecture.md) и нужный раздел [порядка работы](memory-bank/playbook.md).
+- Если от трактовки запроса зависит результат, [уточни ТЗ](.agents/skills/doscord-clarify/SKILL.md). Обсуди с пользователем варианты и их плюсы и минусы, оставь возможность предложить свой вариант.
+- При выборе архитектуры и поиске причин проблем с производительностью или стабильностью следуй [порядку совместного исследования](.agents/skills/doscord-architecture/SKILL.md#совместное-исследование). Пользователь формулирует гипотезу, выбирает эксперимент, интерпретирует результаты и принимает решение. Агент объясняет механизм, обсуждает гипотезу и проводит эксперимент.
 - При каждом запросе на добавление или расширение функции клиента или сервера до выбора реализации [проверь готовые решения с открытым кодом и оцени их производительность на слабых устройствах](.agents/skills/doscord-architecture/SKILL.md#выбор-реализации-для-слабых-устройств).
 - Для пользовательских текстов используй русский. Имена в C++ и CMake пиши на английском.
+
+## Независимое саморевью
+
+В начале каждой задачи основной агент фиксирует исходное состояние для [саморевью](.agents/skills/doscord-self-review/SKILL.md). Перед сдачей каждой задачи с изменениями запусти нового субагента без истории сессии, передай ему дифф задачи и дождись результата. Применяй [порог ZBP](.agents/skills/doscord-zbp-review/SKILL.md#порог-приёмки). После правок повтори независимое ревью. Сам ревьюер субагентов не запускает. Входящие PR проверяет отдельный бот.
 
 ## Навыки проекта
 
@@ -17,8 +23,9 @@
 | Доменные правила, рефакторинг, зависимости и границы модулей | [doscord-architecture](.agents/skills/doscord-architecture/SKILL.md) |
 | Показ экрана, кодеки и диагностика передачи кадров | [doscord-streaming](.agents/skills/doscord-streaming/SKILL.md) |
 | GoogleTest, проверка покрытия, E2E и ручная приёмка | [doscord-testing](.agents/skills/doscord-testing/SKILL.md) |
-| Ревью входящих PR, веток и локальных изменений | [doscord-pr-review](.agents/skills/doscord-pr-review/SKILL.md) |
-| Оценка багов в PR по ZBP и обоснование приоритета P0–P4 | [doscord-zbp-review](.agents/skills/doscord-zbp-review/SKILL.md) |
+| Уточнение неоднозначной задачи и критериев приёмки | [doscord-clarify](.agents/skills/doscord-clarify/SKILL.md) |
+| Независимое саморевью диффа задачи перед сдачей | [doscord-self-review](.agents/skills/doscord-self-review/SKILL.md) |
+| Оценка дефектов по ZBP и обоснование приоритета P0–P4 | [doscord-zbp-review](.agents/skills/doscord-zbp-review/SKILL.md) |
 | Слияние PR после ревью по ZBP с общим лимитом в два бага P3 и P4 | [doscord-pr-merge](.agents/skills/doscord-pr-merge/SKILL.md) |
 | Заголовок и описание PR по изменениям | [doscord-pr-description](.agents/skills/doscord-pr-description/SKILL.md) |
 | Обновления, упаковка и публикация | [doscord-release](.agents/skills/doscord-release/SKILL.md) |
