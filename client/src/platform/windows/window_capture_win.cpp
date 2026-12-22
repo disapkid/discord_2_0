@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <iterator>
@@ -161,6 +162,12 @@ HRESULT wrapDirect3DDevice(ID3D11Device* d3dDevice, ComPtr<WGD3D::IDirect3DDevic
 
 bool isBgraFormat(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+std::int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 } // namespace
 
@@ -304,8 +311,52 @@ struct WindowCaptureWin::Impl {
         ComPtr<WGC::IGraphicsCaptureSession> captureSession;
         EventRegistrationToken frameArrivedToken{};
         ABI::Windows::Graphics::SizeInt32 poolSize{0, 0};
+        picker::FailureBudget failures;
         std::function<void(QImage)> deliver;
         std::function<void(QString)> error;
+
+        struct PipelineHandles {
+            ComPtr<WGC::IGraphicsCaptureSession> session;
+            ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
+            EventRegistrationToken token{};
+
+            bool empty() const { return !session && !pool; }
+        };
+
+        struct PipelineCleanup {
+            std::shared_ptr<Session> keepAlive;
+            PipelineHandles handles;
+
+            void run() {
+                if (handles.pool && handles.token.value != 0)
+                    handles.pool->remove_FrameArrived(handles.token);
+                closeWinRt(handles.session.Get());
+                closeWinRt(handles.pool.Get());
+                handles.session.Reset();
+                handles.pool.Reset();
+                if (keepAlive) {
+                    std::lock_guard<std::mutex> guard(keepAlive->d3dLock);
+                    if (keepAlive->stopped.load() || keepAlive->paused.load()) {
+                        keepAlive->staging.Reset();
+                        keepAlive->stagingW = 0;
+                        keepAlive->stagingH = 0;
+                    }
+                }
+            }
+        };
+
+        static VOID CALLBACK runPipelineCleanup(PTP_CALLBACK_INSTANCE, PVOID context) {
+            const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+            auto uninit = qScopeGuard([hr] {
+                if (SUCCEEDED(hr))
+                    RoUninitialize();
+            });
+            std::unique_ptr<PipelineCleanup> task(static_cast<PipelineCleanup*>(context));
+            try {
+                task->run();
+            } catch (...) {
+            }
+        }
 
         void detachTokenCallback() {
             if (!token)
@@ -314,26 +365,32 @@ struct WindowCaptureWin::Impl {
             token->onClosed = {};
         }
 
-        void closePipeline() {
-            ComPtr<WGC::IDirect3D11CaptureFramePool> oldPool;
-            ComPtr<WGC::IGraphicsCaptureSession> oldSession;
-            EventRegistrationToken oldToken{};
+        PipelineHandles takePipelineLocked() {
+            PipelineHandles out;
+            out.session = std::move(captureSession);
+            out.pool = std::move(framePool);
+            out.token = std::exchange(frameArrivedToken, EventRegistrationToken{});
+            return out;
+        }
+
+        static void schedulePipelineClose(std::shared_ptr<Session> keepAlive, PipelineHandles handles) {
+            if (handles.empty() && !keepAlive)
+                return;
+            auto task = std::make_unique<PipelineCleanup>(PipelineCleanup{std::move(keepAlive), std::move(handles)});
+            if (TrySubmitThreadpoolCallback(runPipelineCleanup, task.get(), nullptr)) {
+                task.release();
+            } else {
+                task->run();
+            }
+        }
+
+        void closePipelineAsync() {
+            PipelineHandles handles;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
-                oldSession = std::move(captureSession);
-                oldPool = std::move(framePool);
-                oldToken = std::exchange(frameArrivedToken, EventRegistrationToken{});
+                handles = takePipelineLocked();
             }
-            if (oldPool && oldToken.value != 0)
-                oldPool->remove_FrameArrived(oldToken);
-            closeWinRt(oldSession.Get());
-            closeWinRt(oldPool.Get());
-            {
-                std::lock_guard<std::mutex> guard(d3dLock);
-                staging.Reset();
-                stagingW = 0;
-                stagingH = 0;
-            }
+            schedulePipelineClose(shared_from_this(), std::move(handles));
         }
 
         bool openPipeline() {
@@ -390,6 +447,7 @@ struct WindowCaptureWin::Impl {
                     captureSession = nextSession;
                     frameArrivedToken = nextToken;
                     poolSize = size;
+                    failures.reset();
                     attached = true;
                 }
             }
@@ -401,7 +459,7 @@ struct WindowCaptureWin::Impl {
             }
 
             if (FAILED(nextSession->StartCapture()) || token->closed.load()) {
-                closePipeline();
+                closePipelineAsync();
                 return false;
             }
             return true;
@@ -409,27 +467,33 @@ struct WindowCaptureWin::Impl {
 
         void publishError(QString message, bool closeNow = true) {
             std::function<void(QString)> cb;
+            PipelineHandles handles;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.exchange(true))
                     return;
                 paused.store(true);
+                failures.reset();
                 deliver = {};
                 cb = std::move(error);
+                if (closeNow)
+                    handles = takePipelineLocked();
                 ++activeCallbacks;
                 callbackThread = std::this_thread::get_id();
             }
-            auto finish = qScopeGuard([&] {
-                std::lock_guard<std::mutex> guard(stateLock);
-                if (--activeCallbacks == 0)
-                    callbackThread = {};
-                callbackDone.notify_all();
-            });
+            {
+                auto finish = qScopeGuard([&] {
+                    std::lock_guard<std::mutex> guard(stateLock);
+                    if (--activeCallbacks == 0)
+                        callbackThread = {};
+                    callbackDone.notify_all();
+                });
+                if (cb)
+                    cb(std::move(message));
+            }
             detachTokenCallback();
             if (closeNow)
-                closePipeline();
-            if (cb)
-                cb(std::move(message));
+                schedulePipelineClose(shared_from_this(), std::move(handles));
         }
 
         bool ensureStagingLocked(UINT width, UINT height) {
@@ -469,93 +533,136 @@ struct WindowCaptureWin::Impl {
 
             // Drain queued frames and keep only the newest one so slow CPUs never lag behind.
             ComPtr<WGC::IDirect3D11CaptureFrame> latest;
+            bool readError = false;
             for (;;) {
                 ComPtr<WGC::IDirect3D11CaptureFrame> next;
-                if (FAILED(pool->TryGetNextFrame(next.GetAddressOf())) || !next)
+                const HRESULT hr = pool->TryGetNextFrame(next.GetAddressOf());
+                if (FAILED(hr)) {
+                    if (hr == RO_E_CLOSED) {
+                        if (latest)
+                            closeWinRt(latest.Get());
+                        return;
+                    }
+                    readError = true;
+                    break;
+                }
+                if (!next)
                     break;
                 if (latest)
                     closeWinRt(latest.Get());
                 latest = std::move(next);
             }
-            if (!latest)
+            if (!latest && !readError)
                 return;
 
             ABI::Windows::Graphics::SizeInt32 contentSize{};
             QImage image;
             bool needRecreate = false;
             bool deviceFailed = false;
-            {
+            bool emptyContent = false;
+            if (latest) {
                 auto closeFrame = qScopeGuard([&] { closeWinRt(latest.Get()); });
-                if (FAILED(latest->get_ContentSize(&contentSize)) || contentSize.Width <= 0 ||
-                    contentSize.Height <= 0) {
-                    return;
-                }
-                ComPtr<WGD3D::IDirect3DSurface> surface;
-                if (FAILED(latest->get_Surface(surface.GetAddressOf())) || !surface)
-                    return;
-                ComPtr<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
-                if (FAILED(surface.As(&access)))
-                    return;
-                ComPtr<ID3D11Texture2D> texture;
-                if (FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf()))) || !texture)
-                    return;
-
-                D3D11_TEXTURE2D_DESC desc{};
-                texture->GetDesc(&desc);
-                if (!isBgraFormat(desc.Format))
-                    return;
-                const UINT copyW = std::min<UINT>(desc.Width, static_cast<UINT>(contentSize.Width));
-                const UINT copyH = std::min<UINT>(desc.Height, static_cast<UINT>(contentSize.Height));
-                if (copyW == 0 || copyH == 0 || copyW > 16384 || copyH > 16384)
-                    return;
-
-                std::lock_guard<std::mutex> guard(d3dLock);
-                if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
-                    deviceFailed = true;
-                } else if (ensureStagingLocked(copyW, copyH)) {
-                    const D3D11_BOX box{0, 0, 0, copyW, copyH, 1};
-                    d3dContext->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
-                    D3D11_MAPPED_SUBRESOURCE mapped{};
-                    if (SUCCEEDED(d3dContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                        auto unmap = qScopeGuard([&] { d3dContext->Unmap(staging.Get(), 0); });
-                        if (mapped.pData && mapped.RowPitch >= copyW * 4u) {
-                            QImage nextImage(static_cast<int>(copyW), static_cast<int>(copyH),
-                                             QImage::Format_RGB32);
-                            if (!nextImage.isNull()) {
-                                for (UINT y = 0; y < copyH; ++y) {
-                                    const auto* src = reinterpret_cast<const std::uint32_t*>(
-                                        static_cast<const std::uint8_t*>(mapped.pData) +
-                                        static_cast<std::size_t>(y) * mapped.RowPitch);
-                                    auto* dst = reinterpret_cast<std::uint32_t*>(nextImage.scanLine(int(y)));
-                                    for (UINT x = 0; x < copyW; ++x)
-                                        dst[x] = src[x] | 0xFF000000u;
+                if (FAILED(latest->get_ContentSize(&contentSize))) {
+                    readError = true;
+                } else if (contentSize.Width <= 0 || contentSize.Height <= 0) {
+                    emptyContent = true;
+                } else {
+                    ComPtr<WGD3D::IDirect3DSurface> surface;
+                    ComPtr<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+                    ComPtr<ID3D11Texture2D> texture;
+                    if (FAILED(latest->get_Surface(surface.GetAddressOf())) || !surface ||
+                        FAILED(surface.As(&access)) ||
+                        FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf()))) || !texture) {
+                        readError = true;
+                    } else {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        texture->GetDesc(&desc);
+                        const UINT copyW = std::min<UINT>(desc.Width, static_cast<UINT>(contentSize.Width));
+                        const UINT copyH = std::min<UINT>(desc.Height, static_cast<UINT>(contentSize.Height));
+                        if (!isBgraFormat(desc.Format) || copyW == 0 || copyH == 0 || copyW > 16384 ||
+                            copyH > 16384) {
+                            readError = true;
+                        } else {
+                            std::lock_guard<std::mutex> guard(d3dLock);
+                            if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                                deviceFailed = true;
+                            } else if (ensureStagingLocked(copyW, copyH)) {
+                                const D3D11_BOX box{0, 0, 0, copyW, copyH, 1};
+                                d3dContext->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0,
+                                                                  &box);
+                                D3D11_MAPPED_SUBRESOURCE mapped{};
+                                if (SUCCEEDED(d3dContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                                    auto unmap = qScopeGuard([&] { d3dContext->Unmap(staging.Get(), 0); });
+                                    if (mapped.pData && mapped.RowPitch >= copyW * 4u) {
+                                        QImage nextImage(static_cast<int>(copyW), static_cast<int>(copyH),
+                                                         QImage::Format_RGB32);
+                                        if (!nextImage.isNull()) {
+                                            for (UINT y = 0; y < copyH; ++y) {
+                                                const auto* src = reinterpret_cast<const std::uint32_t*>(
+                                                    static_cast<const std::uint8_t*>(mapped.pData) +
+                                                    static_cast<std::size_t>(y) * mapped.RowPitch);
+                                                auto* dst = reinterpret_cast<std::uint32_t*>(
+                                                    nextImage.scanLine(int(y)));
+                                                for (UINT x = 0; x < copyW; ++x)
+                                                    dst[x] = src[x] | 0xFF000000u;
+                                            }
+                                            nextImage.setColorSpace(QColorSpace::SRgb);
+                                            image = std::move(nextImage);
+                                        } else {
+                                            readError = true;
+                                        }
+                                    } else {
+                                        readError = true;
+                                    }
+                                } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                                    deviceFailed = true;
+                                } else {
+                                    readError = true;
                                 }
-                                nextImage.setColorSpace(QColorSpace::SRgb);
-                                image = std::move(nextImage);
+                            } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                                deviceFailed = true;
+                            } else {
+                                readError = true;
+                            }
+                            if (stopped.load() || paused.load()) {
+                                staging.Reset();
+                                stagingW = 0;
+                                stagingH = 0;
                             }
                         }
-                    } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
-                        deviceFailed = true;
                     }
-                } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
-                    deviceFailed = true;
                 }
             }
 
+            if (readError && !deviceFailed && d3dDevice->GetDeviceRemovedReason() != S_OK)
+                deviceFailed = true;
+
+            bool failureExpired = false;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.load() || paused.load() || token->closed.load() ||
                     framePool.Get() != pool.Get()) {
                     return;
                 }
-                if (!deviceFailed &&
-                    (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
-                    poolSize = contentSize;
-                    needRecreate = true;
+                if (emptyContent) {
+                    failures.reset();
+                    return;
+                }
+                if (!deviceFailed) {
+                    if (!image.isNull()) {
+                        failures.reset();
+                    } else if (readError) {
+                        failureExpired = failures.recordFailure(steadyMs());
+                    }
+                    if (contentSize.Width > 0 && contentSize.Height > 0 &&
+                        (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
+                        poolSize = contentSize;
+                        needRecreate = true;
+                    }
                 }
             }
 
-            if (deviceFailed) {
+            if (deviceFailed || failureExpired) {
                 publishError("Не удалось продолжить захват выбранного окна.", false);
                 return;
             }
@@ -656,13 +763,16 @@ void WindowCaptureWin::setPaused(bool paused) {
     if (!s)
         return;
     if (paused) {
+        Impl::Session::PipelineHandles handles;
         {
             std::lock_guard<std::mutex> guard(s->stateLock);
             if (s->stopped.load() || s->paused.load())
                 return;
             s->paused.store(true);
+            s->failures.reset();
+            handles = s->takePipelineLocked();
         }
-        s->closePipeline();
+        Impl::Session::schedulePipelineClose(s, std::move(handles));
         return;
     }
 
@@ -691,17 +801,20 @@ void WindowCaptureWin::stop() {
     if (!s)
         return;
     s->detachTokenCallback();
+    Impl::Session::PipelineHandles handles;
     {
         std::unique_lock<std::mutex> guard(s->stateLock);
         s->stopped.store(true);
         s->paused.store(true);
+        s->failures.reset();
         s->deliver = {};
         s->error = {};
+        handles = s->takePipelineLocked();
         const auto selfThread = std::this_thread::get_id();
         s->callbackDone.wait(guard, [&] {
             return s->activeCallbacks == 0 || s->callbackThread == selfThread;
         });
     }
-    s->closePipeline();
+    Impl::Session::schedulePipelineClose(std::move(s), std::move(handles));
 }
 } // namespace screen
