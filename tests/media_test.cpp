@@ -618,6 +618,14 @@ struct MediaTest {
         ASSERT_TRUE(cast->currentFrame(7000).isValid());
         ASSERT_TRUE(cast->currentFrame(11999).isValid());
         EXPECT_FALSE(cast->currentFrame(12000).isValid());
+
+        // Pausing the source clears cached Qt window frames so a future viewer
+        // never receives stale pre-pause imagery if the source later fails.
+        cast->sink->setVideoFrame(QVideoFrame(recovered));
+        ASSERT_TRUE(cast->currentFrame(13000).isValid());
+        cast->pauseSource(true);
+        cast->sink->setVideoFrame(QVideoFrame{});
+        EXPECT_FALSE(cast->currentFrame(14000).isValid());
         m.stop();
     }
 

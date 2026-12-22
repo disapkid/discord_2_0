@@ -4,8 +4,6 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
     if (native || nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
-        if (nativeWindow && !windowFailed.load() && !pendingWindowFrame.isNull())
-            latest = std::exchange(pendingWindowFrame, {});
         return {{}, latest};
     }
 #endif
@@ -40,9 +38,11 @@ void Broadcast::pauseSource(bool paused) {
             pendingWindowFrame = {};
         }
     }
-#else
-    Q_UNUSED(paused)
 #endif
+    if (paused && qtWindowCapture) {
+        lastWindowFrame = {};
+        qtWindowInvalid.reset();
+    }
 }
 
 std::shared_ptr<Broadcast> Media::Impl::prepare(int kind) {

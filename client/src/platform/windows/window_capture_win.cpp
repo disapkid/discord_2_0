@@ -214,7 +214,7 @@ WindowDestroyTrackerWin::WindowDestroyTrackerWin() : d(std::make_unique<Impl>())
 WindowDestroyTrackerWin::~WindowDestroyTrackerWin() = default;
 
 bool WindowDestroyTrackerWin::wasDestroyed(quintptr windowId) const {
-    return d && d->destroyed.contains(windowId);
+    return !d || !d->hook || d->destroyed.contains(windowId);
 }
 
 struct WindowCaptureWin::Impl {
