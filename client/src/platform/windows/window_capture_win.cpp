@@ -9,6 +9,7 @@
 
 #include <QColorSpace>
 #include <QScopeGuard>
+#include <QTimer>
 #include <qt_windows.h>
 #include <roapi.h>
 #include <wrl/client.h>
@@ -47,6 +48,7 @@ using Microsoft::WRL::Make;
 using Microsoft::WRL::RuntimeClass;
 using Microsoft::WRL::RuntimeClassFlags;
 using Microsoft::WRL::ClassicCom;
+using Microsoft::WRL::Wrappers::HString;
 using Microsoft::WRL::Wrappers::HStringReference;
 
 namespace WGC = ABI::Windows::Graphics::Capture;
@@ -265,7 +267,18 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     if (!handler || FAILED(item->add_Closed(handler.Get(), &token->closedToken)))
         return TRUE;
 
-    ctx->list->append({reinterpret_cast<quintptr>(hwnd), title, std::move(token)});
+    // Read the display name from the bound GraphicsCaptureItem itself and reject
+    // any entry whose bound item does not match the validated window title.
+    HString displayName;
+    if (FAILED(item->get_DisplayName(displayName.GetAddressOf())))
+        return TRUE;
+    UINT32 displayLen = 0;
+    const wchar_t* rawDisplay = displayName.GetRawBuffer(&displayLen);
+    const QString itemTitle = QString::fromWCharArray(rawDisplay, static_cast<int>(displayLen)).trimmed();
+    if (itemTitle.isEmpty() || itemTitle != title || token->closed.load())
+        return TRUE;
+
+    ctx->list->append({reinterpret_cast<quintptr>(hwnd), itemTitle, std::move(token)});
     return TRUE;
 }
 } // namespace
@@ -465,11 +478,14 @@ struct WindowCaptureWin::Impl {
             return true;
         }
 
-        void publishError(QString message, bool closeNow = true) {
+        void publishError(QString message, bool closeNow = true,
+                          WGC::IDirect3D11CaptureFramePool* expectedPool = nullptr) {
             std::function<void(QString)> cb;
             PipelineHandles handles;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
+                if (expectedPool && (paused.load() || framePool.Get() != expectedPool))
+                    return;
                 if (stopped.exchange(true))
                     return;
                 paused.store(true);
@@ -663,21 +679,14 @@ struct WindowCaptureWin::Impl {
             }
 
             if (deviceFailed || failureExpired) {
-                publishError("Не удалось продолжить захват выбранного окна.", false);
+                publishError("Не удалось продолжить захват выбранного окна.", false, pool.Get());
                 return;
             }
             if (needRecreate) {
                 const HRESULT hr = pool->Recreate(
                     winrtDevice.Get(), WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, contentSize);
                 if (FAILED(hr)) {
-                    bool stillCurrent = false;
-                    {
-                        std::lock_guard<std::mutex> guard(stateLock);
-                        stillCurrent = !stopped.load() && !paused.load() && !token->closed.load() &&
-                                       framePool.Get() == pool.Get();
-                    }
-                    if (stillCurrent)
-                        publishError("Не удалось продолжить захват выбранного окна.", false);
+                    publishError("Не удалось продолжить захват выбранного окна.", false, pool.Get());
                     return;
                 }
             }
@@ -693,6 +702,29 @@ struct WindowCaptureWin::Impl {
     };
 
     std::shared_ptr<Session> session;
+    QTimer failureWatch;
+
+    Impl() {
+        failureWatch.setInterval(500);
+        QObject::connect(&failureWatch, &QTimer::timeout, [this] {
+            auto s = session;
+            if (!s)
+                return;
+            ComPtr<WGC::IDirect3D11CaptureFramePool> expiredPool;
+            {
+                std::lock_guard<std::mutex> guard(s->stateLock);
+                if (s->stopped.load() || s->paused.load() || !s->framePool)
+                    return;
+                if (s->failures.expired(steadyMs()))
+                    expiredPool = s->framePool;
+            }
+            if (expiredPool) {
+                s->publishError("Не удалось продолжить захват выбранного окна.", true, expiredPool.Get());
+                if (session == s && s->stopped.load())
+                    failureWatch.stop();
+            }
+        });
+    }
 };
 
 WindowCaptureWin::WindowCaptureWin() : d(std::make_unique<Impl>()) {}
@@ -755,7 +787,9 @@ void WindowCaptureWin::start(WindowHandle handle, std::function<void(QImage)> fr
         next->publishError(wasClosed ? "Выбранное окно закрыто. Выберите источник снова."
                                      : "Не удалось открыть выбранное окно.");
         stop();
+        return;
     }
+    d->failureWatch.start();
 }
 
 void WindowCaptureWin::setPaused(bool paused) {
@@ -763,6 +797,7 @@ void WindowCaptureWin::setPaused(bool paused) {
     if (!s)
         return;
     if (paused) {
+        d->failureWatch.stop();
         Impl::Session::PipelineHandles handles;
         {
             std::lock_guard<std::mutex> guard(s->stateLock);
@@ -793,10 +828,13 @@ void WindowCaptureWin::setPaused(bool paused) {
     if (!s->openPipeline()) {
         s->publishError(s->token->closed.load() ? "Выбранное окно закрыто."
                                                 : "Не удалось продолжить захват выбранного окна.");
+        return;
     }
+    d->failureWatch.start();
 }
 
 void WindowCaptureWin::stop() {
+    d->failureWatch.stop();
     auto s = std::exchange(d->session, nullptr);
     if (!s)
         return;

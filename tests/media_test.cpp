@@ -672,7 +672,7 @@ struct MediaTest {
             }
         };
 
-        auto waitForNativeWindow = [&](HWND target) {
+        auto waitForNativeWindow = [&](HWND target, const QString& expectedTitle) {
             std::shared_ptr<void> found;
             QElapsedTimer timer;
             timer.start();
@@ -680,6 +680,7 @@ struct MediaTest {
                 pumpEvents();
                 for (const auto& entry : Media::nativeWindows()) {
                     if (entry.id == reinterpret_cast<quintptr>(target)) {
+                        EXPECT_EQ(entry.title, expectedTitle);
                         found = entry.handle;
                         break;
                     }
@@ -692,7 +693,7 @@ struct MediaTest {
 
         HWND hwnd1 = createColoredWindow(L"Krug Native Capture Test", RGB(30, 200, 70));
         ASSERT_TRUE(hwnd1 != nullptr);
-        auto handle1 = waitForNativeWindow(hwnd1);
+        auto handle1 = waitForNativeWindow(hwnd1, "Krug Native Capture Test");
         ASSERT_TRUE(handle1 != nullptr);
 
         Media m;
@@ -826,7 +827,7 @@ struct MediaTest {
         // closed without emitting any frames.
         HWND hwnd3 = createColoredWindow(L"Krug Closed Before Confirm", RGB(200, 180, 30));
         ASSERT_TRUE(hwnd3 != nullptr);
-        auto handle3 = waitForNativeWindow(hwnd3);
+        auto handle3 = waitForNativeWindow(hwnd3, "Krug Closed Before Confirm");
         ASSERT_TRUE(handle3 != nullptr);
         DestroyWindow(hwnd3);
         HWND hwnd4 = createColoredWindow(L"Krug Replacement Before Confirm", RGB(220, 20, 20));
@@ -1526,10 +1527,14 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     screen::picker::FailureBudget budget;
     budget.limitMs = 5000;
 
+    EXPECT_FALSE(budget.expired(10000));
     EXPECT_FALSE(budget.recordFailure(1000));
+    EXPECT_FALSE(budget.expired(5999));
+    EXPECT_TRUE(budget.expired(6000));
     EXPECT_FALSE(budget.recordFailure(4500));
     // Recovery or minimizing the window clears the failure streak.
     budget.reset();
+    EXPECT_FALSE(budget.expired(20000));
     EXPECT_FALSE(budget.recordFailure(5000));
     EXPECT_FALSE(budget.recordFailure(9999));
     EXPECT_TRUE(budget.recordFailure(10000));

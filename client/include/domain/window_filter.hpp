@@ -133,6 +133,10 @@ struct FailureBudget {
 
     void reset() { sinceMs = -1; }
 
+    bool expired(std::int64_t nowMs) const {
+        return sinceMs >= 0 && nowMs - sinceMs >= limitMs;
+    }
+
     bool recordFailure(std::int64_t nowMs) {
         if (sinceMs < 0)
             sinceMs = nowMs;

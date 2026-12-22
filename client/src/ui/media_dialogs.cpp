@@ -1,12 +1,10 @@
 #include "ui/detail/window.hpp"
 #include "ui/detail/source_picker.hpp"
-#include "domain/window_filter.hpp"
 #include "video/screen_encoder.hpp"
 #include <QMediaDevices>
 #include <QCameraDevice>
 #include <QAudioDevice>
 #include <QWindowCapture>
-#include <string_view>
 namespace ui {
 
 QComboBox* profilePicker(int selected) {
@@ -190,9 +188,7 @@ void Window::pickSource(int profile) {
         if (!window.isValid())
             continue;
         const QString title = window.description().trimmed();
-        const QByteArray utf8 = title.toUtf8();
-        if (!screen::picker::isCapturableTitle(
-                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size()))))
+        if (title.isEmpty())
             continue;
         windows.append({title, {}, window});
     }

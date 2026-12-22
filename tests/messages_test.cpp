@@ -385,4 +385,15 @@ TEST(SourcePicker, ClearingSelectionDisablesConfirmAndBlocksAccept) {
     QCoreApplication::processEvents();
     EXPECT_FALSE(emptyChoice.accepted);
     EXPECT_EQ(emptyChoice.index, -1);
+
+    // Non-Windows platforms pass through non-empty window titles without Windows-specific exclusions.
+    const QStringList literalTitles{"Program Manager", "Window 0x1234"};
+    auto* literalDialog = ui::buildSourceDialog(nullptr, screens, literalTitles, 1, {});
+    auto* literalList = literalDialog->findChild<QListWidget*>("windowList");
+    ASSERT_TRUE(literalList);
+    ASSERT_EQ(literalList->count(), 2);
+    EXPECT_EQ(literalList->item(0)->text(), "Program Manager");
+    EXPECT_EQ(literalList->item(1)->text(), "Window 0x1234");
+    literalDialog->reject();
+    QCoreApplication::processEvents();
 }
