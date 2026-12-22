@@ -407,7 +407,7 @@ struct WindowCaptureWin::Impl {
             return true;
         }
 
-        void publishError(QString message) {
+        void publishError(QString message, bool closeNow = true) {
             std::function<void(QString)> cb;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
@@ -426,7 +426,8 @@ struct WindowCaptureWin::Impl {
                 callbackDone.notify_all();
             });
             detachTokenCallback();
-            closePipeline();
+            if (closeNow)
+                closePipeline();
             if (cb)
                 cb(std::move(message));
         }
@@ -555,7 +556,7 @@ struct WindowCaptureWin::Impl {
             }
 
             if (deviceFailed) {
-                publishError("Не удалось продолжить захват выбранного окна.");
+                publishError("Не удалось продолжить захват выбранного окна.", false);
                 return;
             }
             if (needRecreate) {
@@ -569,7 +570,7 @@ struct WindowCaptureWin::Impl {
                                        framePool.Get() == pool.Get();
                     }
                     if (stillCurrent)
-                        publishError("Не удалось продолжить захват выбранного окна.");
+                        publishError("Не удалось продолжить захват выбранного окна.", false);
                     return;
                 }
             }

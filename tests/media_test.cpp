@@ -811,13 +811,30 @@ struct MediaTest {
         EXPECT_FALSE(errMsg.isEmpty());
         EXPECT_EQ(framesReceived, framesBeforeClose);
 
-        // 4. Selecting a handle whose window was already destroyed before confirmation
-        // must fail closed without capturing the replacement window.
+        // 4. Selecting a freshly enumerated handle whose window was destroyed before
+        // confirmation (while a same-class/same-thread replacement exists) must fail
+        // closed without emitting any frames.
+        HWND hwnd3 = createColoredWindow(L"Krug Closed Before Confirm", RGB(200, 180, 30));
+        ASSERT_TRUE(hwnd3 != nullptr);
+        pumpEvents();
+        std::shared_ptr<void> handle3;
+        for (const auto& entry : Media::nativeWindows()) {
+            if (entry.id == reinterpret_cast<quintptr>(hwnd3)) {
+                handle3 = entry.handle;
+                break;
+            }
+        }
+        ASSERT_TRUE(handle3 != nullptr);
+        DestroyWindow(hwnd3);
+        HWND hwnd4 = createColoredWindow(L"Krug Replacement Before Confirm", RGB(220, 20, 20));
+        ASSERT_TRUE(hwnd4 != nullptr);
+        pumpEvents();
+
         stopped = false;
         errMsg.clear();
         auto cast2 = m.d->prepare(screenKind);
         ASSERT_TRUE(cast2 != nullptr);
-        m.selectWindow(handle1, screen::FullHD60);
+        m.selectWindow(handle3, screen::FullHD60);
         wait.restart();
         while (!stopped && wait.elapsed() < 3000) {
             pumpEvents();
@@ -828,6 +845,7 @@ struct MediaTest {
         EXPECT_FALSE(errMsg.isEmpty());
         EXPECT_EQ(framesReceived, framesBeforeClose);
 
+        DestroyWindow(hwnd4);
         DestroyWindow(hwnd2);
         m.stop();
         UnregisterClassW(clsName, wc.hInstance);
