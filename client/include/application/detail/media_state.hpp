@@ -1,6 +1,7 @@
 #pragma once
 #include "application/media.hpp"
 #include "application/voice_processing.hpp"
+#include "domain/window_filter.hpp"
 #include "audio/desktop_audio.hpp"
 #include "audio/noise_filter.hpp"
 #include "audio/resampler.hpp"
@@ -115,8 +116,6 @@ struct Broadcast {
     std::unique_ptr<screen::WindowCaptureWin> nativeWindow;
     std::mutex frameLock;
     QImage latest;
-    QImage pendingWindowFrame;
-    std::atomic_bool windowFailed{false};
 #endif
     QVideoFrame lastWindowFrame;
     screen::picker::FailureBudget qtWindowInvalid;
@@ -246,8 +245,7 @@ struct Media::Impl {
 
     void openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* display);
 #ifdef Q_OS_WIN
-    void openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId,
-                    const screen::picker::WindowIdentity& identity);
+    void openWindow(const std::shared_ptr<Broadcast>& cast, screen::WindowHandle handle);
 #endif
 
     void openCamera(const std::shared_ptr<Broadcast>& cast);

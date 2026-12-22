@@ -634,7 +634,8 @@ struct MediaTest {
         if (msg == WM_PAINT) {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
-            HBRUSH brush = CreateSolidBrush(RGB(30, 200, 70));
+            const auto color = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            HBRUSH brush = CreateSolidBrush(color);
             FillRect(dc, &ps.rcPaint, brush);
             DeleteObject(brush);
             EndPaint(hwnd, &ps);
@@ -651,22 +652,38 @@ struct MediaTest {
         wc.lpszClassName = clsName;
         RegisterClassW(&wc);
 
-        HWND hwnd = CreateWindowExW(0, clsName, L"Krug Native Capture Test", WS_OVERLAPPEDWINDOW, 40, 40,
-                                    240, 160, nullptr, nullptr, wc.hInstance, nullptr);
-        ASSERT_TRUE(hwnd != nullptr);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        UpdateWindow(hwnd);
+        auto createColoredWindow = [&](const wchar_t* title, COLORREF color) {
+            HWND w = CreateWindowExW(0, clsName, title, WS_OVERLAPPEDWINDOW, 40, 40, 240, 160, nullptr,
+                                     nullptr, wc.hInstance, nullptr);
+            if (w) {
+                SetWindowLongPtrW(w, GWLP_USERDATA, static_cast<LONG_PTR>(color));
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                UpdateWindow(w);
+            }
+            return w;
+        };
 
-        auto snapshot = Media::nativeWindows();
-        screen::picker::WindowIdentity foundIdentity;
-        for (const auto& entry : snapshot.windows) {
-            if (entry.id == reinterpret_cast<quintptr>(hwnd)) {
-                foundIdentity = entry.identity;
+        auto pumpEvents = [] {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        HWND hwnd1 = createColoredWindow(L"Krug Native Capture Test", RGB(30, 200, 70));
+        ASSERT_TRUE(hwnd1 != nullptr);
+        pumpEvents();
+
+        std::shared_ptr<void> handle1;
+        for (const auto& entry : Media::nativeWindows()) {
+            if (entry.id == reinterpret_cast<quintptr>(hwnd1)) {
+                handle1 = entry.handle;
                 break;
             }
         }
-        ASSERT_TRUE(foundIdentity.valid());
-        ASSERT_TRUE(snapshot.wasDestroyed && !snapshot.wasDestroyed(reinterpret_cast<quintptr>(hwnd)));
+        ASSERT_TRUE(handle1 != nullptr);
 
         Media m;
         m.setRtc(true);
@@ -674,6 +691,7 @@ struct MediaTest {
         bool announced = false, stopped = false;
         QString errMsg;
         QImage received;
+        int framesReceived = 0;
         QObject::connect(&m, &Media::videoState, [&](int kind, bool active) {
             if (kind == screenKind) {
                 if (active)
@@ -684,51 +702,133 @@ struct MediaTest {
         });
         QObject::connect(&m, &Media::error, [&](const QString& msg) { errMsg = msg; });
         QObject::connect(&m, &Media::rtcVideoOut, [&](int kind, const QImage& img) {
-            if (kind == screenKind && !img.isNull())
+            if (kind == screenKind && !img.isNull()) {
                 received = img;
+                ++framesReceived;
+            }
         });
 
         auto cast = m.d->prepare(screenKind);
         ASSERT_TRUE(cast != nullptr);
-        m.selectWindow(reinterpret_cast<quintptr>(hwnd), foundIdentity, screen::FullHD60);
-
-        auto pumpEvents = [&] {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-            MSG msg{};
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        };
+        m.selectWindow(handle1, screen::FullHD60);
 
         QElapsedTimer wait;
         wait.start();
-        while (!announced && wait.elapsed() < 4000) {
+        while (!announced && wait.elapsed() < 5000) {
             pumpEvents();
             if (cast->sink && !cast->busy)
                 m.d->capture(screenKind, cast, m.d->clock.elapsed());
         }
         ASSERT_TRUE(announced);
 
+        // 1. Live capture delivers the green window surface.
         m.setScreenPeers(true, true, true, true, true, false);
         wait.restart();
-        while (received.isNull() && wait.elapsed() < 4000) {
+        while (received.isNull() && wait.elapsed() < 5000) {
             pumpEvents();
             if (cast->sink && !cast->busy)
                 m.d->capture(screenKind, cast, m.d->clock.elapsed());
         }
         ASSERT_FALSE(received.isNull());
-        EXPECT_GT(qGreen(received.pixel(received.width() / 2, received.height() / 2)), 140);
+        const QRgb greenPx = received.pixel(received.width() / 2, received.height() / 2);
+        EXPECT_GT(qGreen(greenPx), 140);
+        EXPECT_LT(qRed(greenPx), 90);
 
-        // Destroying the captured window must trigger EVENT_OBJECT_DESTROY, mark the
-        // picker tracker, and terminate the broadcast cleanly.
-        DestroyWindow(hwnd);
+        // 2. Legitimate solid-black content must be delivered, not suppressed.
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(0, 0, 0)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        const int beforeBlack = framesReceived;
+        bool gotBlack = false;
         wait.restart();
-        while (!stopped && wait.elapsed() < 4000)
+        while (!gotBlack && wait.elapsed() < 5000) {
             pumpEvents();
-        EXPECT_TRUE(snapshot.wasDestroyed(reinterpret_cast<quintptr>(hwnd)));
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            if (framesReceived > beforeBlack && !received.isNull()) {
+                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                if (qRed(px) < 20 && qGreen(px) < 20 && qBlue(px) < 20)
+                    gotBlack = true;
+            }
+        }
+        EXPECT_TRUE(gotBlack);
+
+        // 2b. Resizing while toggling pause/resume must not fail the active capture
+        // with RO_E_CLOSED from a superseded frame pool.
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(40, 120, 220)));
+        for (int i = 0; i < 3; ++i) {
+            SetWindowPos(hwnd1, nullptr, 0, 0, 260 + i * 24, 170 + i * 16,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd1, nullptr, TRUE);
+            UpdateWindow(hwnd1);
+            m.setScreenPeers(true, true, false, true, false, false);
+            m.setScreenPeers(true, true, true, true, true, false);
+            pumpEvents();
+        }
+        const int beforeResized = framesReceived;
+        bool gotBlue = false;
+        wait.restart();
+        while (!gotBlue && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            if (framesReceived > beforeResized && !received.isNull()) {
+                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                if (qBlue(px) > 150 && qRed(px) < 100)
+                    gotBlue = true;
+            }
+        }
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+        EXPECT_TRUE(gotBlue);
+
+        // 3. Pausing clears cached frames; closing hwnd1 and immediately creating a
+        // same-class/same-thread replacement window must stop the stream without
+        // emitting stale pre-pause imagery or frames from the replacement window.
+        m.setScreenPeers(true, true, false, true, false, false);
+        {
+            std::lock_guard<std::mutex> lock(cast->frameLock);
+            EXPECT_TRUE(cast->latest.isNull());
+        }
+        const int framesBeforeClose = framesReceived;
+        DestroyWindow(hwnd1);
+        HWND hwnd2 = createColoredWindow(L"Krug Replacement Window", RGB(220, 20, 20));
+        ASSERT_TRUE(hwnd2 != nullptr);
+
+        wait.restart();
+        while (!stopped && wait.elapsed() < 1500)
+            pumpEvents();
+        if (!stopped) {
+            m.setScreenPeers(true, true, true, true, true, false);
+            wait.restart();
+            while (!stopped && wait.elapsed() < 3000) {
+                pumpEvents();
+                if (cast->sink && !cast->busy)
+                    m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            }
+        }
         EXPECT_TRUE(stopped);
         EXPECT_FALSE(errMsg.isEmpty());
+        EXPECT_EQ(framesReceived, framesBeforeClose);
+
+        // 4. Selecting a handle whose window was already destroyed before confirmation
+        // must fail closed without capturing the replacement window.
+        stopped = false;
+        errMsg.clear();
+        auto cast2 = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast2 != nullptr);
+        m.selectWindow(handle1, screen::FullHD60);
+        wait.restart();
+        while (!stopped && wait.elapsed() < 3000) {
+            pumpEvents();
+            if (cast2->sink && !cast2->busy)
+                m.d->capture(screenKind, cast2, m.d->clock.elapsed());
+        }
+        EXPECT_TRUE(stopped);
+        EXPECT_FALSE(errMsg.isEmpty());
+        EXPECT_EQ(framesReceived, framesBeforeClose);
+
+        DestroyWindow(hwnd2);
         m.stop();
         UnregisterClassW(clsName, wc.hInstance);
     }
@@ -1396,44 +1496,7 @@ TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
 }
 
 TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {
-    using screen::picker::hasNonBlackRgb;
-    using screen::picker::shouldHoldPreviousFrame;
-
-    std::array<std::uint32_t, 16> blackPixels{};
-    blackPixels.fill(0xFF000000u); // opaque black (alpha set, RGB == 0)
-    EXPECT_FALSE(hasNonBlackRgb(blackPixels.data(), 4, 0, 0, 4, 4));
-
-    auto mixed = blackPixels;
-    mixed[0] = 0xFF102030u; // outside crop [1..3, 1..3]
-    EXPECT_FALSE(hasNonBlackRgb(mixed.data(), 4, 1, 1, 2, 2));
-    mixed[5] = 0x00010000u; // inside crop [1..3, 1..3]
-    EXPECT_TRUE(hasNonBlackRgb(mixed.data(), 4, 1, 1, 2, 2));
-
-    EXPECT_TRUE(shouldHoldPreviousFrame(true, true, false, false));
-    EXPECT_TRUE(shouldHoldPreviousFrame(true, true, true, true));
-    EXPECT_FALSE(shouldHoldPreviousFrame(true, true, true, false));
-    EXPECT_FALSE(shouldHoldPreviousFrame(true, false, false, false));
-    EXPECT_FALSE(shouldHoldPreviousFrame(false, true, false, false));
-
     MediaTest::qtWindowRetainsLastValidFrame();
-}
-
-TEST(MediaPipeline, WindowIdentityDetectsHwndReuse) {
-    using screen::picker::WindowIdentity;
-
-    const WindowIdentity original{1001, 2002, 999000, "Chrome_WidgetWin_1"};
-    ASSERT_TRUE(original.valid());
-    EXPECT_TRUE(original.matches({1001, 2002, 999000, "chrome_widgetwin_1"}));
-    // Elevated window fallback where creation time cannot be queried.
-    EXPECT_TRUE(original.matches({1001, 2002, 0, "Chrome_WidgetWin_1"}));
-
-    // Reused HWND in another process, thread, class, or restarted PID must be rejected.
-    EXPECT_FALSE(original.matches({1002, 2002, 999000, "Chrome_WidgetWin_1"}));
-    EXPECT_FALSE(original.matches({1001, 2003, 999000, "Chrome_WidgetWin_1"}));
-    EXPECT_FALSE(original.matches({1001, 2002, 999001, "Chrome_WidgetWin_1"}));
-    EXPECT_FALSE(original.matches({1001, 2002, 999000, "Notepad"}));
-    EXPECT_FALSE(original.matches({0, 2002, 999000, "Chrome_WidgetWin_1"}));
-    EXPECT_FALSE(WindowIdentity{}.matches(original));
 }
 
 TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
@@ -1447,14 +1510,6 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_FALSE(budget.recordFailure(5000));
     EXPECT_FALSE(budget.recordFailure(9999));
     EXPECT_TRUE(budget.recordFailure(10000));
-}
-
-TEST(MediaPipeline, HangWatchdogDetectsStalledCaptureOnlyWhenActive) {
-    using screen::picker::isCaptureHung;
-    EXPECT_FALSE(isCaptureHung(0, 10000, false));
-    EXPECT_FALSE(isCaptureHung(1000, 5999, false));
-    EXPECT_TRUE(isCaptureHung(1000, 6000, false));
-    EXPECT_FALSE(isCaptureHung(1000, 10000, true));
 }
 
 #ifdef Q_OS_WIN

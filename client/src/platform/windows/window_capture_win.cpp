@@ -1,37 +1,121 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include "platform/windows/window_capture_win.hpp"
+#include "domain/window_filter.hpp"
 
 #include <QColorSpace>
-#include <QHash>
-#include <QSet>
-#include <QTimer>
+#include <QScopeGuard>
 #include <qt_windows.h>
+#include <roapi.h>
+#include <wrl/client.h>
+#include <wrl/implements.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi1_2.h>
 #include <dwmapi.h>
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.h>
+#include <windows.graphics.directx.direct3d11.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <windows.system.h>
+#include <dispatcherqueue.h>
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#include <cstring>
+#include <iterator>
 #include <mutex>
-#include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace screen {
 namespace {
-using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
-using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
-constexpr auto interval = std::chrono::nanoseconds(1000000000 / 60);
-constexpr UINT renderFullContent = 0x00000002u; // PW_RENDERFULLCONTENT
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::FtmBase;
+using Microsoft::WRL::Make;
+using Microsoft::WRL::RuntimeClass;
+using Microsoft::WRL::RuntimeClassFlags;
+using Microsoft::WRL::ClassicCom;
+using Microsoft::WRL::Wrappers::HStringReference;
 
-std::int64_t steadyMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+namespace WGC = ABI::Windows::Graphics::Capture;
+namespace WGD = ABI::Windows::Graphics::DirectX;
+namespace WGD3D = ABI::Windows::Graphics::DirectX::Direct3D11;
+namespace WF = ABI::Windows::Foundation;
+
+using ItemClosedHandler = WF::ITypedEventHandler<WGC::GraphicsCaptureItem*, IInspectable*>;
+using FrameArrivedHandler = WF::ITypedEventHandler<WGC::Direct3D11CaptureFramePool*, IInspectable*>;
+
+template <typename HandlerInterface, typename Sender, typename Args>
+class AgileTypedHandler final
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>, HandlerInterface, FtmBase> {
+  public:
+    explicit AgileTypedHandler(std::function<void()> fn) : fn_(std::move(fn)) {}
+
+    HRESULT STDMETHODCALLTYPE Invoke(Sender*, Args*) override {
+        try {
+            if (fn_)
+                fn_();
+        } catch (...) {
+        }
+        return S_OK;
+    }
+
+  private:
+    std::function<void()> fn_;
+};
+
+struct WinRtThreadGuard {
+    bool initialized = false;
+    bool ok = false;
+
+    WinRtThreadGuard() {
+        const HRESULT hr = RoInitialize(RO_INIT_SINGLETHREADED);
+        if (SUCCEEDED(hr)) {
+            initialized = true;
+            ok = true;
+        } else if (hr == RPC_E_CHANGED_MODE) {
+            ok = true;
+        }
+    }
+
+    ~WinRtThreadGuard() {
+        if (initialized)
+            RoUninitialize();
+    }
+};
+
+bool ensureWinRt() {
+    static thread_local WinRtThreadGuard guard;
+    return guard.ok;
+}
+
+void ensureDispatcherQueue() {
+    static thread_local ComPtr<ABI::Windows::System::IDispatcherQueueController> controller;
+    if (controller)
+        return;
+    DispatcherQueueOptions options{sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE};
+    // Attach a WinRT DispatcherQueue to the current thread's Win32 message loop so
+    // GraphicsCaptureItem::Closed delivers reliably even before capture starts.
+    CreateDispatcherQueueController(options, controller.GetAddressOf());
+}
+
+template <typename T> void closeWinRt(T* obj) {
+    if (!obj)
+        return;
+    ComPtr<WF::IClosable> closable;
+    if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(closable.GetAddressOf()))))
+        closable->Close();
 }
 
 bool windowCloaked(HWND hwnd) {
@@ -39,28 +123,82 @@ bool windowCloaked(HWND hwnd) {
     return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
 }
 
-picker::WindowIdentity readWindowIdentity(HWND hwnd) {
-    DWORD pid = 0;
-    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
-    if (!pid || !tid)
-        return {};
-    wchar_t classBuf[256]{};
-    const int classLen = GetClassNameW(hwnd, classBuf, 256);
-    const QByteArray classUtf8 = QString::fromWCharArray(classBuf, classLen).toUtf8();
-    std::uint64_t createTime = 0;
-    if (Handle proc{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle}) {
-        FILETIME created{}, exited{}, kernel{}, user{};
-        if (GetProcessTimes(proc.get(), &created, &exited, &kernel, &user))
-            createTime = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+HRESULT createD3D11Device(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
+    constexpr UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    constexpr D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                                   static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                   device.GetAddressOf(), nullptr, context.GetAddressOf());
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels,
+                               static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                               device.GetAddressOf(), nullptr, context.GetAddressOf());
     }
-    return {pid, tid, createTime,
-            std::string(classUtf8.constData(), static_cast<std::size_t>(classUtf8.size()))};
+    if (SUCCEEDED(hr)) {
+        ComPtr<ID3D11Multithread> multithread;
+        if (SUCCEEDED(device.As(&multithread)))
+            multithread->SetMultithreadProtected(TRUE);
+    }
+    return hr;
 }
 
+HRESULT wrapDirect3DDevice(ID3D11Device* d3dDevice, ComPtr<WGD3D::IDirect3DDevice>& outDevice) {
+    ComPtr<IDXGIDevice> dxgiDevice;
+    HRESULT hr = d3dDevice->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()));
+    if (FAILED(hr))
+        return hr;
+    ComPtr<IInspectable> inspectable;
+    hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectable.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    return inspectable.As(&outDevice);
+}
+
+bool isBgraFormat(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+} // namespace
+
+struct WindowToken {
+    ComPtr<WGC::IGraphicsCaptureItem> item;
+    EventRegistrationToken closedToken{};
+    std::atomic_bool closed{false};
+    std::mutex lock;
+    std::function<void()> onClosed;
+
+    ~WindowToken() {
+        if (item && closedToken.value != 0)
+            item->remove_Closed(closedToken);
+    }
+
+    void notifyClosed() {
+        closed.store(true);
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            cb = std::move(onClosed);
+        }
+        if (cb)
+            cb();
+    }
+};
+
+namespace {
+struct EnumContext {
+    QList<WindowEntry>* list = nullptr;
+    IGraphicsCaptureItemInterop* interop = nullptr;
+};
+
 BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
-    auto* list = reinterpret_cast<QList<WindowEntry>*>(lParam);
-    if (!list || !IsWindowVisible(hwnd))
+    auto* ctx = reinterpret_cast<EnumContext*>(lParam);
+    if (!ctx || !ctx->list || !ctx->interop || !IsWindowVisible(hwnd))
         return TRUE;
+
     const int titleLen = GetWindowTextLengthW(hwnd);
     if (titleLen <= 0)
         return TRUE;
@@ -70,11 +208,11 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     if (title.isEmpty())
         return TRUE;
 
-    const auto identity = readWindowIdentity(hwnd);
-    if (!identity.valid())
-        return TRUE;
-
+    wchar_t classBuf[256]{};
+    const int classLen = GetClassNameW(hwnd, classBuf, 256);
+    const QByteArray classUtf8 = QString::fromWCharArray(classBuf, classLen).toUtf8();
     const QByteArray titleUtf8 = title.toUtf8();
+
     const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
     const bool iconic = IsIconic(hwnd) != FALSE;
@@ -87,7 +225,7 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
 
     picker::WindowCandidate candidate;
     candidate.title = std::string_view(titleUtf8.constData(), static_cast<std::size_t>(titleUtf8.size()));
-    candidate.className = identity.className;
+    candidate.className = std::string_view(classUtf8.constData(), static_cast<std::size_t>(classUtf8.size()));
     candidate.visible = true;
     candidate.cloaked = windowCloaked(hwnd);
     candidate.shell = hwnd == GetShellWindow() || hwnd == GetDesktopWindow();
@@ -100,441 +238,415 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     candidate.width = int(rc.right - rc.left);
     candidate.height = int(rc.bottom - rc.top);
 
-    if (picker::isDesktopWindow(candidate))
-        list->append({reinterpret_cast<quintptr>(hwnd), title, identity});
+    if (!picker::isDesktopWindow(candidate))
+        return TRUE;
+
+    // Bind directly to this specific DWM window instance during enumeration.
+    // Fail closed if Windows cannot create or track the GraphicsCaptureItem.
+    ComPtr<WGC::IGraphicsCaptureItem> item;
+    if (FAILED(ctx->interop->CreateForWindow(hwnd, IID_PPV_ARGS(item.GetAddressOf()))) || !item)
+        return TRUE;
+
+    auto token = std::make_shared<WindowToken>();
+    token->item = item;
+    std::weak_ptr<WindowToken> weakToken = token;
+    auto handler = Make<AgileTypedHandler<ItemClosedHandler, WGC::IGraphicsCaptureItem, IInspectable>>(
+        [weakToken] {
+            if (auto locked = weakToken.lock())
+                locked->notifyClosed();
+        });
+    if (!handler || FAILED(item->add_Closed(handler.Get(), &token->closedToken)))
+        return TRUE;
+
+    ctx->list->append({reinterpret_cast<quintptr>(hwnd), title, std::move(token)});
     return TRUE;
-}
-
-struct DibSurface {
-    HDC memDc = nullptr;
-    HBITMAP dib = nullptr;
-    HGDIOBJ oldObj = nullptr;
-    void* bits = nullptr;
-    int width = 0;
-    int height = 0;
-
-    ~DibSurface() { reset(); }
-
-    void resetBitmap() {
-        if (memDc && oldObj) {
-            SelectObject(memDc, oldObj);
-            oldObj = nullptr;
-        }
-        if (dib) {
-            DeleteObject(dib);
-            dib = nullptr;
-        }
-        bits = nullptr;
-        width = height = 0;
-    }
-
-    void reset() {
-        resetBitmap();
-        if (memDc) {
-            DeleteDC(memDc);
-            memDc = nullptr;
-        }
-    }
-
-    bool ensure(int w, int h) {
-        if (memDc && dib && bits && width == w && height == h)
-            return true;
-        resetBitmap();
-        if (!memDc) {
-            memDc = CreateCompatibleDC(nullptr);
-            if (!memDc)
-                return false;
-        }
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -h; // top-down DIB matching QImage scanline order
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib || !bits) {
-            resetBitmap();
-            return false;
-        }
-        oldObj = SelectObject(memDc, dib);
-        width = w;
-        height = h;
-        return true;
-    }
-};
-
-// GUI-thread-only map from active HWINEVENTHOOK to a destroy callback.
-QHash<HWINEVENTHOOK, std::function<void(HWND)>>& destroyHooks() {
-    static QHash<HWINEVENTHOOK, std::function<void(HWND)>> hooks;
-    return hooks;
-}
-
-void CALLBACK winDestroyHookProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild,
-                                 DWORD, DWORD) {
-    if (event != EVENT_OBJECT_DESTROY || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd)
-        return;
-    std::function<void(HWND)> cb;
-    if (const auto it = destroyHooks().constFind(hook); it != destroyHooks().constEnd())
-        cb = it.value();
-    if (cb)
-        cb(hwnd);
 }
 } // namespace
 
 QList<WindowEntry> capturableWindowsWin() {
     QList<WindowEntry> result;
-    EnumWindows(enumWindowProc, reinterpret_cast<LPARAM>(&result));
+    if (!ensureWinRt())
+        return result;
+    ensureDispatcherQueue();
+
+    ComPtr<IGraphicsCaptureItemInterop> interop;
+    if (FAILED(RoGetActivationFactory(
+            HStringReference(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem).Get(),
+            IID_PPV_ARGS(interop.GetAddressOf()))) ||
+        !interop) {
+        return result;
+    }
+
+    EnumContext ctx{&result, interop.Get()};
+    EnumWindows(enumWindowProc, reinterpret_cast<LPARAM>(&ctx));
     return result;
 }
 
-struct WindowDestroyTrackerWin::Impl {
-    HWINEVENTHOOK hook = nullptr;
-    QSet<quintptr> destroyed;
-
-    Impl() {
-        hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, winDestroyHookProc, 0, 0,
-                               WINEVENT_OUTOFCONTEXT);
-        if (hook)
-            destroyHooks().insert(hook, [this](HWND hwnd) {
-                destroyed.insert(reinterpret_cast<quintptr>(hwnd));
-            });
-    }
-
-    ~Impl() {
-        if (hook) {
-            destroyHooks().remove(hook);
-            UnhookWinEvent(hook);
-            hook = nullptr;
-        }
-    }
-};
-
-WindowDestroyTrackerWin::WindowDestroyTrackerWin() : d(std::make_unique<Impl>()) {}
-WindowDestroyTrackerWin::~WindowDestroyTrackerWin() = default;
-
-bool WindowDestroyTrackerWin::wasDestroyed(quintptr windowId) const {
-    return !d || !d->hook || d->destroyed.contains(windowId);
-}
-
 struct WindowCaptureWin::Impl {
-    // Detached worker owns a shared_ptr<Session> so stop() never blocks the GUI
-    // thread on a hung synchronous PrintWindow() call, while clearing callbacks
-    // under publishing guarantees zero late deliveries after stop() returns.
-    struct Session {
-        static constexpr quint64 stopped = quint64(1) << 63;
-        std::atomic<quint64> state{0};
-        std::atomic_bool destroyed{false};
-        std::atomic<std::int64_t> captureStartedMs{0};
-        std::mutex publishing;
+    struct Session : std::enable_shared_from_this<Session> {
+        WindowHandle token;
+        ComPtr<ID3D11Device> d3dDevice;
+        ComPtr<ID3D11DeviceContext> d3dContext;
+        ComPtr<WGD3D::IDirect3DDevice> winrtDevice;
+
+        std::mutex d3dLock;
+        ComPtr<ID3D11Texture2D> staging;
+        UINT stagingW = 0;
+        UINT stagingH = 0;
+
+        std::mutex stateLock;
+        std::condition_variable callbackDone;
+        int activeCallbacks = 0;
+        std::thread::id callbackThread{};
+        std::atomic_bool stopped{false};
+        std::atomic_bool paused{false};
+        ComPtr<WGC::IDirect3D11CaptureFramePool> framePool;
+        ComPtr<WGC::IGraphicsCaptureSession> captureSession;
+        EventRegistrationToken frameArrivedToken{};
+        ABI::Windows::Graphics::SizeInt32 poolSize{0, 0};
         std::function<void(QImage)> deliver;
         std::function<void(QString)> error;
-        Handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
-        Handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                            TIMER_MODIFY_STATE | SYNCHRONIZE),
-                     CloseHandle};
 
-        void waitUntil(Clock::time_point due, quint64 epoch) {
-            while (state.load() == epoch && !destroyed.load()) {
-                const auto left =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
-                if (left <= 0)
-                    break;
-                LARGE_INTEGER timeout{};
-                timeout.QuadPart = -((left + 99) / 100);
-                if (timer && SetWaitableTimer(timer.get(), &timeout, 0, nullptr, nullptr, FALSE)) {
-                    HANDLE events[]{wake.get(), timer.get()};
-                    WaitForMultipleObjects(2, events, FALSE, INFINITE);
-                } else {
-                    WaitForSingleObject(wake.get(), DWORD((left + 999999) / 1000000));
-                }
+        void detachTokenCallback() {
+            if (!token)
+                return;
+            std::lock_guard<std::mutex> guard(token->lock);
+            token->onClosed = {};
+        }
+
+        void closePipeline() {
+            ComPtr<WGC::IDirect3D11CaptureFramePool> oldPool;
+            ComPtr<WGC::IGraphicsCaptureSession> oldSession;
+            EventRegistrationToken oldToken{};
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                oldSession = std::move(captureSession);
+                oldPool = std::move(framePool);
+                oldToken = std::exchange(frameArrivedToken, EventRegistrationToken{});
+            }
+            if (oldPool && oldToken.value != 0)
+                oldPool->remove_FrameArrived(oldToken);
+            closeWinRt(oldSession.Get());
+            closeWinRt(oldPool.Get());
+            {
+                std::lock_guard<std::mutex> guard(d3dLock);
+                staging.Reset();
+                stagingW = 0;
+                stagingH = 0;
             }
         }
 
-        void publishCached(const QImage& lastGood, quint64 epoch, bool& reemitCached) {
-            if (lastGood.isNull() || !reemitCached || destroyed.load())
-                return;
-            std::lock_guard<std::mutex> lock(publishing);
-            if (state.load() == epoch && !destroyed.load() && deliver) {
-                deliver(lastGood);
-                reemitCached = false;
+        bool openPipeline() {
+            if (!token || !token->item || token->closed.load() || !winrtDevice)
+                return false;
+
+            ABI::Windows::Graphics::SizeInt32 size{};
+            if (FAILED(token->item->get_Size(&size)))
+                return false;
+            size.Width = std::max<INT32>(1, size.Width);
+            size.Height = std::max<INT32>(1, size.Height);
+
+            ComPtr<WGC::IDirect3D11CaptureFramePoolStatics2> statics;
+            if (FAILED(RoGetActivationFactory(
+                    HStringReference(RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool).Get(),
+                    IID_PPV_ARGS(statics.GetAddressOf()))) ||
+                !statics) {
+                return false;
             }
+
+            ComPtr<WGC::IDirect3D11CaptureFramePool> nextPool;
+            if (FAILED(statics->CreateFreeThreaded(
+                    winrtDevice.Get(), WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, size,
+                    nextPool.GetAddressOf())) ||
+                !nextPool) {
+                return false;
+            }
+
+            std::weak_ptr<Session> weakSelf = shared_from_this();
+            auto arrived = Make<AgileTypedHandler<FrameArrivedHandler, WGC::IDirect3D11CaptureFramePool,
+                                                  IInspectable>>([weakSelf] {
+                if (auto self = weakSelf.lock())
+                    self->onFrameArrived();
+            });
+            EventRegistrationToken nextToken{};
+            if (!arrived || FAILED(nextPool->add_FrameArrived(arrived.Get(), &nextToken))) {
+                closeWinRt(nextPool.Get());
+                return false;
+            }
+
+            ComPtr<WGC::IGraphicsCaptureSession> nextSession;
+            if (FAILED(nextPool->CreateCaptureSession(token->item.Get(), nextSession.GetAddressOf())) ||
+                !nextSession) {
+                nextPool->remove_FrameArrived(nextToken);
+                closeWinRt(nextPool.Get());
+                return false;
+            }
+
+            bool attached = false;
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (!stopped.load() && !paused.load() && !token->closed.load()) {
+                    framePool = nextPool;
+                    captureSession = nextSession;
+                    frameArrivedToken = nextToken;
+                    poolSize = size;
+                    attached = true;
+                }
+            }
+            if (!attached) {
+                nextPool->remove_FrameArrived(nextToken);
+                closeWinRt(nextSession.Get());
+                closeWinRt(nextPool.Get());
+                return false;
+            }
+
+            if (FAILED(nextSession->StartCapture()) || token->closed.load()) {
+                closePipeline();
+                return false;
+            }
+            return true;
         }
 
         void publishError(QString message) {
-            std::lock_guard<std::mutex> lock(publishing);
-            if (!(state.load() & stopped) && error) {
-                state.fetch_or(stopped);
-                auto cb = std::move(error);
+            std::function<void(QString)> cb;
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (stopped.exchange(true))
+                    return;
+                paused.store(true);
                 deliver = {};
+                cb = std::move(error);
+                ++activeCallbacks;
+                callbackThread = std::this_thread::get_id();
+            }
+            auto finish = qScopeGuard([&] {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (--activeCallbacks == 0)
+                    callbackThread = {};
+                callbackDone.notify_all();
+            });
+            detachTokenCallback();
+            closePipeline();
+            if (cb)
                 cb(std::move(message));
+        }
+
+        bool ensureStagingLocked(UINT width, UINT height) {
+            if (staging && stagingW == width && stagingH == height)
+                return true;
+            staging.Reset();
+            stagingW = stagingH = 0;
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = width;
+            desc.Height = height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(d3dDevice->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())) || !staging)
+                return false;
+            stagingW = width;
+            stagingH = height;
+            return true;
+        }
+
+        void onFrameArrived() {
+            if (stopped.load() || paused.load() || !token || token->closed.load())
+                return;
+
+            ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (stopped.load() || paused.load())
+                    return;
+                pool = framePool;
+            }
+            if (!pool)
+                return;
+
+            // Drain queued frames and keep only the newest one so slow CPUs never lag behind.
+            ComPtr<WGC::IDirect3D11CaptureFrame> latest;
+            for (;;) {
+                ComPtr<WGC::IDirect3D11CaptureFrame> next;
+                if (FAILED(pool->TryGetNextFrame(next.GetAddressOf())) || !next)
+                    break;
+                if (latest)
+                    closeWinRt(latest.Get());
+                latest = std::move(next);
+            }
+            if (!latest)
+                return;
+
+            ABI::Windows::Graphics::SizeInt32 contentSize{};
+            QImage image;
+            bool needRecreate = false;
+            bool deviceFailed = false;
+            {
+                auto closeFrame = qScopeGuard([&] { closeWinRt(latest.Get()); });
+                if (FAILED(latest->get_ContentSize(&contentSize)) || contentSize.Width <= 0 ||
+                    contentSize.Height <= 0) {
+                    return;
+                }
+                ComPtr<WGD3D::IDirect3DSurface> surface;
+                if (FAILED(latest->get_Surface(surface.GetAddressOf())) || !surface)
+                    return;
+                ComPtr<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+                if (FAILED(surface.As(&access)))
+                    return;
+                ComPtr<ID3D11Texture2D> texture;
+                if (FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf()))) || !texture)
+                    return;
+
+                D3D11_TEXTURE2D_DESC desc{};
+                texture->GetDesc(&desc);
+                if (!isBgraFormat(desc.Format))
+                    return;
+                const UINT copyW = std::min<UINT>(desc.Width, static_cast<UINT>(contentSize.Width));
+                const UINT copyH = std::min<UINT>(desc.Height, static_cast<UINT>(contentSize.Height));
+                if (copyW == 0 || copyH == 0 || copyW > 16384 || copyH > 16384)
+                    return;
+
+                std::lock_guard<std::mutex> guard(d3dLock);
+                if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                    deviceFailed = true;
+                } else if (ensureStagingLocked(copyW, copyH)) {
+                    const D3D11_BOX box{0, 0, 0, copyW, copyH, 1};
+                    d3dContext->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    if (SUCCEEDED(d3dContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                        auto unmap = qScopeGuard([&] { d3dContext->Unmap(staging.Get(), 0); });
+                        if (mapped.pData && mapped.RowPitch >= copyW * 4u) {
+                            QImage nextImage(static_cast<int>(copyW), static_cast<int>(copyH),
+                                             QImage::Format_RGB32);
+                            if (!nextImage.isNull()) {
+                                for (UINT y = 0; y < copyH; ++y) {
+                                    const auto* src = reinterpret_cast<const std::uint32_t*>(
+                                        static_cast<const std::uint8_t*>(mapped.pData) +
+                                        static_cast<std::size_t>(y) * mapped.RowPitch);
+                                    auto* dst = reinterpret_cast<std::uint32_t*>(nextImage.scanLine(int(y)));
+                                    for (UINT x = 0; x < copyW; ++x)
+                                        dst[x] = src[x] | 0xFF000000u;
+                                }
+                                nextImage.setColorSpace(QColorSpace::SRgb);
+                                image = std::move(nextImage);
+                            }
+                        }
+                    } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                        deviceFailed = true;
+                    }
+                } else if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
+                    deviceFailed = true;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (stopped.load() || paused.load() || token->closed.load() ||
+                    framePool.Get() != pool.Get()) {
+                    return;
+                }
+                if (!deviceFailed &&
+                    (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
+                    poolSize = contentSize;
+                    needRecreate = true;
+                }
+            }
+
+            if (deviceFailed) {
+                publishError("Не удалось продолжить захват выбранного окна.");
+                return;
+            }
+            if (needRecreate) {
+                const HRESULT hr = pool->Recreate(
+                    winrtDevice.Get(), WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, contentSize);
+                if (FAILED(hr)) {
+                    bool stillCurrent = false;
+                    {
+                        std::lock_guard<std::mutex> guard(stateLock);
+                        stillCurrent = !stopped.load() && !paused.load() && !token->closed.load() &&
+                                       framePool.Get() == pool.Get();
+                    }
+                    if (stillCurrent)
+                        publishError("Не удалось продолжить захват выбранного окна.");
+                    return;
+                }
+            }
+            if (image.isNull())
+                return;
+
+            std::lock_guard<std::mutex> guard(stateLock);
+            if (!stopped.load() && !paused.load() && !token->closed.load() &&
+                framePool.Get() == pool.Get() && deliver) {
+                deliver(std::move(image));
             }
         }
     };
 
     std::shared_ptr<Session> session;
-    HWINEVENTHOOK destroyHook = nullptr;
-    QTimer watchdog;
-
-    Impl() {
-        watchdog.setInterval(500);
-        QObject::connect(&watchdog, &QTimer::timeout, [this] {
-            auto s = session;
-            if (!s)
-                return;
-            const auto st = s->state.load();
-            if (st & Session::stopped)
-                return;
-            if (picker::isCaptureHung(s->captureStartedMs.load(), steadyMs(), (st & 1) != 0)) {
-                s->publishError("Выбранное окно не отвечает.");
-                if (session == s) {
-                    watchdog.stop();
-                    unhookDestroy();
-                    session.reset();
-                }
-            }
-        });
-    }
-
-    void unhookDestroy() {
-        if (destroyHook) {
-            destroyHooks().remove(destroyHook);
-            UnhookWinEvent(destroyHook);
-            destroyHook = nullptr;
-        }
-    }
-
-    static void run(const std::shared_ptr<Session>& s, HWND hwnd, const picker::WindowIdentity& expected) {
-        DibSurface surface;
-        QImage lastGood;
-        picker::FailureBudget failures;
-        bool restoredInitial = false;
-        bool reemitCached = false;
-        int initialBlackRetries = 0;
-        quint64 lastEpoch = 0;
-
-        auto sameWindow = [&] {
-            return !s->destroyed.load() && IsWindow(hwnd) != FALSE &&
-                   expected.matches(readWindowIdentity(hwnd));
-        };
-
-        for (;;) {
-            const auto epoch = s->state.load();
-            if (epoch & Session::stopped)
-                return;
-            if (epoch != lastEpoch) {
-                reemitCached = true;
-                lastEpoch = epoch;
-            }
-            // Keep checking window identity even while paused so a closed window
-            // whose HWND is later reused by Windows never leaks another window.
-            if (!sameWindow())
-                return s->publishError("Выбранное окно закрыто.");
-            if (epoch & 1) {
-                failures.reset();
-                WaitForSingleObject(s->wake.get(), 100);
-                continue;
-            }
-
-            const auto started = Clock::now();
-            const bool iconic = IsIconic(hwnd) != FALSE;
-            const bool cloaked = windowCloaked(hwnd);
-            const bool visible = IsWindowVisible(hwnd) != FALSE;
-
-            // If the user explicitly picked a minimized window, restore it once
-            // so DWM creates a surface for the first frame.
-            if (iconic && lastGood.isNull() && !restoredInitial) {
-                restoredInitial = true;
-                WINDOWPLACEMENT wp{};
-                wp.length = sizeof(wp);
-                if (GetWindowPlacement(hwnd, &wp) && wp.showCmd == SW_SHOWMINIMIZED) {
-                    const int cmd =
-                        (wp.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
-                    ShowWindowAsync(hwnd, cmd);
-                }
-                s->waitUntil(Clock::now() + 50ms, epoch);
-                continue;
-            }
-
-            // While minimized or on another virtual desktop, hold the last valid frame
-            // rather than emitting black or aborting the stream.
-            if (iconic || cloaked || !visible) {
-                failures.reset();
-                s->publishCached(lastGood, epoch, reemitCached);
-                s->waitUntil(Clock::now() + 50ms, epoch);
-                continue;
-            }
-
-            auto handleCaptureFailure = [&](std::chrono::milliseconds delay) -> bool {
-                if (failures.recordFailure(steadyMs())) {
-                    s->publishError("Не удалось продолжить захват выбранного окна.");
-                    return true;
-                }
-                s->publishCached(lastGood, epoch, reemitCached);
-                s->waitUntil(Clock::now() + delay, epoch);
-                return false;
-            };
-
-            RECT winRect{};
-            if (!GetWindowRect(hwnd, &winRect)) {
-                if (handleCaptureFailure(50ms))
-                    return;
-                continue;
-            }
-            const int winW = int(winRect.right - winRect.left);
-            const int winH = int(winRect.bottom - winRect.top);
-            if (winW <= 1 || winH <= 1 || winW > 16384 || winH > 16384 || !surface.ensure(winW, winH)) {
-                if (handleCaptureFailure(50ms))
-                    return;
-                continue;
-            }
-
-            int cropX = 0, cropY = 0, cropW = winW, cropH = winH;
-            RECT extRect{};
-            if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extRect, sizeof(extRect)))) {
-                const int left = std::clamp(int(extRect.left - winRect.left), 0, winW);
-                const int top = std::clamp(int(extRect.top - winRect.top), 0, winH);
-                const int right = std::clamp(int(extRect.right - winRect.left), left, winW);
-                const int bottom = std::clamp(int(extRect.bottom - winRect.top), top, winH);
-                if (right - left > 1 && bottom - top > 1) {
-                    cropX = left;
-                    cropY = top;
-                    cropW = right - left;
-                    cropH = bottom - top;
-                }
-            }
-
-            const std::size_t bytes = static_cast<std::size_t>(winW) * static_cast<std::size_t>(winH) * 4;
-            std::memset(surface.bits, 0, bytes);
-
-            // PW_RENDERFULLCONTENT pulls the window's DWM surface even when unfocused
-            // or completely occluded by other windows.
-            bool usedFallback = false;
-            s->captureStartedMs.store(steadyMs());
-            BOOL ok = PrintWindow(hwnd, surface.memDc, renderFullContent);
-            if (!ok) {
-                // UIPI blocks PrintWindow on elevated windows; fall back to BitBlt.
-                if (HDC winDc = GetWindowDC(hwnd)) {
-                    ok = BitBlt(surface.memDc, 0, 0, winW, winH, winDc, 0, 0, SRCCOPY);
-                    ReleaseDC(hwnd, winDc);
-                    usedFallback = true;
-                }
-            }
-            s->captureStartedMs.store(0);
-            if (!ok) {
-                if (handleCaptureFailure(50ms))
-                    return;
-                continue;
-            }
-            if (!sameWindow())
-                return s->publishError("Выбранное окно закрыто.");
-
-            const auto* pixels = static_cast<const std::uint32_t*>(surface.bits);
-            const bool black = !picker::hasNonBlackRgb(pixels, winW, cropX, cropY, cropW, cropH);
-            const bool foreground = GetForegroundWindow() == hwnd;
-            if (picker::shouldHoldPreviousFrame(!lastGood.isNull(), black, foreground, usedFallback)) {
-                // A successful capture with all-black pixels is not an API error (e.g. a
-                // legitimate dark video scene): hold lastGood without aborting the stream.
-                failures.reset();
-                s->publishCached(lastGood, epoch, reemitCached);
-                s->waitUntil(Clock::now() + 33ms, epoch);
-                continue;
-            }
-            if (black && lastGood.isNull() && !foreground && initialBlackRetries < 5) {
-                ++initialBlackRetries;
-                s->waitUntil(Clock::now() + 30ms, epoch);
-                continue;
-            }
-
-            QImage image(cropW, cropH, QImage::Format_RGB32);
-            if (image.isNull()) {
-                if (handleCaptureFailure(50ms))
-                    return;
-                continue;
-            }
-            for (int y = 0; y < cropH; ++y) {
-                const auto* src = pixels +
-                                  static_cast<std::size_t>(cropY + y) * static_cast<std::size_t>(winW) + cropX;
-                auto* dst = reinterpret_cast<std::uint32_t*>(image.scanLine(y));
-                for (int x = 0; x < cropW; ++x)
-                    dst[x] = src[x] | 0xFF000000u;
-            }
-            image.setColorSpace(QColorSpace::SRgb);
-            // Reset failure streak only once we have a usable frame, and update
-            // lastGood only under publishing after verifying the epoch and identity.
-            failures.reset();
-            {
-                std::lock_guard<std::mutex> lock(s->publishing);
-                if (s->state.load() == epoch && !s->destroyed.load() && s->deliver) {
-                    lastGood = image;
-                    reemitCached = false;
-                    initialBlackRetries = 0;
-                    s->deliver(std::move(image));
-                }
-            }
-
-            const auto elapsed = Clock::now() - started;
-            const auto due = elapsed < interval ? started + interval : Clock::now() + 2ms;
-            s->waitUntil(due, epoch);
-        }
-    }
 };
 
 WindowCaptureWin::WindowCaptureWin() : d(std::make_unique<Impl>()) {}
 WindowCaptureWin::~WindowCaptureWin() { stop(); }
 
-void WindowCaptureWin::start(quintptr windowId, const picker::WindowIdentity& expectedIdentity,
-                             std::function<void(QImage)> frame, std::function<void(QString)> error) {
+void WindowCaptureWin::start(WindowHandle handle, std::function<void(QImage)> frame,
+                             std::function<void(QString)> error) {
     stop();
-    if (!windowId || !expectedIdentity.valid())
-        return error("Выбранное окно недоступно.");
-    HWND hwnd = reinterpret_cast<HWND>(windowId);
-    if (!IsWindow(hwnd) || !expectedIdentity.matches(readWindowIdentity(hwnd)))
-        return error("Выбранное окно закрыто. Выберите источник снова.");
+    if (!handle || !handle->item) {
+        if (error)
+            error("Выбранное окно недоступно.");
+        return;
+    }
+    if (!ensureWinRt()) {
+        if (error)
+            error("Не удалось инициализировать захват окна Windows.");
+        return;
+    }
+    ensureDispatcherQueue();
+
     auto next = std::make_shared<Impl::Session>();
-    if (!next->wake)
-        return error("Не удалось открыть выбранное окно.");
-    auto onStartError = error;
+    next->token = std::move(handle);
+    if (next->token->closed.load()) {
+        if (error)
+            error("Выбранное окно закрыто. Выберите источник снова.");
+        return;
+    }
+    if (FAILED(createD3D11Device(next->d3dDevice, next->d3dContext)) ||
+        FAILED(wrapDirect3DDevice(next->d3dDevice.Get(), next->winrtDevice))) {
+        if (error)
+            error("Не удалось открыть выбранное окно.");
+        return;
+    }
+
     next->deliver = std::move(frame);
     next->error = std::move(error);
     d->session = next;
 
-    // Watch exact HWND destruction on the GUI thread (even for same-PID/TID/class reuse).
-    // Fail closed if the hook cannot be installed so an untracked HWND is never captured.
-    d->destroyHook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, winDestroyHookProc,
-                                     static_cast<DWORD>(expectedIdentity.processId),
-                                     static_cast<DWORD>(expectedIdentity.threadId), WINEVENT_OUTOFCONTEXT);
-    if (!d->destroyHook) {
+    bool alreadyClosed = false;
+    {
+        std::lock_guard<std::mutex> guard(next->token->lock);
+        if (next->token->closed.load()) {
+            alreadyClosed = true;
+        } else {
+            std::weak_ptr<Impl::Session> weak = next;
+            next->token->onClosed = [weak] {
+                if (auto s = weak.lock())
+                    s->publishError("Выбранное окно закрыто.");
+            };
+        }
+    }
+    if (alreadyClosed) {
+        next->publishError("Выбранное окно закрыто. Выберите источник снова.");
         stop();
-        if (onStartError)
-            onStartError("Не удалось отследить выбранное окно.");
         return;
     }
-    std::weak_ptr<Impl::Session> weak = next;
-    destroyHooks().insert(d->destroyHook, [weak, hwnd](HWND destroyedHwnd) {
-        if (destroyedHwnd != hwnd)
-            return;
-        if (auto s = weak.lock()) {
-            s->destroyed.store(true);
-            s->publishError("Выбранное окно закрыто.");
-            if (s->wake)
-                SetEvent(s->wake.get());
-        }
-    });
-    d->watchdog.start();
 
-    try {
-        std::thread([next, hwnd, expectedIdentity] {
-            try {
-                Impl::run(next, hwnd, expectedIdentity);
-            } catch (const std::exception&) {
-                next->publishError("Не удалось обработать кадр выбранного окна.");
-            }
-        }).detach();
-    } catch (const std::system_error&) {
+    if (!next->openPipeline()) {
+        const bool wasClosed = next->token->closed.load();
+        next->publishError(wasClosed ? "Выбранное окно закрыто. Выберите источник снова."
+                                     : "Не удалось открыть выбранное окно.");
         stop();
-        if (onStartError)
-            onStartError("Не удалось создать поток захвата окна.");
     }
 }
 
@@ -542,26 +654,53 @@ void WindowCaptureWin::setPaused(bool paused) {
     auto s = d->session;
     if (!s)
         return;
-    std::lock_guard<std::mutex> lock(s->publishing);
-    if (!(s->state.load() & Impl::Session::stopped) && bool(s->state.load() & 1) != paused) {
-        s->state.fetch_add(1);
-        SetEvent(s->wake.get());
+    if (paused) {
+        {
+            std::lock_guard<std::mutex> guard(s->stateLock);
+            if (s->stopped.load() || s->paused.load())
+                return;
+            s->paused.store(true);
+        }
+        s->closePipeline();
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(s->stateLock);
+        if (s->stopped.load() || !s->paused.load())
+            return;
+        if (!s->token || s->token->closed.load()) {
+            // Release stateLock before calling publishError below.
+        } else {
+            s->paused.store(false);
+        }
+    }
+    if (!s->token || s->token->closed.load()) {
+        s->publishError("Выбранное окно закрыто.");
+        return;
+    }
+    if (!s->openPipeline()) {
+        s->publishError(s->token->closed.load() ? "Выбранное окно закрыто."
+                                                : "Не удалось продолжить захват выбранного окна.");
     }
 }
 
 void WindowCaptureWin::stop() {
-    d->watchdog.stop();
-    d->unhookDestroy();
     auto s = std::exchange(d->session, nullptr);
     if (!s)
         return;
+    s->detachTokenCallback();
     {
-        std::lock_guard<std::mutex> lock(s->publishing);
-        s->state.fetch_or(Impl::Session::stopped);
+        std::unique_lock<std::mutex> guard(s->stateLock);
+        s->stopped.store(true);
+        s->paused.store(true);
         s->deliver = {};
         s->error = {};
+        const auto selfThread = std::this_thread::get_id();
+        s->callbackDone.wait(guard, [&] {
+            return s->activeCallbacks == 0 || s->callbackThread == selfThread;
+        });
     }
-    if (s->wake)
-        SetEvent(s->wake.get());
+    s->closePipeline();
 }
 } // namespace screen

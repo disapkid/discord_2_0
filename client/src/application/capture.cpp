@@ -35,7 +35,6 @@ void Broadcast::pauseSource(bool paused) {
         if (paused) {
             std::lock_guard<std::mutex> lock(frameLock);
             latest = {};
-            pendingWindowFrame = {};
         }
     }
 #endif
@@ -210,48 +209,29 @@ void Media::startScreen() {
 }
 
 #ifdef Q_OS_WIN
-void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId,
-                             const screen::picker::WindowIdentity& identity) {
+void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, screen::WindowHandle handle) {
     nativeAuto = true;
-    cast->windowFailed.store(false);
     cast->nativeWindow = std::make_unique<screen::WindowCaptureWin>();
     cast->nativeWindow->start(
-        windowId, identity,
+        std::move(handle),
         [this, cast](QImage frame) {
-            if (cast->windowFailed.load())
-                return;
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
-                cast->pendingWindowFrame = std::move(frame);
+                cast->latest = std::move(frame);
             }
             ++cast->captured;
-            cast->fresh.store(true);
-            if (cast->wakePosted.exchange(true))
+            if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
                 return;
-            // Commit to cast->latest on the GUI thread so any pending Win32
-            // EVENT_OBJECT_DESTROY message is processed before a frame can publish.
             QMetaObject::invokeMethod(
                 q,
                 [this, cast] {
                     cast->wakePosted.store(false);
-                    if (cast->windowFailed.load() || broadcasts.value(screenKind) != cast || !cast->nativeWindow)
-                        return;
-                    {
-                        std::lock_guard<std::mutex> lock(cast->frameLock);
-                        if (!cast->pendingWindowFrame.isNull())
-                            cast->latest = std::exchange(cast->pendingWindowFrame, {});
-                    }
-                    if (liveMode())
+                    if (broadcasts.value(screenKind) == cast && cast->nativeWindow && liveMode())
                         pumpScreen();
                 },
                 Qt::QueuedConnection);
         },
         [this, cast](QString message) {
-            cast->windowFailed.store(true);
-            {
-                std::lock_guard<std::mutex> lock(cast->frameLock);
-                cast->pendingWindowFrame = {};
-            }
             QMetaObject::invokeMethod(
                 q,
                 [this, cast, message] {
@@ -265,17 +245,13 @@ void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr wi
 }
 #endif
 
-Media::NativeWindowSnapshot Media::nativeWindows() {
-    NativeWindowSnapshot snapshot;
+QList<Media::NativeWindow> Media::nativeWindows() {
+    QList<NativeWindow> windows;
 #ifdef Q_OS_WIN
-    // Install the destroy hook before enumeration so any window closed while the
-    // picker is open (even if its HWND is reused) is detected at confirmation time.
-    auto tracker = std::make_shared<screen::WindowDestroyTrackerWin>();
-    for (const auto& entry : screen::capturableWindowsWin())
-        snapshot.windows.append({entry.title, entry.id, entry.identity});
-    snapshot.wasDestroyed = [tracker](quintptr id) { return tracker->wasDestroyed(id); };
+    for (auto& entry : screen::capturableWindowsWin())
+        windows.append({entry.title, entry.id, std::move(entry.handle)});
 #endif
-    return snapshot;
+    return windows;
 }
 
 void Media::selectSource(QScreen* display, const QCapturableWindow& window, int quality) {
@@ -298,20 +274,20 @@ void Media::selectSource(QScreen* display, const QCapturableWindow& window, int 
     }
 }
 
-void Media::selectWindow(quintptr nativeId, const screen::picker::WindowIdentity& identity, int quality) {
+void Media::selectWindow(std::shared_ptr<void> handle, int quality) {
     auto cast = d->broadcasts.value(screenKind);
     if (!cast || cast->session)
         return;
 #ifdef Q_OS_WIN
-    if (!nativeId || !identity.valid())
+    auto token = std::static_pointer_cast<screen::WindowToken>(std::move(handle));
+    if (!token)
         return d->videoError(screenKind);
     d->profile = screen::validProfile(quality);
     QSettings().setValue("screen/profile", d->profile);
     d->createSession(cast);
-    d->openWindow(cast, nativeId, identity);
+    d->openWindow(cast, std::move(token));
 #else
-    Q_UNUSED(nativeId)
-    Q_UNUSED(identity)
+    Q_UNUSED(handle)
     Q_UNUSED(quality)
     d->videoError(screenKind);
 #endif

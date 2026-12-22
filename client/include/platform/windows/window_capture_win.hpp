@@ -1,6 +1,5 @@
 #pragma once
 
-#include "domain/window_filter.hpp"
 #include <QImage>
 #include <QList>
 #include <QString>
@@ -9,34 +8,24 @@
 #include <memory>
 
 namespace screen {
+// Opaque kernel-bound Windows.Graphics.Capture item token created during enumeration.
+struct WindowToken;
+using WindowHandle = std::shared_ptr<WindowToken>;
+
 struct WindowEntry {
     quintptr id = 0;
     QString title;
-    picker::WindowIdentity identity;
+    WindowHandle handle;
 };
 
 QList<WindowEntry> capturableWindowsWin();
 
-// Tracks EVENT_OBJECT_DESTROY on the GUI thread while a source picker is open
-// so an HWND closed and reused before confirmation is never accepted.
-class WindowDestroyTrackerWin final {
-  public:
-    WindowDestroyTrackerWin();
-    ~WindowDestroyTrackerWin();
-    bool wasDestroyed(quintptr windowId) const;
-
-  private:
-    struct Impl;
-    std::unique_ptr<Impl> d;
-};
-
-// Control from the GUI thread. Both callbacks run on the capture thread.
+// Control from the GUI thread. Frame and error callbacks may run on WinRT worker threads.
 class WindowCaptureWin final {
   public:
     WindowCaptureWin();
     ~WindowCaptureWin();
-    void start(quintptr windowId, const picker::WindowIdentity& expectedIdentity,
-               std::function<void(QImage)> frame, std::function<void(QString)> error);
+    void start(WindowHandle handle, std::function<void(QImage)> frame, std::function<void(QString)> error);
     void setPaused(bool paused);
     void stop();
 
