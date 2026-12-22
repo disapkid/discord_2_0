@@ -14,7 +14,13 @@
 #include "application/detail/media_state.hpp"
 #include "domain/window_filter.hpp"
 #ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <qt_windows.h>
+#ifdef small
+#undef small
+#endif
 #endif
 
 struct MediaTest {
@@ -655,7 +661,7 @@ struct MediaTest {
         ASSERT_TRUE(snapshot.wasDestroyed && !snapshot.wasDestroyed(reinterpret_cast<quintptr>(hwnd)));
 
         Media m;
-        m.setRtcMode(true);
+        m.setRtc(true);
         m.d->running = true;
         bool announced = false, stopped = false;
         QString errMsg;
