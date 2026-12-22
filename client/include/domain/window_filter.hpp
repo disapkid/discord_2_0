@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 // Pure rules for filtering desktop windows and guarding inactive window capture.
@@ -119,6 +120,39 @@ inline bool isDesktopWindow(const WindowCandidate& w) {
 inline bool shouldHoldPreviousFrame(bool hasPrevious, bool blackFrame, bool foreground, bool usedFallback) {
     return hasPrevious && blackFrame && (!foreground || usedFallback);
 }
+
+struct WindowIdentity {
+    std::uint64_t processId = 0;
+    std::uint64_t threadId = 0;
+    std::uint64_t processCreateTime = 0; // 0 when process query is denied (e.g. elevated window)
+    std::string className;
+
+    bool valid() const { return processId != 0 && threadId != 0; }
+
+    bool matches(const WindowIdentity& other) const {
+        if (!valid() || !other.valid())
+            return false;
+        if (processId != other.processId || threadId != other.threadId)
+            return false;
+        if (processCreateTime != 0 && other.processCreateTime != 0 &&
+            processCreateTime != other.processCreateTime)
+            return false;
+        return equalsIgnoreCase(className, other.className);
+    }
+};
+
+struct FailureBudget {
+    std::int64_t limitMs = 5000;
+    std::int64_t sinceMs = -1;
+
+    void reset() { sinceMs = -1; }
+
+    bool recordFailure(std::int64_t nowMs) {
+        if (sinceMs < 0)
+            sinceMs = nowMs;
+        return nowMs - sinceMs >= limitMs;
+    }
+};
 
 inline bool hasNonBlackRgb(const std::uint32_t* pixels, int stridePixels, int x0, int y0, int width,
                            int height) {

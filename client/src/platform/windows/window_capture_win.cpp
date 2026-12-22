@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -27,9 +28,31 @@ using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 constexpr auto interval = std::chrono::nanoseconds(1000000000 / 60);
 constexpr UINT renderFullContent = 0x00000002u; // PW_RENDERFULLCONTENT
 
+std::int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
 bool windowCloaked(HWND hwnd) {
     DWORD cloaked = 0;
     return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+picker::WindowIdentity readWindowIdentity(HWND hwnd) {
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || !tid)
+        return {};
+    wchar_t classBuf[256]{};
+    const int classLen = GetClassNameW(hwnd, classBuf, 256);
+    const QByteArray classUtf8 = QString::fromWCharArray(classBuf, classLen).toUtf8();
+    std::uint64_t createTime = 0;
+    if (Handle proc{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle}) {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(proc.get(), &created, &exited, &kernel, &user))
+            createTime = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    }
+    return {pid, tid, createTime,
+            std::string(classUtf8.constData(), static_cast<std::size_t>(classUtf8.size()))};
 }
 
 BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
@@ -147,67 +170,88 @@ QList<WindowEntry> capturableWindowsWin() {
 }
 
 struct WindowCaptureWin::Impl {
-    // Same epoch / low-pause-bit state machine as HdrCaptureWin so paused
-    // captures never leak stale frames after a fast pause/resume.
-    static constexpr quint64 stopped = quint64(1) << 63;
-    std::atomic<quint64> state{stopped};
-    std::mutex publishing;
-    Handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
-    Handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                        TIMER_MODIFY_STATE | SYNCHRONIZE),
-                 CloseHandle};
-    std::thread worker;
+    // Detached worker owns a shared_ptr<Session> so stop() never blocks the GUI
+    // thread on a hung synchronous PrintWindow() call, while clearing callbacks
+    // under publishing guarantees zero late deliveries after stop() returns.
+    struct Session {
+        static constexpr quint64 stopped = quint64(1) << 63;
+        std::atomic<quint64> state{0};
+        std::mutex publishing;
+        std::function<void(QImage)> deliver;
+        std::function<void(QString)> error;
+        Handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
+        Handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE),
+                     CloseHandle};
 
-    void waitUntil(Clock::time_point due, quint64 epoch) {
-        while (state.load() == epoch) {
-            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
-            if (left <= 0)
-                break;
-            LARGE_INTEGER timeout{};
-            timeout.QuadPart = -((left + 99) / 100);
-            if (timer && SetWaitableTimer(timer.get(), &timeout, 0, nullptr, nullptr, FALSE)) {
-                HANDLE events[]{wake.get(), timer.get()};
-                WaitForMultipleObjects(2, events, FALSE, INFINITE);
-            } else {
-                WaitForSingleObject(wake.get(), DWORD((left + 999999) / 1000000));
+        void waitUntil(Clock::time_point due, quint64 epoch) {
+            while (state.load() == epoch) {
+                const auto left =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
+                if (left <= 0)
+                    break;
+                LARGE_INTEGER timeout{};
+                timeout.QuadPart = -((left + 99) / 100);
+                if (timer && SetWaitableTimer(timer.get(), &timeout, 0, nullptr, nullptr, FALSE)) {
+                    HANDLE events[]{wake.get(), timer.get()};
+                    WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                } else {
+                    WaitForSingleObject(wake.get(), DWORD((left + 999999) / 1000000));
+                }
             }
         }
-    }
 
-    void publishCached(const QImage& lastGood, quint64 epoch, bool& reemitCached,
-                       const std::function<void(QImage)>& deliver) {
-        if (lastGood.isNull() || !reemitCached)
-            return;
-        std::lock_guard<std::mutex> lock(publishing);
-        if (state.load() == epoch) {
-            deliver(lastGood);
-            reemitCached = false;
+        void publishCached(const QImage& lastGood, quint64 epoch, bool& reemitCached) {
+            if (lastGood.isNull() || !reemitCached)
+                return;
+            std::lock_guard<std::mutex> lock(publishing);
+            if (state.load() == epoch && deliver) {
+                deliver(lastGood);
+                reemitCached = false;
+            }
         }
-    }
 
-    void run(HWND hwnd, const std::function<void(QImage)>& deliver,
-             const std::function<void(QString)>& error) {
+        void publishError(QString message) {
+            std::lock_guard<std::mutex> lock(publishing);
+            if (!(state.load() & stopped) && error) {
+                state.fetch_or(stopped);
+                auto cb = std::move(error);
+                deliver = {};
+                cb(std::move(message));
+            }
+        }
+    };
+
+    std::shared_ptr<Session> session;
+
+    static void run(const std::shared_ptr<Session>& s, HWND hwnd, const picker::WindowIdentity& expected) {
         DibSurface surface;
         QImage lastGood;
+        picker::FailureBudget failures;
         bool restoredInitial = false;
         bool reemitCached = false;
         int initialBlackRetries = 0;
         quint64 lastEpoch = 0;
 
+        auto sameWindow = [&] { return IsWindow(hwnd) != FALSE && expected.matches(readWindowIdentity(hwnd)); };
+
         for (;;) {
-            const auto epoch = state.load();
-            if (epoch & stopped)
+            const auto epoch = s->state.load();
+            if (epoch & Session::stopped)
                 return;
             if (epoch != lastEpoch) {
                 reemitCached = true;
                 lastEpoch = epoch;
             }
+            // Keep checking window identity even while paused so a closed window
+            // whose HWND is later reused by Windows never leaks another window.
+            if (!sameWindow())
+                return s->publishError("Выбранное окно закрыто.");
             if (epoch & 1) {
-                WaitForSingleObject(wake.get(), INFINITE);
+                failures.reset();
+                WaitForSingleObject(s->wake.get(), 100);
                 continue;
             }
-            if (!IsWindow(hwnd))
-                return error("Выбранное окно закрыто.");
 
             const auto started = Clock::now();
             const bool iconic = IsIconic(hwnd) != FALSE;
@@ -215,7 +259,7 @@ struct WindowCaptureWin::Impl {
             const bool visible = IsWindowVisible(hwnd) != FALSE;
 
             // If the user explicitly picked a minimized window, restore it once
-            // without stealing focus so DWM creates a surface for the first frame.
+            // so DWM creates a surface for the first frame.
             if (iconic && lastGood.isNull() && !restoredInitial) {
                 restoredInitial = true;
                 WINDOWPLACEMENT wp{};
@@ -225,29 +269,40 @@ struct WindowCaptureWin::Impl {
                         (wp.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE;
                     ShowWindowAsync(hwnd, cmd);
                 }
-                waitUntil(Clock::now() + 50ms, epoch);
+                s->waitUntil(Clock::now() + 50ms, epoch);
                 continue;
             }
 
             // While minimized or on another virtual desktop, hold the last valid frame
             // rather than emitting black or aborting the stream.
             if (iconic || cloaked || !visible) {
-                publishCached(lastGood, epoch, reemitCached, deliver);
-                waitUntil(Clock::now() + 50ms, epoch);
+                failures.reset();
+                s->publishCached(lastGood, epoch, reemitCached);
+                s->waitUntil(Clock::now() + 50ms, epoch);
                 continue;
             }
 
+            auto handleCaptureFailure = [&]() -> bool {
+                if (failures.recordFailure(steadyMs())) {
+                    s->publishError("Не удалось продолжить захват выбранного окна.");
+                    return true;
+                }
+                s->publishCached(lastGood, epoch, reemitCached);
+                s->waitUntil(Clock::now() + 50ms, epoch);
+                return false;
+            };
+
             RECT winRect{};
             if (!GetWindowRect(hwnd, &winRect)) {
-                publishCached(lastGood, epoch, reemitCached, deliver);
-                waitUntil(Clock::now() + 50ms, epoch);
+                if (handleCaptureFailure())
+                    return;
                 continue;
             }
             const int winW = int(winRect.right - winRect.left);
             const int winH = int(winRect.bottom - winRect.top);
             if (winW <= 1 || winH <= 1 || winW > 16384 || winH > 16384 || !surface.ensure(winW, winH)) {
-                publishCached(lastGood, epoch, reemitCached, deliver);
-                waitUntil(Clock::now() + 50ms, epoch);
+                if (handleCaptureFailure())
+                    return;
                 continue;
             }
 
@@ -282,47 +337,57 @@ struct WindowCaptureWin::Impl {
                 }
             }
             if (!ok) {
-                publishCached(lastGood, epoch, reemitCached, deliver);
-                waitUntil(Clock::now() + 50ms, epoch);
+                if (handleCaptureFailure())
+                    return;
                 continue;
             }
+            if (!sameWindow())
+                return s->publishError("Выбранное окно закрыто.");
 
+            failures.reset();
             const auto* pixels = static_cast<const std::uint32_t*>(surface.bits);
             const bool black = !picker::hasNonBlackRgb(pixels, winW, cropX, cropY, cropW, cropH);
             const bool foreground = GetForegroundWindow() == hwnd;
             if (picker::shouldHoldPreviousFrame(!lastGood.isNull(), black, foreground, usedFallback)) {
-                publishCached(lastGood, epoch, reemitCached, deliver);
-                waitUntil(Clock::now() + 33ms, epoch);
+                s->publishCached(lastGood, epoch, reemitCached);
+                s->waitUntil(Clock::now() + 33ms, epoch);
                 continue;
             }
             if (black && lastGood.isNull() && !foreground && initialBlackRetries < 5) {
                 ++initialBlackRetries;
-                waitUntil(Clock::now() + 30ms, epoch);
+                s->waitUntil(Clock::now() + 30ms, epoch);
                 continue;
             }
 
             QImage image(cropW, cropH, QImage::Format_RGB32);
-            if (!image.isNull()) {
-                for (int y = 0; y < cropH; ++y) {
-                    const auto* src = pixels +
-                                      static_cast<std::size_t>(cropY + y) * static_cast<std::size_t>(winW) +
-                                      cropX;
-                    auto* dst = reinterpret_cast<std::uint32_t*>(image.scanLine(y));
-                    for (int x = 0; x < cropW; ++x)
-                        dst[x] = src[x] | 0xFF000000u;
+            if (image.isNull()) {
+                if (handleCaptureFailure())
+                    return;
+                continue;
+            }
+            for (int y = 0; y < cropH; ++y) {
+                const auto* src = pixels +
+                                  static_cast<std::size_t>(cropY + y) * static_cast<std::size_t>(winW) + cropX;
+                auto* dst = reinterpret_cast<std::uint32_t*>(image.scanLine(y));
+                for (int x = 0; x < cropW; ++x)
+                    dst[x] = src[x] | 0xFF000000u;
+            }
+            image.setColorSpace(QColorSpace::SRgb);
+            // Update lastGood only under publishing and after verifying the epoch
+            // so a frame from a cancelled/paused capture never poisons the cache.
+            {
+                std::lock_guard<std::mutex> lock(s->publishing);
+                if (s->state.load() == epoch && s->deliver) {
+                    lastGood = image;
+                    reemitCached = false;
+                    initialBlackRetries = 0;
+                    s->deliver(std::move(image));
                 }
-                image.setColorSpace(QColorSpace::SRgb);
-                lastGood = image;
-                reemitCached = false;
-                initialBlackRetries = 0;
-                std::lock_guard<std::mutex> lock(publishing);
-                if (state.load() == epoch)
-                    deliver(std::move(image));
             }
 
             const auto elapsed = Clock::now() - started;
             const auto due = elapsed < interval ? started + interval : Clock::now() + 2ms;
-            waitUntil(due, epoch);
+            s->waitUntil(due, epoch);
         }
     }
 };
@@ -333,40 +398,56 @@ WindowCaptureWin::~WindowCaptureWin() { stop(); }
 void WindowCaptureWin::start(quintptr windowId, std::function<void(QImage)> frame,
                              std::function<void(QString)> error) {
     stop();
-    if (!windowId || !d->wake)
+    if (!windowId)
         return error("Не удалось открыть выбранное окно.");
     HWND hwnd = reinterpret_cast<HWND>(windowId);
-    if (!IsWindow(hwnd))
+    const auto identity = IsWindow(hwnd) ? readWindowIdentity(hwnd) : picker::WindowIdentity{};
+    if (!identity.valid())
         return error("Выбранное окно недоступно.");
-    d->state.store(0);
+    auto next = std::make_shared<Impl::Session>();
+    if (!next->wake)
+        return error("Не удалось открыть выбранное окно.");
+    auto onStartError = error;
+    next->deliver = std::move(frame);
+    next->error = std::move(error);
+    d->session = next;
     try {
-        d->worker = std::thread([this, hwnd, frame = std::move(frame), error] {
+        std::thread([next, hwnd, identity] {
             try {
-                d->run(hwnd, frame, error);
+                Impl::run(next, hwnd, identity);
             } catch (const std::exception&) {
-                if (!(d->state.load() & Impl::stopped))
-                    error("Не удалось обработать кадр выбранного окна.");
+                next->publishError("Не удалось обработать кадр выбранного окна.");
             }
-        });
+        }).detach();
     } catch (const std::system_error&) {
         stop();
-        error("Не удалось создать поток захвата окна.");
+        if (onStartError)
+            onStartError("Не удалось создать поток захвата окна.");
     }
 }
 
 void WindowCaptureWin::setPaused(bool paused) {
-    std::lock_guard<std::mutex> lock(d->publishing);
-    if (bool(d->state.load() & 1) != paused) {
-        d->state.fetch_add(1);
-        SetEvent(d->wake.get());
+    auto s = d->session;
+    if (!s)
+        return;
+    std::lock_guard<std::mutex> lock(s->publishing);
+    if (!(s->state.load() & Impl::Session::stopped) && bool(s->state.load() & 1) != paused) {
+        s->state.fetch_add(1);
+        SetEvent(s->wake.get());
     }
 }
 
 void WindowCaptureWin::stop() {
-    d->state.fetch_or(Impl::stopped);
-    if (d->worker.joinable()) {
-        SetEvent(d->wake.get());
-        d->worker.join();
+    auto s = std::exchange(d->session, nullptr);
+    if (!s)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s->publishing);
+        s->state.fetch_or(Impl::Session::stopped);
+        s->deliver = {};
+        s->error = {};
     }
+    if (s->wake)
+        SetEvent(s->wake.get());
 }
 } // namespace screen

@@ -122,30 +122,47 @@ QDialog* buildSourceDialog(QWidget* parent, const QList<PickerScreen>& screens,
         windowList->setCurrentRow(0);
     tabs->setCurrentIndex(screenList->count() > 0 ? 0 : 1);
 
-    auto updateAccept = [tabs, screenList, windowList, okButton] {
+    auto selectedRow = [](QListWidget* list) -> int {
+        const auto selected = list->selectedItems();
+        return selected.isEmpty() ? -1 : list->row(selected.first());
+    };
+    auto updateAccept = [tabs, screenList, windowList, okButton, selectedRow] {
         auto* active = tabs->currentIndex() == 0 ? screenList : windowList;
-        okButton->setEnabled(active->currentRow() >= 0);
+        okButton->setEnabled(selectedRow(active) >= 0);
     };
     updateAccept();
     QObject::connect(tabs, &QTabWidget::currentChanged, dialog, updateAccept);
+    QObject::connect(screenList, &QListWidget::itemSelectionChanged, dialog, updateAccept);
+    QObject::connect(windowList, &QListWidget::itemSelectionChanged, dialog, updateAccept);
     QObject::connect(screenList, &QListWidget::currentRowChanged, dialog, updateAccept);
     QObject::connect(windowList, &QListWidget::currentRowChanged, dialog, updateAccept);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, [dialog, tabs, screenList, windowList, selectedRow] {
+        auto* active = tabs->currentIndex() == 0 ? screenList : windowList;
+        if (selectedRow(active) >= 0)
+            dialog->accept();
+    });
     QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    QObject::connect(screenList, &QListWidget::itemDoubleClicked, dialog, &QDialog::accept);
-    QObject::connect(windowList, &QListWidget::itemDoubleClicked, dialog, &QDialog::accept);
+    QObject::connect(screenList, &QListWidget::itemDoubleClicked, dialog, [dialog](QListWidgetItem* item) {
+        if (item && item->isSelected())
+            dialog->accept();
+    });
+    QObject::connect(windowList, &QListWidget::itemDoubleClicked, dialog, [dialog](QListWidgetItem* item) {
+        if (item && item->isSelected())
+            dialog->accept();
+    });
     QObject::connect(
         dialog, &QDialog::finished, dialog,
-        [tabs, screenList, windowList, quality, cb = std::move(onFinished)](int result) {
+        [tabs, screenList, windowList, quality, selectedRow, cb = std::move(onFinished)](int result) {
             if (!cb)
                 return;
-            if (result != QDialog::Accepted) {
+            const bool isWindow = tabs->currentIndex() == 1;
+            auto* active = isWindow ? windowList : screenList;
+            const int row = selectedRow(active);
+            if (result != QDialog::Accepted || row < 0) {
                 cb({false, false, -1, quality->currentIndex()});
                 return;
             }
-            const bool isWindow = tabs->currentIndex() == 1;
-            auto* active = isWindow ? windowList : screenList;
-            cb({true, isWindow, active->currentRow(), quality->currentIndex()});
+            cb({true, isWindow, row, quality->currentIndex()});
         });
     return dialog;
 }

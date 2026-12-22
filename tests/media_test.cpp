@@ -1279,3 +1279,34 @@ TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {
 
     MediaTest::qtWindowRetainsLastValidFrame();
 }
+
+TEST(MediaPipeline, WindowIdentityDetectsHwndReuse) {
+    using screen::picker::WindowIdentity;
+
+    const WindowIdentity original{1001, 2002, 999000, "Chrome_WidgetWin_1"};
+    ASSERT_TRUE(original.valid());
+    EXPECT_TRUE(original.matches({1001, 2002, 999000, "chrome_widgetwin_1"}));
+    // Elevated window fallback where creation time cannot be queried.
+    EXPECT_TRUE(original.matches({1001, 2002, 0, "Chrome_WidgetWin_1"}));
+
+    // Reused HWND in another process, thread, class, or restarted PID must be rejected.
+    EXPECT_FALSE(original.matches({1002, 2002, 999000, "Chrome_WidgetWin_1"}));
+    EXPECT_FALSE(original.matches({1001, 2003, 999000, "Chrome_WidgetWin_1"}));
+    EXPECT_FALSE(original.matches({1001, 2002, 999001, "Chrome_WidgetWin_1"}));
+    EXPECT_FALSE(original.matches({1001, 2002, 999000, "Notepad"}));
+    EXPECT_FALSE(original.matches({0, 2002, 999000, "Chrome_WidgetWin_1"}));
+    EXPECT_FALSE(WindowIdentity{}.matches(original));
+}
+
+TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
+    screen::picker::FailureBudget budget;
+    budget.limitMs = 5000;
+
+    EXPECT_FALSE(budget.recordFailure(1000));
+    EXPECT_FALSE(budget.recordFailure(4500));
+    // Recovery or minimizing the window clears the failure streak.
+    budget.reset();
+    EXPECT_FALSE(budget.recordFailure(5000));
+    EXPECT_FALSE(budget.recordFailure(9999));
+    EXPECT_TRUE(budget.recordFailure(10000));
+}

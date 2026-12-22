@@ -315,3 +315,74 @@ TEST(SourcePicker, SeparatesScreensAndWindowsWithNumberedScreens) {
     emptyWindowsDialog->reject();
     QCoreApplication::processEvents();
 }
+
+TEST(SourcePicker, ClearingSelectionDisablesConfirmAndBlocksAccept) {
+    const QList<ui::PickerScreen> screens{
+        {"Mi Monitor", QSize(2560, 1440)},
+        {"PHL 243V7", QSize(1920, 1080)},
+    };
+    const QStringList windows{"Google Chrome", "Steam"};
+
+    auto verifyTabDeselect = [&](int tabIndex, const char* listName, bool expectWindow) {
+        ui::PickerChoice choice;
+        bool finished = false;
+        auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1, [&](ui::PickerChoice picked) {
+            choice = picked;
+            finished = true;
+        });
+        dialog->show();
+        QCoreApplication::processEvents();
+
+        auto* tabs = dialog->findChild<QTabWidget*>("sourceTabs");
+        auto* list = dialog->findChild<QListWidget*>(listName);
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        ASSERT_TRUE(tabs && list && buttons);
+        auto* ok = buttons->button(QDialogButtonBox::Ok);
+        ASSERT_TRUE(ok);
+
+        tabs->setCurrentIndex(tabIndex);
+        QCoreApplication::processEvents();
+        ASSERT_TRUE(ok->isEnabled());
+        ASSERT_EQ(list->currentRow(), 0);
+        ASSERT_EQ(list->selectedItems().size(), 1);
+
+        // Deselect via Ctrl+click: currentRow stays 0 while selectedItems becomes empty.
+        const QPoint center = list->visualItemRect(list->item(0)).center();
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::ControlModifier, center);
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(list->selectedItems().isEmpty());
+        EXPECT_FALSE(ok->isEnabled());
+
+        // Clicking OK or accepting programmatically without selection must not pick a source.
+        ok->click();
+        QCoreApplication::processEvents();
+        EXPECT_FALSE(finished);
+
+        // Re-selecting item 1 re-enables OK and confirms the chosen source.
+        const QPoint secondCenter = list->visualItemRect(list->item(1)).center();
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, secondCenter);
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(ok->isEnabled());
+        ok->click();
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(finished);
+        EXPECT_TRUE(choice.accepted);
+        EXPECT_EQ(choice.isWindow, expectWindow);
+        EXPECT_EQ(choice.index, 1);
+    };
+
+    verifyTabDeselect(0, "screenList", false);
+    verifyTabDeselect(1, "windowList", true);
+
+    // Direct accept() while selection is cleared must still report unaccepted / -1.
+    ui::PickerChoice emptyChoice{true, false, 0, 0};
+    auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                         [&](ui::PickerChoice picked) { emptyChoice = picked; });
+    auto* screenList = dialog->findChild<QListWidget*>("screenList");
+    ASSERT_TRUE(screenList);
+    screenList->clearSelection();
+    dialog->accept();
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(emptyChoice.accepted);
+    EXPECT_EQ(emptyChoice.index, -1);
+}
