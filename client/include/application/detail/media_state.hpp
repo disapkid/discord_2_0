@@ -117,6 +117,7 @@ struct Broadcast {
     QImage latest;
 #endif
     QVideoFrame lastWindowFrame;
+    screen::picker::FailureBudget qtWindowInvalid;
     bool qtWindowCapture = false;
     struct Frame {
         QVideoFrame qt;
@@ -124,7 +125,7 @@ struct Broadcast {
         bool isValid() const { return !native.isNull() || qt.isValid(); }
         QImage toImage() const { return native.isNull() ? qt.toImage() : native; }
     };
-    Frame currentFrame();
+    Frame currentFrame(qint64 now);
     void pauseSource(bool paused);
     qint64 dueNs = 0, statsSince = -1;
     quint64 audienceVersion = 0;
@@ -243,7 +244,8 @@ struct Media::Impl {
 
     void openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* display);
 #ifdef Q_OS_WIN
-    void openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId);
+    void openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId,
+                    const screen::picker::WindowIdentity& identity);
 #endif
 
     void openCamera(const std::shared_ptr<Broadcast>& cast);

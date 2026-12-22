@@ -78,7 +78,7 @@ void Media::Impl::pumpScreen() {
     }
     cast->draining = false;
     cast->fresh.store(false);
-    const auto frame = cast->currentFrame();
+    const auto frame = cast->currentFrame(now);
     if (!frame.isValid()) {
         if (now >= cast->deadline)
             videoError(screenKind);
@@ -170,7 +170,7 @@ void Media::Impl::reportScreen(const std::shared_ptr<Broadcast>& cast, qint64 no
 void Media::Impl::capture(int kind, const std::shared_ptr<Broadcast>& cast, qint64 now) {
     if (cast->busy || (kind == screenKind && cast->announced && !screenReady()))
         return;
-    const auto frame = cast->currentFrame();
+    const auto frame = cast->currentFrame(now);
     if (!frame.isValid()) {
         if (now >= cast->deadline)
             videoError(kind);
@@ -284,7 +284,7 @@ void Media::Impl::previewScreen(const std::shared_ptr<Broadcast>& cast, qint64 n
     constexpr int interval = 125;
     if (!preview || !cast->announced || cast->previewBusy || now < cast->previewAt)
         return;
-    const auto frame = cast->currentFrame();
+    const auto frame = cast->currentFrame(now);
     if (!frame.isValid())
         return;
     cast->previewBusy = true;

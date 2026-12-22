@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain/window_filter.hpp"
 #include <QByteArray>
 #include <QImage>
 #include <QList>
@@ -48,12 +49,17 @@ class Media final : public QObject {
     struct NativeWindow {
         QString title;
         quintptr id = 0;
+        screen::picker::WindowIdentity identity;
     };
-    static QList<NativeWindow> nativeWindows();
+    struct NativeWindowSnapshot {
+        QList<NativeWindow> windows;
+        std::function<bool(quintptr)> wasDestroyed;
+    };
+    static NativeWindowSnapshot nativeWindows();
     void startCamera();
     void startScreen();
     void selectSource(QScreen* display, const QCapturableWindow& window, int quality);
-    void selectWindow(quintptr nativeId, int quality);
+    void selectWindow(quintptr nativeId, const screen::picker::WindowIdentity& identity, int quality);
     // A reduced local copy of the shared screen. Keeps capture running without viewers.
     void setScreenPreview(bool on);
     void stopVideo(int kind);

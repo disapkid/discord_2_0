@@ -2,9 +2,10 @@
 #define NOMINMAX
 #endif
 #include "platform/windows/window_capture_win.hpp"
-#include "domain/window_filter.hpp"
 
 #include <QColorSpace>
+#include <QHash>
+#include <QSet>
 #include <qt_windows.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -68,11 +69,11 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     if (title.isEmpty())
         return TRUE;
 
-    wchar_t classBuf[256]{};
-    const int classLen = GetClassNameW(hwnd, classBuf, 256);
-    const QByteArray titleUtf8 = title.toUtf8();
-    const QByteArray classUtf8 = QString::fromWCharArray(classBuf, classLen).toUtf8();
+    const auto identity = readWindowIdentity(hwnd);
+    if (!identity.valid())
+        return TRUE;
 
+    const QByteArray titleUtf8 = title.toUtf8();
     const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
     const bool iconic = IsIconic(hwnd) != FALSE;
@@ -85,7 +86,7 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
 
     picker::WindowCandidate candidate;
     candidate.title = std::string_view(titleUtf8.constData(), static_cast<std::size_t>(titleUtf8.size()));
-    candidate.className = std::string_view(classUtf8.constData(), static_cast<std::size_t>(classUtf8.size()));
+    candidate.className = identity.className;
     candidate.visible = true;
     candidate.cloaked = windowCloaked(hwnd);
     candidate.shell = hwnd == GetShellWindow() || hwnd == GetDesktopWindow();
@@ -99,7 +100,7 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     candidate.height = int(rc.bottom - rc.top);
 
     if (picker::isDesktopWindow(candidate))
-        list->append({reinterpret_cast<quintptr>(hwnd), title});
+        list->append({reinterpret_cast<quintptr>(hwnd), title, identity});
     return TRUE;
 }
 
@@ -161,12 +162,55 @@ struct DibSurface {
         return true;
     }
 };
+
+// GUI-thread-only map from active HWINEVENTHOOK to a destroy callback.
+QHash<HWINEVENTHOOK, std::function<void(HWND)>>& destroyHooks() {
+    static QHash<HWINEVENTHOOK, std::function<void(HWND)>> hooks;
+    return hooks;
+}
+
+void CALLBACK winDestroyHookProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild,
+                                 DWORD, DWORD) {
+    if (event != EVENT_OBJECT_DESTROY || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd)
+        return;
+    if (const auto it = destroyHooks().constFind(hook); it != destroyHooks().constEnd() && it.value())
+        it.value()(hwnd);
+}
 } // namespace
 
 QList<WindowEntry> capturableWindowsWin() {
     QList<WindowEntry> result;
     EnumWindows(enumWindowProc, reinterpret_cast<LPARAM>(&result));
     return result;
+}
+
+struct WindowDestroyTrackerWin::Impl {
+    HWINEVENTHOOK hook = nullptr;
+    QSet<quintptr> destroyed;
+
+    Impl() {
+        hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, winDestroyHookProc, 0, 0,
+                               WINEVENT_OUTOFCONTEXT);
+        if (hook)
+            destroyHooks().insert(hook, [this](HWND hwnd) {
+                destroyed.insert(reinterpret_cast<quintptr>(hwnd));
+            });
+    }
+
+    ~Impl() {
+        if (hook) {
+            destroyHooks().remove(hook);
+            UnhookWinEvent(hook);
+            hook = nullptr;
+        }
+    }
+};
+
+WindowDestroyTrackerWin::WindowDestroyTrackerWin() : d(std::make_unique<Impl>()) {}
+WindowDestroyTrackerWin::~WindowDestroyTrackerWin() = default;
+
+bool WindowDestroyTrackerWin::wasDestroyed(quintptr windowId) const {
+    return d && d->destroyed.contains(windowId);
 }
 
 struct WindowCaptureWin::Impl {
@@ -176,6 +220,7 @@ struct WindowCaptureWin::Impl {
     struct Session {
         static constexpr quint64 stopped = quint64(1) << 63;
         std::atomic<quint64> state{0};
+        std::atomic_bool destroyed{false};
         std::mutex publishing;
         std::function<void(QImage)> deliver;
         std::function<void(QString)> error;
@@ -185,7 +230,7 @@ struct WindowCaptureWin::Impl {
                      CloseHandle};
 
         void waitUntil(Clock::time_point due, quint64 epoch) {
-            while (state.load() == epoch) {
+            while (state.load() == epoch && !destroyed.load()) {
                 const auto left =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(due - Clock::now()).count();
                 if (left <= 0)
@@ -202,10 +247,10 @@ struct WindowCaptureWin::Impl {
         }
 
         void publishCached(const QImage& lastGood, quint64 epoch, bool& reemitCached) {
-            if (lastGood.isNull() || !reemitCached)
+            if (lastGood.isNull() || !reemitCached || destroyed.load())
                 return;
             std::lock_guard<std::mutex> lock(publishing);
-            if (state.load() == epoch && deliver) {
+            if (state.load() == epoch && !destroyed.load() && deliver) {
                 deliver(lastGood);
                 reemitCached = false;
             }
@@ -223,6 +268,15 @@ struct WindowCaptureWin::Impl {
     };
 
     std::shared_ptr<Session> session;
+    HWINEVENTHOOK destroyHook = nullptr;
+
+    void unhookDestroy() {
+        if (destroyHook) {
+            destroyHooks().remove(destroyHook);
+            UnhookWinEvent(destroyHook);
+            destroyHook = nullptr;
+        }
+    }
 
     static void run(const std::shared_ptr<Session>& s, HWND hwnd, const picker::WindowIdentity& expected) {
         DibSurface surface;
@@ -233,7 +287,10 @@ struct WindowCaptureWin::Impl {
         int initialBlackRetries = 0;
         quint64 lastEpoch = 0;
 
-        auto sameWindow = [&] { return IsWindow(hwnd) != FALSE && expected.matches(readWindowIdentity(hwnd)); };
+        auto sameWindow = [&] {
+            return !s->destroyed.load() && IsWindow(hwnd) != FALSE &&
+                   expected.matches(readWindowIdentity(hwnd));
+        };
 
         for (;;) {
             const auto epoch = s->state.load();
@@ -282,26 +339,26 @@ struct WindowCaptureWin::Impl {
                 continue;
             }
 
-            auto handleCaptureFailure = [&]() -> bool {
+            auto handleCaptureFailure = [&](std::chrono::milliseconds delay) -> bool {
                 if (failures.recordFailure(steadyMs())) {
                     s->publishError("Не удалось продолжить захват выбранного окна.");
                     return true;
                 }
                 s->publishCached(lastGood, epoch, reemitCached);
-                s->waitUntil(Clock::now() + 50ms, epoch);
+                s->waitUntil(Clock::now() + delay, epoch);
                 return false;
             };
 
             RECT winRect{};
             if (!GetWindowRect(hwnd, &winRect)) {
-                if (handleCaptureFailure())
+                if (handleCaptureFailure(50ms))
                     return;
                 continue;
             }
             const int winW = int(winRect.right - winRect.left);
             const int winH = int(winRect.bottom - winRect.top);
             if (winW <= 1 || winH <= 1 || winW > 16384 || winH > 16384 || !surface.ensure(winW, winH)) {
-                if (handleCaptureFailure())
+                if (handleCaptureFailure(50ms))
                     return;
                 continue;
             }
@@ -337,20 +394,21 @@ struct WindowCaptureWin::Impl {
                 }
             }
             if (!ok) {
-                if (handleCaptureFailure())
+                if (handleCaptureFailure(50ms))
                     return;
                 continue;
             }
             if (!sameWindow())
                 return s->publishError("Выбранное окно закрыто.");
 
-            failures.reset();
             const auto* pixels = static_cast<const std::uint32_t*>(surface.bits);
             const bool black = !picker::hasNonBlackRgb(pixels, winW, cropX, cropY, cropW, cropH);
             const bool foreground = GetForegroundWindow() == hwnd;
             if (picker::shouldHoldPreviousFrame(!lastGood.isNull(), black, foreground, usedFallback)) {
-                s->publishCached(lastGood, epoch, reemitCached);
-                s->waitUntil(Clock::now() + 33ms, epoch);
+                // Brief black frames on an unfocused window hold lastGood, but sustained
+                // black output on a visible window must eventually surface an error.
+                if (handleCaptureFailure(33ms))
+                    return;
                 continue;
             }
             if (black && lastGood.isNull() && !foreground && initialBlackRetries < 5) {
@@ -361,7 +419,7 @@ struct WindowCaptureWin::Impl {
 
             QImage image(cropW, cropH, QImage::Format_RGB32);
             if (image.isNull()) {
-                if (handleCaptureFailure())
+                if (handleCaptureFailure(50ms))
                     return;
                 continue;
             }
@@ -373,11 +431,12 @@ struct WindowCaptureWin::Impl {
                     dst[x] = src[x] | 0xFF000000u;
             }
             image.setColorSpace(QColorSpace::SRgb);
-            // Update lastGood only under publishing and after verifying the epoch
-            // so a frame from a cancelled/paused capture never poisons the cache.
+            // Reset failure streak only once we have a usable frame, and update
+            // lastGood only under publishing after verifying the epoch and identity.
+            failures.reset();
             {
                 std::lock_guard<std::mutex> lock(s->publishing);
-                if (s->state.load() == epoch && s->deliver) {
+                if (s->state.load() == epoch && !s->destroyed.load() && s->deliver) {
                     lastGood = image;
                     reemitCached = false;
                     initialBlackRetries = 0;
@@ -395,15 +454,14 @@ struct WindowCaptureWin::Impl {
 WindowCaptureWin::WindowCaptureWin() : d(std::make_unique<Impl>()) {}
 WindowCaptureWin::~WindowCaptureWin() { stop(); }
 
-void WindowCaptureWin::start(quintptr windowId, std::function<void(QImage)> frame,
-                             std::function<void(QString)> error) {
+void WindowCaptureWin::start(quintptr windowId, const picker::WindowIdentity& expectedIdentity,
+                             std::function<void(QImage)> frame, std::function<void(QString)> error) {
     stop();
-    if (!windowId)
-        return error("Не удалось открыть выбранное окно.");
-    HWND hwnd = reinterpret_cast<HWND>(windowId);
-    const auto identity = IsWindow(hwnd) ? readWindowIdentity(hwnd) : picker::WindowIdentity{};
-    if (!identity.valid())
+    if (!windowId || !expectedIdentity.valid())
         return error("Выбранное окно недоступно.");
+    HWND hwnd = reinterpret_cast<HWND>(windowId);
+    if (!IsWindow(hwnd) || !expectedIdentity.matches(readWindowIdentity(hwnd)))
+        return error("Выбранное окно закрыто. Выберите источник снова.");
     auto next = std::make_shared<Impl::Session>();
     if (!next->wake)
         return error("Не удалось открыть выбранное окно.");
@@ -411,10 +469,29 @@ void WindowCaptureWin::start(quintptr windowId, std::function<void(QImage)> fram
     next->deliver = std::move(frame);
     next->error = std::move(error);
     d->session = next;
+
+    // Watch exact HWND destruction on the GUI thread (even for same-PID/TID/class reuse).
+    d->destroyHook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, winDestroyHookProc,
+                                     static_cast<DWORD>(expectedIdentity.processId),
+                                     static_cast<DWORD>(expectedIdentity.threadId), WINEVENT_OUTOFCONTEXT);
+    if (d->destroyHook) {
+        std::weak_ptr<Impl::Session> weak = next;
+        destroyHooks().insert(d->destroyHook, [weak, hwnd](HWND destroyedHwnd) {
+            if (destroyedHwnd != hwnd)
+                return;
+            if (auto s = weak.lock()) {
+                s->destroyed.store(true);
+                s->publishError("Выбранное окно закрыто.");
+                if (s->wake)
+                    SetEvent(s->wake.get());
+            }
+        });
+    }
+
     try {
-        std::thread([next, hwnd, identity] {
+        std::thread([next, hwnd, expectedIdentity] {
             try {
-                Impl::run(next, hwnd, identity);
+                Impl::run(next, hwnd, expectedIdentity);
             } catch (const std::exception&) {
                 next->publishError("Не удалось обработать кадр выбранного окна.");
             }
@@ -438,6 +515,7 @@ void WindowCaptureWin::setPaused(bool paused) {
 }
 
 void WindowCaptureWin::stop() {
+    d->unhookDestroy();
     auto s = std::exchange(d->session, nullptr);
     if (!s)
         return;

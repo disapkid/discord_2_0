@@ -179,12 +179,16 @@ void Window::pickSource(int profile) {
     struct PickedWindow {
         QString title;
         quintptr nativeId = 0;
+        screen::picker::WindowIdentity identity;
         QCapturableWindow qtWindow;
     };
     QList<PickedWindow> windows;
+    std::function<bool(quintptr)> wasDestroyed;
 #ifdef Q_OS_WIN
-    for (const auto& entry : Media::nativeWindows())
-        windows.append({entry.title, entry.id, {}});
+    auto snapshot = Media::nativeWindows();
+    wasDestroyed = std::move(snapshot.wasDestroyed);
+    for (const auto& entry : snapshot.windows)
+        windows.append({entry.title, entry.id, entry.identity, {}});
 #else
     for (const auto& window : QWindowCapture::capturableWindows()) {
         if (!window.isValid())
@@ -194,7 +198,7 @@ void Window::pickSource(int profile) {
         if (!screen::picker::isCapturableTitle(
                 std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size()))))
             continue;
-        windows.append({title, 0, window});
+        windows.append({title, 0, {}, window});
     }
 #endif
     QStringList windowTitles;
@@ -207,7 +211,8 @@ void Window::pickSource(int profile) {
     }
     QPointer<Window> self(this);
     auto* dialog = buildSourceDialog(
-        this, screenEntries, windowTitles, profile, [self, screens, windows](PickerChoice choice) {
+        this, screenEntries, windowTitles, profile,
+        [self, screens, windows, wasDestroyed = std::move(wasDestroyed)](PickerChoice choice) {
             if (!self)
                 return;
             if (!choice.accepted || choice.index < 0)
@@ -222,10 +227,16 @@ void Window::pickSource(int profile) {
             if (choice.index >= windows.size())
                 return self->media.stopVideo(2);
             const auto& picked = windows[choice.index];
-            if (picked.nativeId)
-                self->media.selectWindow(picked.nativeId, choice.quality);
-            else
+            if (picked.nativeId) {
+                if (wasDestroyed && wasDestroyed(picked.nativeId)) {
+                    self->media.stopVideo(2);
+                    self->notice("Выбранное окно закрыто. Выберите источник снова.");
+                    return;
+                }
+                self->media.selectWindow(picked.nativeId, picked.identity, choice.quality);
+            } else {
                 self->media.selectSource(nullptr, picked.qtWindow, choice.quality);
+            }
         });
     connect(&media, &Media::videoState, dialog, [dialog](int kind, bool active) {
         if (kind == 2 && !active && dialog->isVisible())

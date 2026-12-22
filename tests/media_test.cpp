@@ -583,16 +583,32 @@ struct MediaTest {
         QImage source(320, 180, QImage::Format_RGB32);
         source.fill(QColor(40, 180, 90));
         cast->sink->setVideoFrame(QVideoFrame(source));
-        auto first = cast->currentFrame();
+        auto first = cast->currentFrame(0);
         ASSERT_TRUE(first.isValid());
         EXPECT_GT(qGreen(first.toImage().pixel(16, 16)), 150);
 
-        // When a window capture temporarily emits an empty/invalid frame (e.g. minimized),
-        // currentFrame() must hold the last valid frame instead of turning black or failing.
+        // Brief invalid frames hold the last valid frame instead of turning black.
         cast->sink->setVideoFrame(QVideoFrame{});
-        auto held = cast->currentFrame();
-        ASSERT_TRUE(held.isValid());
-        EXPECT_GT(qGreen(held.toImage().pixel(16, 16)), 150);
+        auto held1 = cast->currentFrame(1000);
+        ASSERT_TRUE(held1.isValid());
+        EXPECT_GT(qGreen(held1.toImage().pixel(16, 16)), 150);
+        auto held2 = cast->currentFrame(5999);
+        ASSERT_TRUE(held2.isValid());
+
+        // Recovery before the timeout expires resets the failure streak.
+        QImage recovered(320, 180, QImage::Format_RGB32);
+        recovered.fill(QColor(30, 80, 210));
+        cast->sink->setVideoFrame(QVideoFrame(recovered));
+        auto live = cast->currentFrame(6000);
+        ASSERT_TRUE(live.isValid());
+        EXPECT_GT(qBlue(live.toImage().pixel(16, 16)), 180);
+
+        // Continuous invalid frames past the 5s limit must stop substituting the cache
+        // so stream.cpp can detect the dead source and raise a timeout error.
+        cast->sink->setVideoFrame(QVideoFrame{});
+        ASSERT_TRUE(cast->currentFrame(7000).isValid());
+        ASSERT_TRUE(cast->currentFrame(11999).isValid());
+        EXPECT_FALSE(cast->currentFrame(12000).isValid());
         m.stop();
     }
 

@@ -1,6 +1,6 @@
 #include "application/detail/media_state.hpp"
 
-Broadcast::Frame Broadcast::currentFrame() {
+Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
     if (native || nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
@@ -9,10 +9,14 @@ Broadcast::Frame Broadcast::currentFrame() {
 #endif
     auto frame = sink->videoFrame();
     if (qtWindowCapture) {
-        if (frame.isValid())
+        if (frame.isValid()) {
             lastWindowFrame = frame;
-        else if (lastWindowFrame.isValid())
+            qtWindowInvalid.reset();
+        } else if (lastWindowFrame.isValid() && !qtWindowInvalid.recordFailure(now)) {
             frame = lastWindowFrame;
+        } else {
+            lastWindowFrame = {};
+        }
     }
     return {frame, {}};
 }
@@ -203,11 +207,12 @@ void Media::startScreen() {
 }
 
 #ifdef Q_OS_WIN
-void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId) {
+void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId,
+                             const screen::picker::WindowIdentity& identity) {
     nativeAuto = true;
     cast->nativeWindow = std::make_unique<screen::WindowCaptureWin>();
     cast->nativeWindow->start(
-        windowId,
+        windowId, identity,
         [this, cast](QImage frame) {
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
@@ -239,13 +244,17 @@ void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr wi
 }
 #endif
 
-QList<Media::NativeWindow> Media::nativeWindows() {
-    QList<NativeWindow> result;
+Media::NativeWindowSnapshot Media::nativeWindows() {
+    NativeWindowSnapshot snapshot;
 #ifdef Q_OS_WIN
+    // Install the destroy hook before enumeration so any window closed while the
+    // picker is open (even if its HWND is reused) is detected at confirmation time.
+    auto tracker = std::make_shared<screen::WindowDestroyTrackerWin>();
     for (const auto& entry : screen::capturableWindowsWin())
-        result.append({entry.title, entry.id});
+        snapshot.windows.append({entry.title, entry.id, entry.identity});
+    snapshot.wasDestroyed = [tracker](quintptr id) { return tracker->wasDestroyed(id); };
 #endif
-    return result;
+    return snapshot;
 }
 
 void Media::selectSource(QScreen* display, const QCapturableWindow& window, int quality) {
@@ -268,19 +277,20 @@ void Media::selectSource(QScreen* display, const QCapturableWindow& window, int 
     }
 }
 
-void Media::selectWindow(quintptr nativeId, int quality) {
+void Media::selectWindow(quintptr nativeId, const screen::picker::WindowIdentity& identity, int quality) {
     auto cast = d->broadcasts.value(screenKind);
     if (!cast || cast->session)
         return;
 #ifdef Q_OS_WIN
-    if (!nativeId)
+    if (!nativeId || !identity.valid())
         return d->videoError(screenKind);
     d->profile = screen::validProfile(quality);
     QSettings().setValue("screen/profile", d->profile);
     d->createSession(cast);
-    d->openWindow(cast, nativeId);
+    d->openWindow(cast, nativeId, identity);
 #else
     Q_UNUSED(nativeId)
+    Q_UNUSED(identity)
     Q_UNUSED(quality)
     d->videoError(screenKind);
 #endif
