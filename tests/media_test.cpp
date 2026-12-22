@@ -672,17 +672,27 @@ struct MediaTest {
             }
         };
 
+        auto waitForNativeWindow = [&](HWND target) {
+            std::shared_ptr<void> found;
+            QElapsedTimer timer;
+            timer.start();
+            while (!found && timer.elapsed() < 2000) {
+                pumpEvents();
+                for (const auto& entry : Media::nativeWindows()) {
+                    if (entry.id == reinterpret_cast<quintptr>(target)) {
+                        found = entry.handle;
+                        break;
+                    }
+                }
+                if (!found)
+                    Sleep(15);
+            }
+            return found;
+        };
+
         HWND hwnd1 = createColoredWindow(L"Krug Native Capture Test", RGB(30, 200, 70));
         ASSERT_TRUE(hwnd1 != nullptr);
-        pumpEvents();
-
-        std::shared_ptr<void> handle1;
-        for (const auto& entry : Media::nativeWindows()) {
-            if (entry.id == reinterpret_cast<quintptr>(hwnd1)) {
-                handle1 = entry.handle;
-                break;
-            }
-        }
+        auto handle1 = waitForNativeWindow(hwnd1);
         ASSERT_TRUE(handle1 != nullptr);
 
         Media m;
@@ -816,14 +826,7 @@ struct MediaTest {
         // closed without emitting any frames.
         HWND hwnd3 = createColoredWindow(L"Krug Closed Before Confirm", RGB(200, 180, 30));
         ASSERT_TRUE(hwnd3 != nullptr);
-        pumpEvents();
-        std::shared_ptr<void> handle3;
-        for (const auto& entry : Media::nativeWindows()) {
-            if (entry.id == reinterpret_cast<quintptr>(hwnd3)) {
-                handle3 = entry.handle;
-                break;
-            }
-        }
+        auto handle3 = waitForNativeWindow(hwnd3);
         ASSERT_TRUE(handle3 != nullptr);
         DestroyWindow(hwnd3);
         HWND hwnd4 = createColoredWindow(L"Krug Replacement Before Confirm", RGB(220, 20, 20));
@@ -843,6 +846,8 @@ struct MediaTest {
         }
         EXPECT_TRUE(stopped);
         EXPECT_FALSE(errMsg.isEmpty());
+        EXPECT_EQ(cast2->captured.load(), 0);
+        EXPECT_FALSE(cast2->announced);
         EXPECT_EQ(framesReceived, framesBeforeClose);
 
         DestroyWindow(hwnd4);
