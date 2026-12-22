@@ -154,6 +154,11 @@ struct FailureBudget {
     }
 };
 
+inline bool isCaptureHung(std::int64_t captureStartedMs, std::int64_t nowMs, bool paused,
+                          std::int64_t limitMs = 5000) {
+    return !paused && captureStartedMs > 0 && nowMs - captureStartedMs >= limitMs;
+}
+
 inline bool hasNonBlackRgb(const std::uint32_t* pixels, int stridePixels, int x0, int y0, int width,
                            int height) {
     if (!pixels || stridePixels <= 0 || x0 < 0 || y0 < 0 || width <= 0 || height <= 0 ||

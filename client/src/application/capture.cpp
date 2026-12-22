@@ -4,6 +4,8 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
     if (native || nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
+        if (nativeWindow && !windowFailed.load() && !pendingWindowFrame.isNull())
+            latest = std::exchange(pendingWindowFrame, {});
         return {{}, latest};
     }
 #endif
@@ -35,6 +37,7 @@ void Broadcast::pauseSource(bool paused) {
         if (paused) {
             std::lock_guard<std::mutex> lock(frameLock);
             latest = {};
+            pendingWindowFrame = {};
         }
     }
 #else
@@ -210,27 +213,45 @@ void Media::startScreen() {
 void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, quintptr windowId,
                              const screen::picker::WindowIdentity& identity) {
     nativeAuto = true;
+    cast->windowFailed.store(false);
     cast->nativeWindow = std::make_unique<screen::WindowCaptureWin>();
     cast->nativeWindow->start(
         windowId, identity,
         [this, cast](QImage frame) {
+            if (cast->windowFailed.load())
+                return;
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
-                cast->latest = std::move(frame);
+                cast->pendingWindowFrame = std::move(frame);
             }
             ++cast->captured;
-            if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
+            cast->fresh.store(true);
+            if (cast->wakePosted.exchange(true))
                 return;
+            // Commit to cast->latest on the GUI thread so any pending Win32
+            // EVENT_OBJECT_DESTROY message is processed before a frame can publish.
             QMetaObject::invokeMethod(
                 q,
                 [this, cast] {
                     cast->wakePosted.store(false);
-                    if (broadcasts.value(screenKind) == cast && cast->nativeWindow && liveMode())
+                    if (cast->windowFailed.load() || broadcasts.value(screenKind) != cast || !cast->nativeWindow)
+                        return;
+                    {
+                        std::lock_guard<std::mutex> lock(cast->frameLock);
+                        if (!cast->pendingWindowFrame.isNull())
+                            cast->latest = std::exchange(cast->pendingWindowFrame, {});
+                    }
+                    if (liveMode())
                         pumpScreen();
                 },
                 Qt::QueuedConnection);
         },
         [this, cast](QString message) {
+            cast->windowFailed.store(true);
+            {
+                std::lock_guard<std::mutex> lock(cast->frameLock);
+                cast->pendingWindowFrame = {};
+            }
             QMetaObject::invokeMethod(
                 q,
                 [this, cast, message] {

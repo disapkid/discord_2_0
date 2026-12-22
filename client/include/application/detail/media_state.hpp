@@ -115,6 +115,8 @@ struct Broadcast {
     std::unique_ptr<screen::WindowCaptureWin> nativeWindow;
     std::mutex frameLock;
     QImage latest;
+    QImage pendingWindowFrame;
+    std::atomic_bool windowFailed{false};
 #endif
     QVideoFrame lastWindowFrame;
     screen::picker::FailureBudget qtWindowInvalid;

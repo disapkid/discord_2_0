@@ -13,6 +13,9 @@
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
 #include "domain/window_filter.hpp"
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 struct MediaTest {
     static void downsampledStream() {
@@ -611,6 +614,111 @@ struct MediaTest {
         EXPECT_FALSE(cast->currentFrame(12000).isValid());
         m.stop();
     }
+
+#ifdef Q_OS_WIN
+    static LRESULT CALLBACK krugTestWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            HBRUSH brush = CreateSolidBrush(RGB(30, 200, 70));
+            FillRect(dc, &ps.rcPaint, brush);
+            DeleteObject(brush);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static void nativeWindowsFullCycle() {
+        const wchar_t* clsName = L"KrugNativeCaptureTestWnd";
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = krugTestWindowProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = clsName;
+        RegisterClassW(&wc);
+
+        HWND hwnd = CreateWindowExW(0, clsName, L"Krug Native Capture Test", WS_OVERLAPPEDWINDOW, 40, 40,
+                                    240, 160, nullptr, nullptr, wc.hInstance, nullptr);
+        ASSERT_TRUE(hwnd != nullptr);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+
+        auto snapshot = Media::nativeWindows();
+        screen::picker::WindowIdentity foundIdentity;
+        for (const auto& entry : snapshot.windows) {
+            if (entry.id == reinterpret_cast<quintptr>(hwnd)) {
+                foundIdentity = entry.identity;
+                break;
+            }
+        }
+        ASSERT_TRUE(foundIdentity.valid());
+        ASSERT_TRUE(snapshot.wasDestroyed && !snapshot.wasDestroyed(reinterpret_cast<quintptr>(hwnd)));
+
+        Media m;
+        m.setRtcMode(true);
+        m.d->running = true;
+        bool announced = false, stopped = false;
+        QString errMsg;
+        QImage received;
+        QObject::connect(&m, &Media::videoState, [&](int kind, bool active) {
+            if (kind == screenKind) {
+                if (active)
+                    announced = true;
+                else
+                    stopped = true;
+            }
+        });
+        QObject::connect(&m, &Media::error, [&](const QString& msg) { errMsg = msg; });
+        QObject::connect(&m, &Media::rtcVideoOut, [&](int kind, const QImage& img) {
+            if (kind == screenKind && !img.isNull())
+                received = img;
+        });
+
+        auto cast = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast != nullptr);
+        m.selectWindow(reinterpret_cast<quintptr>(hwnd), foundIdentity, screen::FullHD60);
+
+        auto pumpEvents = [&] {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        QElapsedTimer wait;
+        wait.start();
+        while (!announced && wait.elapsed() < 4000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        }
+        ASSERT_TRUE(announced);
+
+        m.setScreenPeers(true, true, true, true, true, false);
+        wait.restart();
+        while (received.isNull() && wait.elapsed() < 4000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        }
+        ASSERT_FALSE(received.isNull());
+        EXPECT_GT(qGreen(received.pixel(received.width() / 2, received.height() / 2)), 140);
+
+        // Destroying the captured window must trigger EVENT_OBJECT_DESTROY, mark the
+        // picker tracker, and terminate the broadcast cleanly.
+        DestroyWindow(hwnd);
+        wait.restart();
+        while (!stopped && wait.elapsed() < 4000)
+            pumpEvents();
+        EXPECT_TRUE(snapshot.wasDestroyed(reinterpret_cast<quintptr>(hwnd)));
+        EXPECT_TRUE(stopped);
+        EXPECT_FALSE(errMsg.isEmpty());
+        m.stop();
+        UnregisterClassW(clsName, wc.hInstance);
+    }
+#endif
 
     static void repairViewer(const QByteArray& key, const QByteArray& delta, const QByteArray& gap,
                              const QByteArray& recovery) {
@@ -1326,3 +1434,17 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_FALSE(budget.recordFailure(9999));
     EXPECT_TRUE(budget.recordFailure(10000));
 }
+
+TEST(MediaPipeline, HangWatchdogDetectsStalledCaptureOnlyWhenActive) {
+    using screen::picker::isCaptureHung;
+    EXPECT_FALSE(isCaptureHung(0, 10000, false));
+    EXPECT_FALSE(isCaptureHung(1000, 5999, false));
+    EXPECT_TRUE(isCaptureHung(1000, 6000, false));
+    EXPECT_FALSE(isCaptureHung(1000, 10000, true));
+}
+
+#ifdef Q_OS_WIN
+TEST(MediaPipeline, NativeWindowsWindowCaptureFullCycleAndDestroy) {
+    MediaTest::nativeWindowsFullCycle();
+}
+#endif

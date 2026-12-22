@@ -6,6 +6,7 @@
 #include <QColorSpace>
 #include <QHash>
 #include <QSet>
+#include <QTimer>
 #include <qt_windows.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -173,8 +174,11 @@ void CALLBACK winDestroyHookProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LON
                                  DWORD, DWORD) {
     if (event != EVENT_OBJECT_DESTROY || idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd)
         return;
-    if (const auto it = destroyHooks().constFind(hook); it != destroyHooks().constEnd() && it.value())
-        it.value()(hwnd);
+    std::function<void(HWND)> cb;
+    if (const auto it = destroyHooks().constFind(hook); it != destroyHooks().constEnd())
+        cb = it.value();
+    if (cb)
+        cb(hwnd);
 }
 } // namespace
 
@@ -221,6 +225,7 @@ struct WindowCaptureWin::Impl {
         static constexpr quint64 stopped = quint64(1) << 63;
         std::atomic<quint64> state{0};
         std::atomic_bool destroyed{false};
+        std::atomic<std::int64_t> captureStartedMs{0};
         std::mutex publishing;
         std::function<void(QImage)> deliver;
         std::function<void(QString)> error;
@@ -269,6 +274,27 @@ struct WindowCaptureWin::Impl {
 
     std::shared_ptr<Session> session;
     HWINEVENTHOOK destroyHook = nullptr;
+    QTimer watchdog;
+
+    Impl() {
+        watchdog.setInterval(500);
+        QObject::connect(&watchdog, &QTimer::timeout, [this] {
+            auto s = session;
+            if (!s)
+                return;
+            const auto st = s->state.load();
+            if (st & Session::stopped)
+                return;
+            if (picker::isCaptureHung(s->captureStartedMs.load(), steadyMs(), (st & 1) != 0)) {
+                s->publishError("Выбранное окно не отвечает.");
+                if (session == s) {
+                    watchdog.stop();
+                    unhookDestroy();
+                    session.reset();
+                }
+            }
+        });
+    }
 
     void unhookDestroy() {
         if (destroyHook) {
@@ -384,6 +410,7 @@ struct WindowCaptureWin::Impl {
             // PW_RENDERFULLCONTENT pulls the window's DWM surface even when unfocused
             // or completely occluded by other windows.
             bool usedFallback = false;
+            s->captureStartedMs.store(steadyMs());
             BOOL ok = PrintWindow(hwnd, surface.memDc, renderFullContent);
             if (!ok) {
                 // UIPI blocks PrintWindow on elevated windows; fall back to BitBlt.
@@ -393,6 +420,7 @@ struct WindowCaptureWin::Impl {
                     usedFallback = true;
                 }
             }
+            s->captureStartedMs.store(0);
             if (!ok) {
                 if (handleCaptureFailure(50ms))
                     return;
@@ -405,10 +433,11 @@ struct WindowCaptureWin::Impl {
             const bool black = !picker::hasNonBlackRgb(pixels, winW, cropX, cropY, cropW, cropH);
             const bool foreground = GetForegroundWindow() == hwnd;
             if (picker::shouldHoldPreviousFrame(!lastGood.isNull(), black, foreground, usedFallback)) {
-                // Brief black frames on an unfocused window hold lastGood, but sustained
-                // black output on a visible window must eventually surface an error.
-                if (handleCaptureFailure(33ms))
-                    return;
+                // A successful capture with all-black pixels is not an API error (e.g. a
+                // legitimate dark video scene): hold lastGood without aborting the stream.
+                failures.reset();
+                s->publishCached(lastGood, epoch, reemitCached);
+                s->waitUntil(Clock::now() + 33ms, epoch);
                 continue;
             }
             if (black && lastGood.isNull() && !foreground && initialBlackRetries < 5) {
@@ -471,22 +500,28 @@ void WindowCaptureWin::start(quintptr windowId, const picker::WindowIdentity& ex
     d->session = next;
 
     // Watch exact HWND destruction on the GUI thread (even for same-PID/TID/class reuse).
+    // Fail closed if the hook cannot be installed so an untracked HWND is never captured.
     d->destroyHook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, winDestroyHookProc,
                                      static_cast<DWORD>(expectedIdentity.processId),
                                      static_cast<DWORD>(expectedIdentity.threadId), WINEVENT_OUTOFCONTEXT);
-    if (d->destroyHook) {
-        std::weak_ptr<Impl::Session> weak = next;
-        destroyHooks().insert(d->destroyHook, [weak, hwnd](HWND destroyedHwnd) {
-            if (destroyedHwnd != hwnd)
-                return;
-            if (auto s = weak.lock()) {
-                s->destroyed.store(true);
-                s->publishError("Выбранное окно закрыто.");
-                if (s->wake)
-                    SetEvent(s->wake.get());
-            }
-        });
+    if (!d->destroyHook) {
+        stop();
+        if (onStartError)
+            onStartError("Не удалось отследить выбранное окно.");
+        return;
     }
+    std::weak_ptr<Impl::Session> weak = next;
+    destroyHooks().insert(d->destroyHook, [weak, hwnd](HWND destroyedHwnd) {
+        if (destroyedHwnd != hwnd)
+            return;
+        if (auto s = weak.lock()) {
+            s->destroyed.store(true);
+            s->publishError("Выбранное окно закрыто.");
+            if (s->wake)
+                SetEvent(s->wake.get());
+        }
+    });
+    d->watchdog.start();
 
     try {
         std::thread([next, hwnd, expectedIdentity] {
@@ -515,6 +550,7 @@ void WindowCaptureWin::setPaused(bool paused) {
 }
 
 void WindowCaptureWin::stop() {
+    d->watchdog.stop();
     d->unhookDestroy();
     auto s = std::exchange(d->session, nullptr);
     if (!s)
