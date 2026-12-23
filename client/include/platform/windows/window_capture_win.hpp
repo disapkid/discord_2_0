@@ -30,6 +30,7 @@ class WindowCaptureWin final {
                std::function<void(QString)> error);
     void setPaused(bool paused);
     void stop();
+    void syncWindowState();
     std::uint64_t readErrorEpoch() const;
     bool isMinimized() const;
 

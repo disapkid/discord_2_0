@@ -950,30 +950,48 @@ struct MediaTest {
         EXPECT_FALSE(stopped);
         EXPECT_TRUE(errMsg.isEmpty());
 
-        // 2c. Minimizing the window keeps the broadcast alive and restores cleanly.
+        // 2c. Minimizing the window keeps the broadcast alive for existing viewers,
+        // blocks stale frames for a newly subscribed viewer on both transports even
+        // if WGC emits no 0x0 frame, suspends the scheduler deadline, and restores cleanly.
         ShowWindow(hwnd1, SW_MINIMIZE);
-        wait.restart();
-        while (!cast->sourceSuspended() && wait.elapsed() < 500)
-            pumpEvents();
-        if (cast->sourceSuspended()) {
-            const int beforeMinSub = framesReceived;
-            m.setScreenPeers(true, true, true, true, true, false);
-            {
-                std::lock_guard<std::mutex> lock(cast->frameLock);
-                EXPECT_TRUE(cast->latest.isNull());
-            }
-            cast->deadline = m.d->clock.elapsed() - 1;
-            m.d->capture(screenKind, cast, m.d->clock.elapsed());
-            pumpEvents();
-            EXPECT_FALSE(stopped);
-            EXPECT_EQ(framesReceived, beforeMinSub);
-            EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+        pumpEvents();
+        const int beforeMinSub = framesReceived;
+        m.setScreenPeers(true, true, true, true, true, false);
+        EXPECT_TRUE(cast->sourceSuspended());
+        {
+            std::lock_guard<std::mutex> lock(cast->frameLock);
+            EXPECT_TRUE(cast->latest.isNull());
         }
+        cast->deadline = m.d->clock.elapsed() - 1;
+        m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_EQ(framesReceived, beforeMinSub);
+        EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+
+        // Also verify WebSocket liveMode (pumpScreen) suspends deadline without sending stale frames.
+        int wsOutWhileMin = 0;
+        auto wsConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsOutWhileMin;
+        });
+        m.setRtc(false);
+        cast->deadline = m.d->clock.elapsed() - 1;
+        m.d->pumpScreen();
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_EQ(wsOutWhileMin, 0);
+        EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+        QObject::disconnect(wsConn);
+        m.setRtc(true);
+
         ShowWindow(hwnd1, SW_RESTORE);
         SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(30, 190, 180)));
         InvalidateRect(hwnd1, nullptr, TRUE);
         UpdateWindow(hwnd1);
         EXPECT_TRUE(waitForColor([](QRgb px) { return qGreen(px) > 140 && qBlue(px) > 130 && qRed(px) < 90; }));
+        EXPECT_FALSE(cast->sourceSuspended());
         EXPECT_FALSE(stopped);
         EXPECT_TRUE(errMsg.isEmpty());
 

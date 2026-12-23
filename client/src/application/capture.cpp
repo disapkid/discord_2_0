@@ -3,6 +3,7 @@
 Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
     if (nativeWindow) {
+        nativeWindow->syncWindowState();
         std::lock_guard<std::mutex> lock(frameLock);
         const bool hasReadError = nativeWindow->readErrorEpoch() != latestErrorEpoch;
         if (!screen::picker::canReuseFrameCache(!latest.isNull(), hasReadError, latestAudience,
@@ -36,6 +37,10 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 }
 
 void Broadcast::bumpAudience() {
+#ifdef Q_OS_WIN
+    if (nativeWindow)
+        nativeWindow->syncWindowState();
+#endif
     ++audienceVersion;
 #ifdef Q_OS_WIN
     currentAudience.store(audienceVersion);

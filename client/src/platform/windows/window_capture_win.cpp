@@ -175,6 +175,7 @@ std::int64_t steadyMs() {
 } // namespace
 
 struct WindowToken {
+    HWND hwnd = nullptr;
     ComPtr<WGC::IGraphicsCaptureItem> item;
     EventRegistrationToken closedToken{};
     std::atomic_bool closed{false};
@@ -258,6 +259,7 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
         return TRUE;
 
     auto token = std::make_shared<WindowToken>();
+    token->hwnd = hwnd;
     token->item = item;
     std::weak_ptr<WindowToken> weakToken = token;
     auto handler = Make<AgileTypedHandler<ItemClosedHandler, WGC::IGraphicsCaptureItem, IInspectable>>(
@@ -443,6 +445,27 @@ struct WindowCaptureWin::Impl {
             }
         }
 
+        bool isTargetMinimized() const {
+            if (!token || !token->item || token->closed.load())
+                return false;
+            ABI::Windows::Graphics::SizeInt32 size{};
+            if (SUCCEEDED(token->item->get_Size(&size)) && (size.Width <= 0 || size.Height <= 0))
+                return true;
+            return token->hwnd && !token->closed.load() && IsIconic(token->hwnd) != FALSE;
+        }
+
+        void syncWindowState() {
+            if (stopped.load() || paused.load() || !isTargetMinimized())
+                return;
+            std::lock_guard<std::mutex> guard(stateLock);
+            if (stopped.load() || paused.load())
+                return;
+            if (!minimized.exchange(true)) {
+                failures.reset();
+                ++errorEpoch;
+            }
+        }
+
         bool openPipeline(ABI::Windows::Graphics::SizeInt32 requestedSize = {0, 0},
                           std::uint64_t expectedGeneration = 0) {
             if (!token || !token->item || token->closed.load() || !winrtDevice)
@@ -453,7 +476,8 @@ struct WindowCaptureWin::Impl {
                 if (FAILED(token->item->get_Size(&rawSize)))
                     return false;
             }
-            const bool initiallyMinimized = rawSize.Width <= 0 || rawSize.Height <= 0;
+            const bool initiallyMinimized =
+                rawSize.Width <= 0 || rawSize.Height <= 0 || isTargetMinimized();
             ABI::Windows::Graphics::SizeInt32 size{std::max<INT32>(1, rawSize.Width),
                                                    std::max<INT32>(1, rawSize.Height)};
 
@@ -812,6 +836,7 @@ struct WindowCaptureWin::Impl {
             if (!s)
                 return;
             s->drainRetired();
+            s->syncWindowState();
             std::uint64_t expiredGeneration = 0;
             {
                 std::lock_guard<std::mutex> guard(s->stateLock);
@@ -960,6 +985,12 @@ void WindowCaptureWin::stop() {
     }
     s->drainRetired();
     Impl::Session::schedulePipelineClose(std::move(s), std::move(handles));
+}
+
+void WindowCaptureWin::syncWindowState() {
+    auto s = d->session;
+    if (s)
+        s->syncWindowState();
 }
 
 std::uint64_t WindowCaptureWin::readErrorEpoch() const {
