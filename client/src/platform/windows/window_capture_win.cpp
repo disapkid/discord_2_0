@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -314,6 +315,14 @@ struct WindowCaptureWin::Impl {
         UINT stagingW = 0;
         UINT stagingH = 0;
 
+        struct PipelineHandles {
+            ComPtr<WGC::IGraphicsCaptureSession> session;
+            ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
+            EventRegistrationToken token{};
+
+            bool empty() const { return !session && !pool; }
+        };
+
         std::mutex stateLock;
         std::condition_variable callbackDone;
         int activeCallbacks = 0;
@@ -326,18 +335,20 @@ struct WindowCaptureWin::Impl {
         ComPtr<WGC::IDirect3D11CaptureFramePool> framePool;
         ComPtr<WGC::IGraphicsCaptureSession> captureSession;
         EventRegistrationToken frameArrivedToken{};
+        std::vector<PipelineHandles> retiredPipelines;
         ABI::Windows::Graphics::SizeInt32 poolSize{0, 0};
         picker::FailureBudget failures;
         std::function<void(QImage)> deliver;
         std::function<void(QString)> error;
 
-        struct PipelineHandles {
-            ComPtr<WGC::IGraphicsCaptureSession> session;
-            ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
-            EventRegistrationToken token{};
-
-            bool empty() const { return !session && !pool; }
-        };
+        ~Session() {
+            for (auto& handles : retiredPipelines) {
+                if (handles.pool && handles.token.value != 0)
+                    handles.pool->remove_FrameArrived(handles.token);
+                closeWinRt(handles.session.Get());
+                closeWinRt(handles.pool.Get());
+            }
+        }
 
         struct PipelineCleanup {
             std::shared_ptr<Session> keepAlive;
@@ -390,33 +401,57 @@ struct WindowCaptureWin::Impl {
             return out;
         }
 
-        static void schedulePipelineClose(std::shared_ptr<Session> keepAlive, PipelineHandles handles) {
+        static void schedulePipelineClose(std::shared_ptr<Session> keepAlive, PipelineHandles handles,
+                                          bool allowSyncFallback = true) noexcept {
             if (handles.empty() && !keepAlive)
                 return;
-            auto task = std::make_unique<PipelineCleanup>(PipelineCleanup{std::move(keepAlive), std::move(handles)});
-            if (TrySubmitThreadpoolCallback(runPipelineCleanup, task.get(), nullptr)) {
+            std::unique_ptr<PipelineCleanup> task(
+                new (std::nothrow) PipelineCleanup{keepAlive, std::move(handles)});
+            if (task && TrySubmitThreadpoolCallback(runPipelineCleanup, task.get(), nullptr)) {
                 task.release();
-            } else {
-                task->run();
+                return;
+            }
+            PipelineHandles pending = task ? std::move(task->handles) : std::move(handles);
+            task.reset();
+            if (allowSyncFallback) {
+                try {
+                    PipelineCleanup{std::move(keepAlive), std::move(pending)}.run();
+                } catch (...) {
+                }
+                return;
+            }
+            if (keepAlive && !pending.empty()) {
+                try {
+                    std::lock_guard<std::mutex> guard(keepAlive->stateLock);
+                    keepAlive->retiredPipelines.push_back(std::move(pending));
+                } catch (...) {
+                }
             }
         }
 
-        void closePipelineAsync() {
-            PipelineHandles handles;
-            {
-                std::lock_guard<std::mutex> guard(stateLock);
-                handles = takePipelineLocked();
+        void drainRetired() noexcept {
+            try {
+                std::vector<PipelineHandles> pending;
+                {
+                    std::lock_guard<std::mutex> guard(stateLock);
+                    pending.swap(retiredPipelines);
+                }
+                for (auto& handles : pending)
+                    schedulePipelineClose(shared_from_this(), std::move(handles), true);
+            } catch (...) {
             }
-            schedulePipelineClose(shared_from_this(), std::move(handles));
         }
 
-        bool openPipeline() {
+        bool openPipeline(ABI::Windows::Graphics::SizeInt32 requestedSize = {0, 0},
+                          std::uint64_t expectedGeneration = 0) {
             if (!token || !token->item || token->closed.load() || !winrtDevice)
                 return false;
 
-            ABI::Windows::Graphics::SizeInt32 size{};
-            if (FAILED(token->item->get_Size(&size)))
-                return false;
+            ABI::Windows::Graphics::SizeInt32 size = requestedSize;
+            if (size.Width <= 0 || size.Height <= 0) {
+                if (FAILED(token->item->get_Size(&size)))
+                    return false;
+            }
             size.Width = std::max<INT32>(1, size.Width);
             size.Height = std::max<INT32>(1, size.Height);
 
@@ -458,10 +493,16 @@ struct WindowCaptureWin::Impl {
                 return false;
             }
 
+            PipelineHandles oldHandles;
             bool attached = false;
+            bool superseded = false;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
-                if (!stopped.load() && !paused.load() && !token->closed.load()) {
+                if (expectedGeneration != 0 &&
+                    (stopped.load() || paused.load() || activeGeneration != expectedGeneration)) {
+                    superseded = true;
+                } else if (!stopped.load() && !paused.load() && !token->closed.load()) {
+                    oldHandles = takePipelineLocked();
                     framePool = nextPool;
                     captureSession = nextSession;
                     frameArrivedToken = nextToken;
@@ -476,11 +517,26 @@ struct WindowCaptureWin::Impl {
                 nextPool->remove_FrameArrived(nextToken);
                 closeWinRt(nextSession.Get());
                 closeWinRt(nextPool.Get());
-                return false;
+                return superseded;
             }
+            if (!oldHandles.empty())
+                schedulePipelineClose(shared_from_this(), std::move(oldHandles), expectedGeneration == 0);
 
             if (FAILED(nextSession->StartCapture()) || token->closed.load()) {
-                closePipelineAsync();
+                if (expectedGeneration != 0) {
+                    publishError(token->closed.load() ? "Выбранное окно закрыто."
+                                                      : "Не удалось продолжить захват выбранного окна.",
+                                 false, nextGeneration);
+                    return true;
+                }
+                PipelineHandles failedHandles;
+                {
+                    std::lock_guard<std::mutex> guard(stateLock);
+                    if (activeGeneration == nextGeneration)
+                        failedHandles = takePipelineLocked();
+                }
+                if (!failedHandles.empty())
+                    schedulePipelineClose(shared_from_this(), std::move(failedHandles));
                 return false;
             }
             return true;
@@ -584,6 +640,7 @@ struct WindowCaptureWin::Impl {
             ABI::Windows::Graphics::SizeInt32 contentSize{};
             QImage image;
             bool needRecreate = false;
+            bool needReopen = false;
             bool deviceFailed = false;
             bool emptyContent = false;
             if (latest) {
@@ -608,7 +665,9 @@ struct WindowCaptureWin::Impl {
                                              static_cast<UINT>(contentSize.Height) > desc.Height;
                         if (!isBgraFormat(desc.Format) || oversized) {
                             readError = true;
-                        } else if (!cropped) {
+                        } else if (cropped) {
+                            needReopen = true;
+                        } else {
                             const UINT copyW = static_cast<UINT>(contentSize.Width);
                             const UINT copyH = static_cast<UINT>(contentSize.Height);
                             std::lock_guard<std::mutex> guard(d3dLock);
@@ -685,8 +744,8 @@ struct WindowCaptureWin::Impl {
                         readErrorActive.store(true);
                         failureExpired = failures.recordFailure(steadyMs());
                     }
-                    if (contentSize.Width > 0 && contentSize.Height > 0 && contentSize.Width <= 16384 &&
-                        contentSize.Height <= 16384 &&
+                    if (!needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
+                        contentSize.Width <= 16384 && contentSize.Height <= 16384 &&
                         (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
                         poolSize = contentSize;
                         needRecreate = true;
@@ -696,6 +755,16 @@ struct WindowCaptureWin::Impl {
 
             if (deviceFailed || failureExpired) {
                 publishError("Не удалось продолжить захват выбранного окна.", false, generation);
+                return;
+            }
+            if (needReopen) {
+                // Reopening the capture session forces DWM to deliver a fresh full-size frame
+                // immediately even when the enlarged window is static.
+                if (!openPipeline(contentSize, generation)) {
+                    publishError(token->closed.load() ? "Выбранное окно закрыто."
+                                                      : "Не удалось продолжить захват выбранного окна.",
+                                 false, token->closed.load() ? 0 : generation);
+                }
                 return;
             }
             if (needRecreate) {
@@ -726,6 +795,7 @@ struct WindowCaptureWin::Impl {
             auto s = session;
             if (!s)
                 return;
+            s->drainRetired();
             std::uint64_t expiredGeneration = 0;
             {
                 std::lock_guard<std::mutex> guard(s->stateLock);
@@ -825,6 +895,7 @@ void WindowCaptureWin::setPaused(bool paused) {
             handles = s->takePipelineLocked();
         }
         Impl::Session::schedulePipelineClose(s, std::move(handles));
+        s->drainRetired();
         return;
     }
 
@@ -871,6 +942,7 @@ void WindowCaptureWin::stop() {
             return s->activeCallbacks == 0 || s->callbackThread == selfThread;
         });
     }
+    s->drainRetired();
     Impl::Session::schedulePipelineClose(std::move(s), std::move(handles));
 }
 
