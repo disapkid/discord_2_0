@@ -724,6 +724,7 @@ struct WindowCaptureWin::Impl {
                 deviceFailed = true;
 
             bool failureExpired = false;
+            std::uint64_t frameEpoch = 0;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.load() || paused.load() || token->closed.load() ||
@@ -732,6 +733,7 @@ struct WindowCaptureWin::Impl {
                 }
                 if (emptyContent) {
                     failures.reset();
+                    ++errorEpoch;
                     return;
                 }
                 if (!deviceFailed) {
@@ -748,6 +750,7 @@ struct WindowCaptureWin::Impl {
                         needRecreate = true;
                     }
                 }
+                frameEpoch = errorEpoch.load();
             }
 
             if (deviceFailed || failureExpired) {
@@ -778,7 +781,7 @@ struct WindowCaptureWin::Impl {
             std::lock_guard<std::mutex> guard(stateLock);
             if (!stopped.load() && !paused.load() && !token->closed.load() &&
                 activeGeneration == generation && framePool.Get() == pool.Get() && deliver) {
-                deliver(std::move(image), errorEpoch.load());
+                deliver(std::move(image), frameEpoch);
             }
         }
     };

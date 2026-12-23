@@ -8,6 +8,8 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
         if (!screen::picker::canReuseFrameCache(!latest.isNull(), hasReadError, latestAudience,
                                                audienceVersion)) {
             latest = {};
+        } else if (!hasReadError && !latest.isNull()) {
+            latestAudience = audienceVersion;
         }
         return {{}, latest};
     }
@@ -43,6 +45,8 @@ void Broadcast::bumpAudience() {
         if (!screen::picker::canReuseFrameCache(!latest.isNull(), hasReadError, latestAudience,
                                                audienceVersion)) {
             latest = {};
+        } else if (!hasReadError && !latest.isNull()) {
+            latestAudience = audienceVersion;
         }
     }
 #endif
