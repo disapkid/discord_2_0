@@ -1172,6 +1172,71 @@ struct MediaTest {
 
         m.stopVideo(screenKind);
         DestroyWindow(hwnd5);
+
+        // 6. Regular desktop windows with genuine titles like "Window 0x1234" or
+        // "Program Manager" must be enumerated and capturable, while untitled helper
+        // windows and the real Windows shell window remain excluded.
+        HWND hwndUntitled = createColoredWindow(L"", RGB(200, 200, 200));
+        HWND hwndHexTitle = createColoredWindow(L"Window 0x1234", RGB(30, 200, 70));
+        HWND hwndProgTitle = createColoredWindow(L"Program Manager", RGB(20, 100, 220));
+        ASSERT_TRUE(hwndUntitled != nullptr);
+        ASSERT_TRUE(hwndHexTitle != nullptr);
+        ASSERT_TRUE(hwndProgTitle != nullptr);
+
+        auto handleHex = waitForNativeWindow(hwndHexTitle, "Window 0x1234");
+        auto handleProg = waitForNativeWindow(hwndProgTitle, "Program Manager");
+        ASSERT_TRUE(handleHex != nullptr);
+        ASSERT_TRUE(handleProg != nullptr);
+
+        const quintptr untitledId = reinterpret_cast<quintptr>(hwndUntitled);
+        const quintptr shellId = reinterpret_cast<quintptr>(GetShellWindow());
+        for (const auto& entry : Media::nativeWindows()) {
+            EXPECT_NE(entry.id, untitledId);
+            if (shellId != 0)
+                EXPECT_NE(entry.id, shellId);
+        }
+
+        auto verifyCaptureTitle = [&](const std::shared_ptr<void>& handle, auto matchesColor) {
+            announced = false;
+            stopped = false;
+            errMsg.clear();
+            received = {};
+            const int startFrames = framesReceived;
+            m.setRtc(true);
+            auto c = m.d->prepare(screenKind);
+            ASSERT_TRUE(c != nullptr);
+            m.selectWindow(handle, screen::FullHD60);
+            wait.restart();
+            while (!announced && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (c->sink && !c->busy)
+                    m.d->capture(screenKind, c, m.d->clock.elapsed());
+            }
+            EXPECT_TRUE(announced);
+            EXPECT_FALSE(stopped);
+            EXPECT_TRUE(errMsg.isEmpty());
+            m.setScreenPeers(true, true, true, true, true, false);
+            bool gotExpected = false;
+            wait.restart();
+            while (!gotExpected && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (c->sink && !c->busy)
+                    m.d->capture(screenKind, c, m.d->clock.elapsed());
+                if (framesReceived > startFrames && !received.isNull())
+                    gotExpected = matchesColor(received.pixel(received.width() / 2, received.height() / 2));
+            }
+            EXPECT_TRUE(gotExpected);
+            EXPECT_FALSE(stopped);
+            EXPECT_TRUE(errMsg.isEmpty());
+            m.stopVideo(screenKind);
+        };
+
+        verifyCaptureTitle(handleHex, [](QRgb px) { return qGreen(px) > 140 && qRed(px) < 90; });
+        verifyCaptureTitle(handleProg, [](QRgb px) { return qBlue(px) > 150 && qRed(px) < 90; });
+
+        DestroyWindow(hwndProgTitle);
+        DestroyWindow(hwndHexTitle);
+        DestroyWindow(hwndUntitled);
         DestroyWindow(hwnd4);
         DestroyWindow(hwnd2);
         m.stop();
@@ -1759,9 +1824,7 @@ TEST(MediaPipeline, ScreenAudioDropsFilterHistoryOnSourceChangeOrMute) {
 
 TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
     using screen::picker::WindowCandidate;
-    using screen::picker::isCapturableTitle;
     using screen::picker::isDesktopWindow;
-    using screen::picker::isPlaceholderTitle;
 
     auto base = [] {
         WindowCandidate w;
@@ -1796,15 +1859,30 @@ TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
     coreWindow.className = "Windows.UI.Core.CoreWindow";
     EXPECT_FALSE(isDesktopWindow(coreWindow));
 
-    auto textInput = base();
-    textInput.title = "Microsoft Text Input Application";
-    EXPECT_FALSE(isDesktopWindow(textInput));
+    auto textInputFrame = openUwp;
+    textInputFrame.title = "Microsoft Text Input Application";
+    EXPECT_FALSE(isDesktopWindow(textInputFrame));
 
     auto progman = base();
     progman.title = "Program Manager";
     progman.className = "Progman";
     progman.shell = true;
     EXPECT_FALSE(isDesktopWindow(progman));
+
+    // Regular desktop apps whose real title happens to be "Window 0x1234" or
+    // "Program Manager" must stay selectable; only system classes/shell hosts
+    // and untitled windows are excluded.
+    auto regularHexTitle = base();
+    regularHexTitle.title = "Window 0x1234";
+    EXPECT_TRUE(isDesktopWindow(regularHexTitle));
+
+    auto regularProgTitle = base();
+    regularProgTitle.title = "Program Manager";
+    EXPECT_TRUE(isDesktopWindow(regularProgTitle));
+
+    auto untitled = base();
+    untitled.title = "   ";
+    EXPECT_FALSE(isDesktopWindow(untitled));
 
     auto tool = base();
     tool.title = "app.skuza.vodka-siw";
@@ -1830,14 +1908,6 @@ TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
     auto child = base();
     child.child = true;
     EXPECT_FALSE(isDesktopWindow(child));
-
-    EXPECT_TRUE(isPlaceholderTitle("Window 0x30138"));
-    EXPECT_TRUE(isPlaceholderTitle("  window 0x7203fc "));
-    EXPECT_FALSE(isPlaceholderTitle("Window Manager"));
-    EXPECT_FALSE(isCapturableTitle("Window 0x450954"));
-    EXPECT_FALSE(isCapturableTitle("Program Manager"));
-    EXPECT_FALSE(isCapturableTitle("   "));
-    EXPECT_TRUE(isCapturableTitle("Steam"));
 }
 
 TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {

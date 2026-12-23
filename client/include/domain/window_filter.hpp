@@ -49,21 +49,6 @@ inline bool equalsIgnoreCase(std::string_view a, std::string_view b) {
     return true;
 }
 
-// Qt's Windows backend synthesizes "Window 0x<hex>" for untitled helper windows.
-inline bool isPlaceholderTitle(std::string_view title) {
-    const auto cleaned = trim(title);
-    constexpr std::string_view prefix = "window 0x";
-    if (cleaned.size() <= prefix.size() || !equalsIgnoreCase(cleaned.substr(0, prefix.size()), prefix))
-        return false;
-    for (std::size_t i = prefix.size(); i < cleaned.size(); ++i) {
-        const auto c = static_cast<unsigned char>(cleaned[i]);
-        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-        if (!hex)
-            return false;
-    }
-    return true;
-}
-
 inline bool isSystemWindowClass(std::string_view className) {
     const auto cleaned = trim(className);
     if (cleaned.empty())
@@ -92,10 +77,11 @@ inline bool isSystemWindowClass(std::string_view className) {
     return false;
 }
 
-inline bool isSystemWindowTitle(std::string_view title) {
+inline bool isSystemShellFrame(std::string_view className, std::string_view title) {
+    if (!equalsIgnoreCase(trim(className), "ApplicationFrameWindow"))
+        return false;
     const auto cleaned = trim(title);
     constexpr std::string_view excluded[]{
-        "Program Manager",
         "Microsoft Text Input Application",
         "Windows Input Experience",
         "Windows Shell Experience Host",
@@ -106,11 +92,6 @@ inline bool isSystemWindowTitle(std::string_view title) {
     return false;
 }
 
-inline bool isCapturableTitle(std::string_view title) {
-    const auto cleaned = trim(title);
-    return !cleaned.empty() && !isPlaceholderTitle(cleaned) && !isSystemWindowTitle(cleaned);
-}
-
 inline bool isDesktopWindow(const WindowCandidate& w) {
     if (!w.visible || w.cloaked || w.shell || w.child || w.toolWindow)
         return false;
@@ -118,9 +99,9 @@ inline bool isDesktopWindow(const WindowCandidate& w) {
         return false;
     if (w.hasOwner && !w.appWindow)
         return false;
-    if (isSystemWindowClass(w.className))
+    if (isSystemWindowClass(w.className) || isSystemShellFrame(w.className, w.title))
         return false;
-    if (!isCapturableTitle(w.title))
+    if (trim(w.title).empty())
         return false;
     if (!w.iconic && (w.width <= 1 || w.height <= 1))
         return false;
