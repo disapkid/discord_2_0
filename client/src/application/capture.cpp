@@ -2,7 +2,15 @@
 
 Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
-    if (native || nativeWindow) {
+    if (nativeWindow) {
+        std::lock_guard<std::mutex> lock(frameLock);
+        if (!screen::picker::canReuseFrameCache(!latest.isNull(), nativeWindow->hasReadError(),
+                                               latestAudience, audienceVersion)) {
+            latest = {};
+        }
+        return {{}, latest};
+    }
+    if (native) {
         std::lock_guard<std::mutex> lock(frameLock);
         return {{}, latest};
     }
@@ -13,7 +21,8 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
             lastWindowFrame = frame;
             lastWindowAudience = audienceVersion;
             qtWindowInvalid.reset();
-        } else if (lastWindowFrame.isValid() && lastWindowAudience == audienceVersion &&
+        } else if (screen::picker::canReuseFrameCache(lastWindowFrame.isValid(), true, lastWindowAudience,
+                                                      audienceVersion) &&
                    !qtWindowInvalid.recordFailure(now)) {
             frame = lastWindowFrame;
         } else {
@@ -21,6 +30,17 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
         }
     }
     return {frame, {}};
+}
+
+void Broadcast::bumpAudience() {
+    ++audienceVersion;
+#ifdef Q_OS_WIN
+    currentAudience.store(audienceVersion);
+    if (nativeWindow && nativeWindow->hasReadError()) {
+        std::lock_guard<std::mutex> lock(frameLock);
+        latest = {};
+    }
+#endif
 }
 
 void Broadcast::pauseSource(bool paused) {
@@ -123,6 +143,7 @@ void Media::Impl::openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* d
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
                 cast->latest = std::move(frame);
+                cast->latestAudience = cast->currentAudience.load();
             }
             ++cast->captured;
             if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
@@ -145,7 +166,7 @@ void Media::Impl::openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* d
                     cast->native->stop();
                     cast->native.reset();
                     cast->latest = {};
-                    ++cast->audienceVersion;
+                    cast->bumpAudience();
                     cast->refresh = cast->forceKey = true;
                     cast->deadline = clock.elapsed() + 10000;
                     cast->dueNs = cast->next = 0;
@@ -220,6 +241,7 @@ void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, screen::Win
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
                 cast->latest = std::move(frame);
+                cast->latestAudience = cast->currentAudience.load();
             }
             ++cast->captured;
             if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))

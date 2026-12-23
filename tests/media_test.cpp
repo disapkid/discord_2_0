@@ -717,10 +717,22 @@ struct MediaTest {
         if (msg == WM_PAINT) {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
+            RECT client{};
+            GetClientRect(hwnd, &client);
             const auto color = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             HBRUSH brush = CreateSolidBrush(color);
-            FillRect(dc, &ps.rcPaint, brush);
+            FillRect(dc, &client, brush);
             DeleteObject(brush);
+            if (color == RGB(40, 120, 220)) {
+                HBRUSH marker = CreateSolidBrush(RGB(240, 220, 20));
+                RECT rightEdge{std::max<LONG>(client.left, client.right - 24), client.top, client.right,
+                               client.bottom};
+                RECT bottomEdge{client.left, std::max<LONG>(client.top, client.bottom - 24), client.right,
+                                client.bottom};
+                FillRect(dc, &rightEdge, marker);
+                FillRect(dc, &bottomEdge, marker);
+                DeleteObject(marker);
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -730,6 +742,7 @@ struct MediaTest {
     static void nativeWindowsFullCycle() {
         const wchar_t* clsName = L"KrugNativeCaptureTestWnd";
         WNDCLASSW wc{};
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = krugTestWindowProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = clsName;
@@ -847,18 +860,36 @@ struct MediaTest {
         }
         EXPECT_TRUE(gotBlack);
 
-        // 2b. Resizing while toggling pause/resume must not fail the active capture
-        // with RO_E_CLOSED or out-of-order frames from a superseded frame pool.
+        // 2a. Enlarging the window without pausing must recreate the WGC pool
+        // before publishing so no cropped frame (missing right/bottom edge markers)
+        // is ever delivered.
+        auto hasYellowMarker = [](const QImage& img) {
+            if (img.width() < 40 || img.height() < 40)
+                return false;
+            auto isYellow = [](QRgb px) {
+                return qRed(px) > 180 && qGreen(px) > 160 && qBlue(px) < 90;
+            };
+            bool rightFound = false, bottomFound = false;
+            const int midY = img.height() / 2;
+            for (int x = std::max(0, img.width() - 48); x < img.width(); ++x) {
+                if (isYellow(img.pixel(x, midY))) {
+                    rightFound = true;
+                    break;
+                }
+            }
+            const int midX = img.width() / 2;
+            for (int y = std::max(0, img.height() - 48); y < img.height(); ++y) {
+                if (isYellow(img.pixel(midX, y))) {
+                    bottomFound = true;
+                    break;
+                }
+            }
+            return rightFound && bottomFound;
+        };
+
         SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(40, 120, 220)));
-        for (int i = 0; i < 3; ++i) {
-            SetWindowPos(hwnd1, nullptr, 0, 0, 260 + i * 24, 170 + i * 16,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            InvalidateRect(hwnd1, nullptr, TRUE);
-            UpdateWindow(hwnd1);
-            m.setScreenPeers(true, true, false, true, false, false);
-            m.setScreenPeers(true, true, true, true, true, false);
-            pumpEvents();
-        }
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
         auto waitForColor = [&](auto matches) {
             const int startCount = framesReceived;
             bool matched = false;
@@ -875,6 +906,42 @@ struct MediaTest {
             }
             return matched;
         };
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qBlue(px) > 150 && qRed(px) < 100; }));
+        EXPECT_TRUE(hasYellowMarker(received));
+
+        int lastCheckedFrame = framesReceived;
+        bool sawCroppedEnlarge = false;
+        bool sawFullEnlarged = false;
+        SetWindowPos(hwnd1, nullptr, 0, 0, 420, 280, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        wait.restart();
+        while (!sawFullEnlarged && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            if (framesReceived > lastCheckedFrame && !received.isNull()) {
+                lastCheckedFrame = framesReceived;
+                if (!hasYellowMarker(received))
+                    sawCroppedEnlarge = true;
+                if (received.width() >= 380 && received.height() >= 240 && hasYellowMarker(received))
+                    sawFullEnlarged = true;
+            }
+        }
+        EXPECT_FALSE(sawCroppedEnlarge);
+        EXPECT_TRUE(sawFullEnlarged);
+
+        // 2b. Resizing while toggling pause/resume must not fail the active capture
+        // with RO_E_CLOSED or out-of-order frames from a superseded frame pool.
+        for (int i = 0; i < 3; ++i) {
+            SetWindowPos(hwnd1, nullptr, 0, 0, 260 + i * 24, 170 + i * 16,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd1, nullptr, TRUE);
+            UpdateWindow(hwnd1);
+            m.setScreenPeers(true, true, false, true, false, false);
+            m.setScreenPeers(true, true, true, true, true, false);
+            pumpEvents();
+        }
         EXPECT_TRUE(waitForColor([](QRgb px) { return qBlue(px) > 150 && qRed(px) < 100; }));
         SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(220, 170, 30)));
         InvalidateRect(hwnd1, nullptr, TRUE);
@@ -1614,6 +1681,7 @@ TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {
 }
 
 TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
+    using screen::picker::canReuseFrameCache;
     screen::picker::FailureBudget budget;
     budget.limitMs = 5000;
 
@@ -1628,6 +1696,15 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_FALSE(budget.recordFailure(5000));
     EXPECT_FALSE(budget.recordFailure(9999));
     EXPECT_TRUE(budget.recordFailure(10000));
+
+    // Cached frames remain reusable for stationary healthy sources across audience
+    // changes, and for the same audience during a brief read error, but must never
+    // be reused for a new audience while capture has an active read error.
+    EXPECT_FALSE(canReuseFrameCache(false, false, 1, 1));
+    EXPECT_TRUE(canReuseFrameCache(true, false, 1, 1));
+    EXPECT_TRUE(canReuseFrameCache(true, false, 1, 2));
+    EXPECT_TRUE(canReuseFrameCache(true, true, 1, 1));
+    EXPECT_FALSE(canReuseFrameCache(true, true, 1, 2));
 }
 
 #ifdef Q_OS_WIN

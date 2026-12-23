@@ -144,4 +144,9 @@ struct FailureBudget {
     }
 };
 
+inline bool canReuseFrameCache(bool hasCachedFrame, bool hasReadError, std::uint64_t cachedAudience,
+                               std::uint64_t currentAudience) {
+    return hasCachedFrame && (!hasReadError || cachedAudience == currentAudience);
+}
+
 } // namespace screen::picker

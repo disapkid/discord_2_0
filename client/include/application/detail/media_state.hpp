@@ -116,6 +116,8 @@ struct Broadcast {
     std::unique_ptr<screen::WindowCaptureWin> nativeWindow;
     std::mutex frameLock;
     QImage latest;
+    quint64 latestAudience = 0;
+    std::atomic<quint64> currentAudience{0};
 #endif
     QVideoFrame lastWindowFrame;
     quint64 lastWindowAudience = 0;
@@ -129,6 +131,7 @@ struct Broadcast {
     };
     Frame currentFrame(qint64 now);
     void pauseSource(bool paused);
+    void bumpAudience();
     qint64 dueNs = 0, statsSince = -1;
     quint64 audienceVersion = 0;
     int sentFrames = 0;

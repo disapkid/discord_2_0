@@ -28,6 +28,7 @@ class WindowCaptureWin final {
     void start(WindowHandle handle, std::function<void(QImage)> frame, std::function<void(QString)> error);
     void setPaused(bool paused);
     void stop();
+    bool hasReadError() const;
 
   private:
     struct Impl;

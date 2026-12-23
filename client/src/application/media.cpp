@@ -194,7 +194,7 @@ void Media::setRtc(bool active) {
     d->stream.clear();
     d->viewers.clear();
     for (auto& cast : d->broadcasts) {
-        ++cast->audienceVersion;
+        cast->bumpAudience();
         cast->refresh = cast->forceKey = true;
         cast->next = cast->dueNs = 0;
     }
@@ -345,7 +345,7 @@ void Media::setScreenPeers(bool hd, bool confirmed, bool newViewer, bool vp8, bo
         return;
     // A viewer can leave and rejoin while the worker is encoding a frame.
     // Invalidate that result even if the new audience has identical capabilities.
-    ++cast->audienceVersion;
+    cast->bumpAudience();
     d->screenWake.stop();
     cast->forceKey = cast->refresh = true;
     cast->dueNs = cast->next = 0;
@@ -368,7 +368,7 @@ void Media::repairScreen(bool h264Failed) {
     if (!cast || !d->screenReady() || !d->liveMode())
         return;
     if (h264Failed && !cast->rejectH264) {
-        ++cast->audienceVersion;
+        cast->bumpAudience();
         cast->rejectH264 = true;
     } else {
         d->notePressure(d->clock.elapsed());

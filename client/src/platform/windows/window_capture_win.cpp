@@ -320,6 +320,7 @@ struct WindowCaptureWin::Impl {
         std::thread::id callbackThread{};
         std::atomic_bool stopped{false};
         std::atomic_bool paused{false};
+        std::atomic_bool readErrorActive{false};
         std::atomic<std::uint64_t> generationSeed{0};
         std::uint64_t activeGeneration = 0;
         ComPtr<WGC::IDirect3D11CaptureFramePool> framePool;
@@ -467,6 +468,7 @@ struct WindowCaptureWin::Impl {
                     poolSize = size;
                     activeGeneration = nextGeneration;
                     failures.reset();
+                    readErrorActive.store(false);
                     attached = true;
                 }
             }
@@ -495,6 +497,7 @@ struct WindowCaptureWin::Impl {
                     return;
                 paused.store(true);
                 failures.reset();
+                readErrorActive.store(false);
                 deliver = {};
                 cb = std::move(error);
                 if (closeNow)
@@ -600,12 +603,14 @@ struct WindowCaptureWin::Impl {
                     } else {
                         D3D11_TEXTURE2D_DESC desc{};
                         texture->GetDesc(&desc);
-                        const UINT copyW = std::min<UINT>(desc.Width, static_cast<UINT>(contentSize.Width));
-                        const UINT copyH = std::min<UINT>(desc.Height, static_cast<UINT>(contentSize.Height));
-                        if (!isBgraFormat(desc.Format) || copyW == 0 || copyH == 0 || copyW > 16384 ||
-                            copyH > 16384) {
+                        const bool oversized = contentSize.Width > 16384 || contentSize.Height > 16384;
+                        const bool cropped = static_cast<UINT>(contentSize.Width) > desc.Width ||
+                                             static_cast<UINT>(contentSize.Height) > desc.Height;
+                        if (!isBgraFormat(desc.Format) || oversized) {
                             readError = true;
-                        } else {
+                        } else if (!cropped) {
+                            const UINT copyW = static_cast<UINT>(contentSize.Width);
+                            const UINT copyH = static_cast<UINT>(contentSize.Height);
                             std::lock_guard<std::mutex> guard(d3dLock);
                             if (d3dDevice->GetDeviceRemovedReason() != S_OK) {
                                 deviceFailed = true;
@@ -669,15 +674,19 @@ struct WindowCaptureWin::Impl {
                 }
                 if (emptyContent) {
                     failures.reset();
+                    readErrorActive.store(false);
                     return;
                 }
                 if (!deviceFailed) {
                     if (!image.isNull()) {
                         failures.reset();
+                        readErrorActive.store(false);
                     } else if (readError) {
+                        readErrorActive.store(true);
                         failureExpired = failures.recordFailure(steadyMs());
                     }
-                    if (contentSize.Width > 0 && contentSize.Height > 0 &&
+                    if (contentSize.Width > 0 && contentSize.Height > 0 && contentSize.Width <= 16384 &&
+                        contentSize.Height <= 16384 &&
                         (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
                         poolSize = contentSize;
                         needRecreate = true;
@@ -812,6 +821,7 @@ void WindowCaptureWin::setPaused(bool paused) {
                 return;
             s->paused.store(true);
             s->failures.reset();
+            s->readErrorActive.store(false);
             handles = s->takePipelineLocked();
         }
         Impl::Session::schedulePipelineClose(s, std::move(handles));
@@ -852,6 +862,7 @@ void WindowCaptureWin::stop() {
         s->stopped.store(true);
         s->paused.store(true);
         s->failures.reset();
+        s->readErrorActive.store(false);
         s->deliver = {};
         s->error = {};
         handles = s->takePipelineLocked();
@@ -861,5 +872,10 @@ void WindowCaptureWin::stop() {
         });
     }
     Impl::Session::schedulePipelineClose(std::move(s), std::move(handles));
+}
+
+bool WindowCaptureWin::hasReadError() const {
+    auto s = d->session;
+    return s && s->readErrorActive.load();
 }
 } // namespace screen
