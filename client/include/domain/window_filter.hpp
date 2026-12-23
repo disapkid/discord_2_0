@@ -149,4 +149,59 @@ inline bool canReuseFrameCache(bool hasCachedFrame, bool hasReadError, std::uint
     return hasCachedFrame && (!hasReadError || cachedAudience == currentAudience);
 }
 
+struct WindowCaptureState {
+    FailureBudget failures;
+    bool minimized = false;
+    std::uint64_t errorEpoch = 0;
+
+    void reset(bool initiallyMinimized) {
+        failures.reset();
+        minimized = initiallyMinimized;
+        ++errorEpoch;
+    }
+
+    void syncTarget(bool targetMinimized, std::int64_t nowMs) {
+        if (targetMinimized) {
+            if (!minimized) {
+                minimized = true;
+                ++errorEpoch;
+            }
+            failures.reset();
+            return;
+        }
+        if (!minimized)
+            return;
+        minimized = false;
+        failures.recordFailure(nowMs);
+    }
+
+    bool recordEmptyFrame(bool targetMinimized, std::int64_t nowMs) {
+        if (targetMinimized) {
+            syncTarget(true, nowMs);
+            return false;
+        }
+        minimized = false;
+        ++errorEpoch;
+        return failures.recordFailure(nowMs);
+    }
+
+    bool recordFrameFailure(std::int64_t nowMs) {
+        minimized = false;
+        ++errorEpoch;
+        return failures.recordFailure(nowMs);
+    }
+
+    bool acceptValidFrame(std::uint64_t startEpoch) {
+        if (errorEpoch != startEpoch)
+            return false;
+        minimized = false;
+        failures.reset();
+        return true;
+    }
+
+    bool expired(std::int64_t nowMs) const {
+        return !minimized && failures.expired(nowMs);
+    }
+};
+
 } // namespace screen::picker

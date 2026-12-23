@@ -1053,6 +1053,105 @@ struct MediaTest {
         EXPECT_FALSE(cast2->announced);
         EXPECT_EQ(framesReceived, framesBeforeClose);
 
+        // 5. Selecting an already-minimized window must suspend the startup deadline
+        // before announcement across both WebRTC and WebSocket transports, then
+        // announce and stream once the window is restored.
+        HWND hwnd5 = createColoredWindow(L"Krug Initially Minimized Window", RGB(180, 40, 200));
+        ASSERT_TRUE(hwnd5 != nullptr);
+        pumpEvents();
+        ShowWindow(hwnd5, SW_MINIMIZE);
+        pumpEvents();
+        auto handle5 = waitForNativeWindow(hwnd5, "Krug Initially Minimized Window");
+        ASSERT_TRUE(handle5 != nullptr);
+
+        announced = false;
+        stopped = false;
+        errMsg.clear();
+        received = {};
+        const int beforeInitMinFrames = framesReceived;
+        int wsPacketsAfterRestore = 0;
+        auto wsRestoreConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsPacketsAfterRestore;
+        });
+
+        m.setRtc(true);
+        auto cast3 = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast3 != nullptr);
+        m.selectWindow(handle5, screen::FullHD60);
+        pumpEvents();
+        EXPECT_FALSE(announced);
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(cast3->sourceSuspended());
+
+        // Exceed the 10-second startup deadline on WebRTC while still minimized.
+        cast3->deadline = m.d->clock.elapsed() - 1;
+        m.d->capture(screenKind, cast3, m.d->clock.elapsed());
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(announced);
+        EXPECT_TRUE(errMsg.isEmpty());
+        EXPECT_GT(cast3->deadline, m.d->clock.elapsed());
+
+        // Exceed the 10-second startup deadline on WebSocket liveMode while still minimized.
+        m.setRtc(false);
+        m.d->screenHD = true;
+        m.d->screenVP8 = true;
+        cast3->deadline = m.d->clock.elapsed() - 1;
+        m.d->pumpScreen();
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(announced);
+        EXPECT_TRUE(errMsg.isEmpty());
+        EXPECT_EQ(wsPacketsAfterRestore, 0);
+        EXPECT_GT(cast3->deadline, m.d->clock.elapsed());
+
+        // Restore the window: WebSocket liveMode must announce and emit real packets.
+        ShowWindow(hwnd5, SW_RESTORE);
+        InvalidateRect(hwnd5, nullptr, TRUE);
+        UpdateWindow(hwnd5);
+        wait.restart();
+        while (!announced && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        EXPECT_TRUE(announced);
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(cast3->sourceSuspended());
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        m.setScreenPeers(true, true, true, true, true, false);
+        wait.restart();
+        while (wsPacketsAfterRestore == 0 && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_GT(wsPacketsAfterRestore, 0);
+        QObject::disconnect(wsRestoreConn);
+
+        // Switch to WebRTC and confirm the restored purple window renders cleanly.
+        m.setRtc(true);
+        wait.restart();
+        bool sawPurple = false;
+        while (!sawPurple && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast3->sink && !cast3->busy)
+                m.d->capture(screenKind, cast3, m.d->clock.elapsed());
+            if (framesReceived > beforeInitMinFrames && !received.isNull()) {
+                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                if (qRed(px) > 130 && qBlue(px) > 140 && qGreen(px) < 90)
+                    sawPurple = true;
+            }
+        }
+        EXPECT_TRUE(sawPurple);
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        m.stopVideo(screenKind);
+        DestroyWindow(hwnd5);
         DestroyWindow(hwnd4);
         DestroyWindow(hwnd2);
         m.stop();
@@ -1750,6 +1849,56 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_TRUE(canReuseFrameCache(true, false, 1, 2));
     EXPECT_TRUE(canReuseFrameCache(true, true, 1, 1));
     EXPECT_FALSE(canReuseFrameCache(true, true, 1, 2));
+
+    // Restored-window empty WGC frames count as a continuous failure streak rather
+    // than toggling minimized and resetting the 5-second budget on syncTarget().
+    screen::picker::WindowCaptureState state;
+    state.reset(false);
+    const std::uint64_t initialEpoch = state.errorEpoch;
+    EXPECT_TRUE(state.acceptValidFrame(initialEpoch));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_FALSE(state.expired(1000));
+
+    EXPECT_FALSE(state.recordEmptyFrame(false, 1000));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_GT(state.errorEpoch, initialEpoch);
+    EXPECT_FALSE(canReuseFrameCache(true, state.errorEpoch != initialEpoch, 1, 2));
+    state.syncTarget(false, 2000);
+    EXPECT_FALSE(state.recordEmptyFrame(false, 3500));
+    state.syncTarget(false, 4500);
+    EXPECT_FALSE(state.expired(5999));
+    EXPECT_TRUE(state.recordEmptyFrame(false, 6000));
+    EXPECT_TRUE(state.expired(6000));
+
+    // Brief valid-frame recovery resets the empty-frame failure budget.
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(20000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, 21000));
+    EXPECT_FALSE(state.expired(25999));
+
+    // Confirmed minimize resets the failure budget, suspends expiry indefinitely,
+    // and blocks in-flight pre-minimize frames even after a subsequent restore.
+    const std::uint64_t preMinEpoch = state.errorEpoch;
+    EXPECT_FALSE(state.recordEmptyFrame(true, 23000));
+    EXPECT_TRUE(state.minimized);
+    EXPECT_GT(state.errorEpoch, preMinEpoch);
+    EXPECT_FALSE(state.expired(100000));
+    const std::uint64_t minEpoch = state.errorEpoch;
+    state.syncTarget(false, 100000);
+    EXPECT_FALSE(state.minimized);
+    EXPECT_EQ(state.errorEpoch, minEpoch);
+    EXPECT_FALSE(state.acceptValidFrame(preMinEpoch));
+    EXPECT_FALSE(state.expired(104999));
+    EXPECT_TRUE(state.expired(105000));
+
+    // Initially minimized window starts suspended until restored.
+    state.reset(true);
+    EXPECT_TRUE(state.minimized);
+    EXPECT_FALSE(state.expired(200000));
+    state.syncTarget(false, 200000);
+    EXPECT_FALSE(state.minimized);
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(300000));
 }
 
 #ifdef Q_OS_WIN
