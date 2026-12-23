@@ -63,19 +63,19 @@ template <typename HandlerInterface, typename Sender, typename Args>
 class AgileTypedHandler final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>, HandlerInterface, FtmBase> {
   public:
-    explicit AgileTypedHandler(std::function<void()> fn) : fn_(std::move(fn)) {}
+    explicit AgileTypedHandler(std::function<void(Sender*)> fn) : fn_(std::move(fn)) {}
 
-    HRESULT STDMETHODCALLTYPE Invoke(Sender*, Args*) override {
+    HRESULT STDMETHODCALLTYPE Invoke(Sender* sender, Args*) override {
         try {
             if (fn_)
-                fn_();
+                fn_(sender);
         } catch (...) {
         }
         return S_OK;
     }
 
   private:
-    std::function<void()> fn_;
+    std::function<void(Sender*)> fn_;
 };
 
 struct WinRtThreadGuard {
@@ -260,7 +260,7 @@ BOOL CALLBACK enumWindowProc(HWND hwnd, LPARAM lParam) {
     token->item = item;
     std::weak_ptr<WindowToken> weakToken = token;
     auto handler = Make<AgileTypedHandler<ItemClosedHandler, WGC::IGraphicsCaptureItem, IInspectable>>(
-        [weakToken] {
+        [weakToken](WGC::IGraphicsCaptureItem*) {
             if (auto locked = weakToken.lock())
                 locked->notifyClosed();
         });
@@ -320,6 +320,8 @@ struct WindowCaptureWin::Impl {
         std::thread::id callbackThread{};
         std::atomic_bool stopped{false};
         std::atomic_bool paused{false};
+        std::atomic<std::uint64_t> generationSeed{0};
+        std::uint64_t activeGeneration = 0;
         ComPtr<WGC::IDirect3D11CaptureFramePool> framePool;
         ComPtr<WGC::IGraphicsCaptureSession> captureSession;
         EventRegistrationToken frameArrivedToken{};
@@ -383,6 +385,7 @@ struct WindowCaptureWin::Impl {
             out.session = std::move(captureSession);
             out.pool = std::move(framePool);
             out.token = std::exchange(frameArrivedToken, EventRegistrationToken{});
+            activeGeneration = 0;
             return out;
         }
 
@@ -432,12 +435,14 @@ struct WindowCaptureWin::Impl {
                 return false;
             }
 
+            const std::uint64_t nextGeneration = ++generationSeed;
             std::weak_ptr<Session> weakSelf = shared_from_this();
             auto arrived = Make<AgileTypedHandler<FrameArrivedHandler, WGC::IDirect3D11CaptureFramePool,
-                                                  IInspectable>>([weakSelf] {
-                if (auto self = weakSelf.lock())
-                    self->onFrameArrived();
-            });
+                                                  IInspectable>>(
+                [weakSelf, nextGeneration](WGC::IDirect3D11CaptureFramePool* sender) {
+                    if (auto self = weakSelf.lock())
+                        self->onFrameArrived(sender, nextGeneration);
+                });
             EventRegistrationToken nextToken{};
             if (!arrived || FAILED(nextPool->add_FrameArrived(arrived.Get(), &nextToken))) {
                 closeWinRt(nextPool.Get());
@@ -460,6 +465,7 @@ struct WindowCaptureWin::Impl {
                     captureSession = nextSession;
                     frameArrivedToken = nextToken;
                     poolSize = size;
+                    activeGeneration = nextGeneration;
                     failures.reset();
                     attached = true;
                 }
@@ -478,13 +484,12 @@ struct WindowCaptureWin::Impl {
             return true;
         }
 
-        void publishError(QString message, bool closeNow = true,
-                          WGC::IDirect3D11CaptureFramePool* expectedPool = nullptr) {
+        void publishError(QString message, bool closeNow = true, std::uint64_t expectedGeneration = 0) {
             std::function<void(QString)> cb;
             PipelineHandles handles;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
-                if (expectedPool && (paused.load() || framePool.Get() != expectedPool))
+                if (expectedGeneration != 0 && (paused.load() || activeGeneration != expectedGeneration))
                     return;
                 if (stopped.exchange(true))
                     return;
@@ -533,15 +538,17 @@ struct WindowCaptureWin::Impl {
             return true;
         }
 
-        void onFrameArrived() {
-            if (stopped.load() || paused.load() || !token || token->closed.load())
+        void onFrameArrived(WGC::IDirect3D11CaptureFramePool* sender, std::uint64_t generation) {
+            if (stopped.load() || paused.load() || !token || token->closed.load() || !sender)
                 return;
 
             ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
-                if (stopped.load() || paused.load())
+                if (stopped.load() || paused.load() || !framePool ||
+                    activeGeneration != generation || framePool.Get() != sender) {
                     return;
+                }
                 pool = framePool;
             }
             if (!pool)
@@ -657,7 +664,7 @@ struct WindowCaptureWin::Impl {
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.load() || paused.load() || token->closed.load() ||
-                    framePool.Get() != pool.Get()) {
+                    activeGeneration != generation || framePool.Get() != pool.Get()) {
                     return;
                 }
                 if (emptyContent) {
@@ -679,14 +686,14 @@ struct WindowCaptureWin::Impl {
             }
 
             if (deviceFailed || failureExpired) {
-                publishError("Не удалось продолжить захват выбранного окна.", false, pool.Get());
+                publishError("Не удалось продолжить захват выбранного окна.", false, generation);
                 return;
             }
             if (needRecreate) {
                 const HRESULT hr = pool->Recreate(
                     winrtDevice.Get(), WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, contentSize);
                 if (FAILED(hr)) {
-                    publishError("Не удалось продолжить захват выбранного окна.", false, pool.Get());
+                    publishError("Не удалось продолжить захват выбранного окна.", false, generation);
                     return;
                 }
             }
@@ -695,7 +702,7 @@ struct WindowCaptureWin::Impl {
 
             std::lock_guard<std::mutex> guard(stateLock);
             if (!stopped.load() && !paused.load() && !token->closed.load() &&
-                framePool.Get() == pool.Get() && deliver) {
+                activeGeneration == generation && framePool.Get() == pool.Get() && deliver) {
                 deliver(std::move(image));
             }
         }
@@ -710,16 +717,16 @@ struct WindowCaptureWin::Impl {
             auto s = session;
             if (!s)
                 return;
-            ComPtr<WGC::IDirect3D11CaptureFramePool> expiredPool;
+            std::uint64_t expiredGeneration = 0;
             {
                 std::lock_guard<std::mutex> guard(s->stateLock);
-                if (s->stopped.load() || s->paused.load() || !s->framePool)
+                if (s->stopped.load() || s->paused.load() || s->activeGeneration == 0)
                     return;
                 if (s->failures.expired(steadyMs()))
-                    expiredPool = s->framePool;
+                    expiredGeneration = s->activeGeneration;
             }
-            if (expiredPool) {
-                s->publishError("Не удалось продолжить захват выбранного окна.", true, expiredPool.Get());
+            if (expiredGeneration != 0) {
+                s->publishError("Не удалось продолжить захват выбранного окна.", true, expiredGeneration);
                 if (session == s && s->stopped.load())
                     failureWatch.stop();
             }

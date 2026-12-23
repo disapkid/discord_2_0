@@ -11,8 +11,10 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
     if (qtWindowCapture) {
         if (frame.isValid()) {
             lastWindowFrame = frame;
+            lastWindowAudience = audienceVersion;
             qtWindowInvalid.reset();
-        } else if (lastWindowFrame.isValid() && !qtWindowInvalid.recordFailure(now)) {
+        } else if (lastWindowFrame.isValid() && lastWindowAudience == audienceVersion &&
+                   !qtWindowInvalid.recordFailure(now)) {
             frame = lastWindowFrame;
         } else {
             lastWindowFrame = {};

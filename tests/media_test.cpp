@@ -627,6 +627,89 @@ struct MediaTest {
         cast->sink->setVideoFrame(QVideoFrame{});
         EXPECT_FALSE(cast->currentFrame(14000).isValid());
         m.stop();
+
+        // Audience changes (with preview active OR with an existing viewer) must
+        // never re-encode cached Qt frames while the sink is invalid, on either transport.
+        auto verifyAudienceInvalidatesCache = [](bool useRtc, bool withPreview) {
+            Media media;
+            media.d->running = true;
+            media.setRtc(useRtc);
+            media.d->profile = screen::FullHD60;
+            auto bcast = media.d->prepare(screenKind);
+            media.d->createSession(bcast);
+            bcast->qtWindowCapture = true;
+            if (withPreview)
+                media.setScreenPreview(true);
+
+            int rtcOut = 0, wsOut = 0;
+            QImage lastRtc;
+            QObject::connect(&media, &Media::rtcVideoOut, [&](int kind, const QImage& img) {
+                if (kind == screenKind && !img.isNull()) {
+                    ++rtcOut;
+                    lastRtc = img;
+                }
+            });
+            QObject::connect(&media, &Media::videoOut, [&](const QByteArray& packet) {
+                if (!packet.isEmpty())
+                    ++wsOut;
+            });
+
+            auto pump = [&] {
+                if (media.d->liveMode())
+                    media.d->pumpScreen();
+                else
+                    media.d->capture(screenKind, bcast, media.d->clock.elapsed());
+                media.d->pool.waitForDone();
+                QCoreApplication::processEvents();
+            };
+
+            QImage oldImg(320, 180, QImage::Format_RGB32);
+            oldImg.fill(QColor(210, 40, 40));
+            bcast->sink->setVideoFrame(QVideoFrame(oldImg));
+            pump();
+            ASSERT_TRUE(bcast->announced);
+
+            if (withPreview) {
+                // Local preview keeps sourceNeeded() == true while nobody is subscribed.
+                media.setScreenPeers(true, true, false, !useRtc, false);
+                media.d->previewScreen(bcast, media.d->clock.elapsed() + 200);
+                media.d->pool.waitForDone();
+                QCoreApplication::processEvents();
+                ASSERT_EQ(rtcOut, 0);
+                ASSERT_EQ(wsOut, 0);
+            } else {
+                // Existing viewer receives the initial red frame.
+                media.setScreenPeers(true, true, true, !useRtc, true);
+                pump();
+                ASSERT_EQ(useRtc ? rtcOut : wsOut, 1);
+            }
+
+            // Sink starts emitting invalid frames; then a new viewer subscribes.
+            bcast->sink->setVideoFrame(QVideoFrame{});
+            const int beforeNewViewer = useRtc ? rtcOut : wsOut;
+            media.setScreenPeers(true, true, true, !useRtc, true);
+            pump();
+            EXPECT_EQ(useRtc ? rtcOut : wsOut, beforeNewViewer);
+            EXPECT_EQ(useRtc ? wsOut : rtcOut, 0);
+
+            // Once the sink recovers with a fresh green frame, delivery resumes.
+            QImage freshImg(320, 180, QImage::Format_RGB32);
+            freshImg.fill(QColor(30, 200, 70));
+            bcast->sink->setVideoFrame(QVideoFrame(freshImg));
+            bcast->next = 0;
+            bcast->dueNs = 0;
+            bcast->refresh = true;
+            pump();
+            EXPECT_EQ(useRtc ? rtcOut : wsOut, beforeNewViewer + 1);
+            if (useRtc)
+                EXPECT_GT(qGreen(lastRtc.pixel(16, 16)), 150);
+            media.stop();
+        };
+
+        verifyAudienceInvalidatesCache(true, true);
+        verifyAudienceInvalidatesCache(false, true);
+        verifyAudienceInvalidatesCache(true, false);
+        verifyAudienceInvalidatesCache(false, false);
     }
 
 #ifdef Q_OS_WIN
@@ -765,7 +848,7 @@ struct MediaTest {
         EXPECT_TRUE(gotBlack);
 
         // 2b. Resizing while toggling pause/resume must not fail the active capture
-        // with RO_E_CLOSED from a superseded frame pool.
+        // with RO_E_CLOSED or out-of-order frames from a superseded frame pool.
         SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(40, 120, 220)));
         for (int i = 0; i < 3; ++i) {
             SetWindowPos(hwnd1, nullptr, 0, 0, 260 + i * 24, 170 + i * 16,
@@ -776,22 +859,29 @@ struct MediaTest {
             m.setScreenPeers(true, true, true, true, true, false);
             pumpEvents();
         }
-        const int beforeResized = framesReceived;
-        bool gotBlue = false;
-        wait.restart();
-        while (!gotBlue && !stopped && wait.elapsed() < 5000) {
-            pumpEvents();
-            if (cast->sink && !cast->busy)
-                m.d->capture(screenKind, cast, m.d->clock.elapsed());
-            if (framesReceived > beforeResized && !received.isNull()) {
-                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
-                if (qBlue(px) > 150 && qRed(px) < 100)
-                    gotBlue = true;
+        auto waitForColor = [&](auto matches) {
+            const int startCount = framesReceived;
+            bool matched = false;
+            wait.restart();
+            while (!matched && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (cast->sink && !cast->busy)
+                    m.d->capture(screenKind, cast, m.d->clock.elapsed());
+                if (framesReceived > startCount && !received.isNull()) {
+                    const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                    if (matches(px))
+                        matched = true;
+                }
             }
-        }
+            return matched;
+        };
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qBlue(px) > 150 && qRed(px) < 100; }));
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(220, 170, 30)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qRed(px) > 160 && qGreen(px) > 120 && qBlue(px) < 90; }));
         EXPECT_FALSE(stopped);
         EXPECT_TRUE(errMsg.isEmpty());
-        EXPECT_TRUE(gotBlue);
 
         // 3. Pausing clears cached frames; closing hwnd1 and immediately creating a
         // same-class/same-thread replacement window must stop the stream without

@@ -118,6 +118,7 @@ struct Broadcast {
     QImage latest;
 #endif
     QVideoFrame lastWindowFrame;
+    quint64 lastWindowAudience = 0;
     screen::picker::FailureBudget qtWindowInvalid;
     bool qtWindowCapture = false;
     struct Frame {
