@@ -618,11 +618,12 @@ struct WindowCaptureWin::Impl {
                 ComPtr<WGC::IDirect3D11CaptureFrame> next;
                 const HRESULT hr = pool->TryGetNextFrame(next.GetAddressOf());
                 if (FAILED(hr)) {
-                    if (hr == RO_E_CLOSED) {
-                        if (latest)
-                            closeWinRt(latest.Get());
-                        return;
+                    if (latest) {
+                        closeWinRt(latest.Get());
+                        latest.Reset();
                     }
+                    if (hr == RO_E_CLOSED)
+                        return;
                     readError = true;
                     break;
                 }
@@ -734,11 +735,11 @@ struct WindowCaptureWin::Impl {
                     return;
                 }
                 if (!deviceFailed) {
-                    if (!image.isNull()) {
-                        failures.reset();
-                    } else if (readError) {
+                    if (readError) {
                         ++errorEpoch;
                         failureExpired = failures.recordFailure(steadyMs());
+                    } else if (!image.isNull()) {
+                        failures.reset();
                     }
                     if (!needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
                         contentSize.Width <= 16384 && contentSize.Height <= 16384 &&
@@ -771,7 +772,7 @@ struct WindowCaptureWin::Impl {
                     return;
                 }
             }
-            if (image.isNull())
+            if (image.isNull() || readError)
                 return;
 
             std::lock_guard<std::mutex> guard(stateLock);
