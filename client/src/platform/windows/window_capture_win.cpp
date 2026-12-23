@@ -329,6 +329,7 @@ struct WindowCaptureWin::Impl {
         std::thread::id callbackThread{};
         std::atomic_bool stopped{false};
         std::atomic_bool paused{false};
+        std::atomic_bool minimized{false};
         std::atomic<std::uint64_t> errorEpoch{0};
         std::atomic<std::uint64_t> generationSeed{0};
         std::uint64_t activeGeneration = 0;
@@ -447,13 +448,14 @@ struct WindowCaptureWin::Impl {
             if (!token || !token->item || token->closed.load() || !winrtDevice)
                 return false;
 
-            ABI::Windows::Graphics::SizeInt32 size = requestedSize;
-            if (size.Width <= 0 || size.Height <= 0) {
-                if (FAILED(token->item->get_Size(&size)))
+            ABI::Windows::Graphics::SizeInt32 rawSize = requestedSize;
+            if (rawSize.Width <= 0 || rawSize.Height <= 0) {
+                if (FAILED(token->item->get_Size(&rawSize)))
                     return false;
             }
-            size.Width = std::max<INT32>(1, size.Width);
-            size.Height = std::max<INT32>(1, size.Height);
+            const bool initiallyMinimized = rawSize.Width <= 0 || rawSize.Height <= 0;
+            ABI::Windows::Graphics::SizeInt32 size{std::max<INT32>(1, rawSize.Width),
+                                                   std::max<INT32>(1, rawSize.Height)};
 
             ComPtr<WGC::IDirect3D11CaptureFramePoolStatics2> statics;
             if (FAILED(RoGetActivationFactory(
@@ -508,7 +510,12 @@ struct WindowCaptureWin::Impl {
                     frameArrivedToken = nextToken;
                     poolSize = size;
                     activeGeneration = nextGeneration;
-                    failures.reset();
+                    if (expectedGeneration == 0) {
+                        failures.reset();
+                        minimized.store(initiallyMinimized);
+                    } else {
+                        minimized.store(false);
+                    }
                     attached = true;
                 }
             }
@@ -551,6 +558,7 @@ struct WindowCaptureWin::Impl {
                 if (stopped.exchange(true))
                     return;
                 paused.store(true);
+                minimized.store(false);
                 failures.reset();
                 deliver = {};
                 cb = std::move(error);
@@ -733,14 +741,21 @@ struct WindowCaptureWin::Impl {
                 }
                 if (emptyContent) {
                     failures.reset();
+                    minimized.store(true);
                     ++errorEpoch;
                     return;
                 }
                 if (!deviceFailed) {
                     if (readError) {
+                        minimized.store(false);
+                        ++errorEpoch;
+                        failureExpired = failures.recordFailure(steadyMs());
+                    } else if (needReopen) {
+                        minimized.store(false);
                         ++errorEpoch;
                         failureExpired = failures.recordFailure(steadyMs());
                     } else if (!image.isNull()) {
+                        minimized.store(false);
                         failures.reset();
                     }
                     if (!needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
@@ -780,7 +795,8 @@ struct WindowCaptureWin::Impl {
 
             std::lock_guard<std::mutex> guard(stateLock);
             if (!stopped.load() && !paused.load() && !token->closed.load() &&
-                activeGeneration == generation && framePool.Get() == pool.Get() && deliver) {
+                activeGeneration == generation && framePool.Get() == pool.Get() &&
+                frameEpoch == errorEpoch.load() && deliver) {
                 deliver(std::move(image), frameEpoch);
             }
         }
@@ -890,6 +906,7 @@ void WindowCaptureWin::setPaused(bool paused) {
             if (s->stopped.load() || s->paused.load())
                 return;
             s->paused.store(true);
+            s->minimized.store(false);
             s->failures.reset();
             handles = s->takePipelineLocked();
         }
@@ -931,6 +948,7 @@ void WindowCaptureWin::stop() {
         std::unique_lock<std::mutex> guard(s->stateLock);
         s->stopped.store(true);
         s->paused.store(true);
+        s->minimized.store(false);
         s->failures.reset();
         s->deliver = {};
         s->error = {};
@@ -947,5 +965,10 @@ void WindowCaptureWin::stop() {
 std::uint64_t WindowCaptureWin::readErrorEpoch() const {
     auto s = d->session;
     return s ? s->errorEpoch.load() : 0;
+}
+
+bool WindowCaptureWin::isMinimized() const {
+    auto s = d->session;
+    return s && s->minimized.load();
 }
 } // namespace screen

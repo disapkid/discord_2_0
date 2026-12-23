@@ -133,6 +133,7 @@ struct Broadcast {
     Frame currentFrame(qint64 now);
     void pauseSource(bool paused);
     void bumpAudience();
+    bool sourceSuspended() const;
     qint64 dueNs = 0, statsSince = -1;
     quint64 audienceVersion = 0;
     int sentFrames = 0;

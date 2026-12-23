@@ -52,6 +52,14 @@ void Broadcast::bumpAudience() {
 #endif
 }
 
+bool Broadcast::sourceSuspended() const {
+#ifdef Q_OS_WIN
+    return nativeWindow && nativeWindow->isMinimized();
+#else
+    return false;
+#endif
+}
+
 void Broadcast::pauseSource(bool paused) {
 #ifdef Q_OS_WIN
     if (native) {

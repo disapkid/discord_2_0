@@ -950,6 +950,33 @@ struct MediaTest {
         EXPECT_FALSE(stopped);
         EXPECT_TRUE(errMsg.isEmpty());
 
+        // 2c. Minimizing the window keeps the broadcast alive and restores cleanly.
+        ShowWindow(hwnd1, SW_MINIMIZE);
+        wait.restart();
+        while (!cast->sourceSuspended() && wait.elapsed() < 500)
+            pumpEvents();
+        if (cast->sourceSuspended()) {
+            const int beforeMinSub = framesReceived;
+            m.setScreenPeers(true, true, true, true, true, false);
+            {
+                std::lock_guard<std::mutex> lock(cast->frameLock);
+                EXPECT_TRUE(cast->latest.isNull());
+            }
+            cast->deadline = m.d->clock.elapsed() - 1;
+            m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            pumpEvents();
+            EXPECT_FALSE(stopped);
+            EXPECT_EQ(framesReceived, beforeMinSub);
+            EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+        }
+        ShowWindow(hwnd1, SW_RESTORE);
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(30, 190, 180)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qGreen(px) > 140 && qBlue(px) > 130 && qRed(px) < 90; }));
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+
         // 3. Pausing clears cached frames; closing hwnd1 and immediately creating a
         // same-class/same-thread replacement window must stop the stream without
         // emitting stale pre-pause imagery or frames from the replacement window.

@@ -31,6 +31,7 @@ class WindowCaptureWin final {
     void setPaused(bool paused);
     void stop();
     std::uint64_t readErrorEpoch() const;
+    bool isMinimized() const;
 
   private:
     struct Impl;
