@@ -455,15 +455,27 @@ struct WindowCaptureWin::Impl {
         }
 
         void syncWindowState() {
-            if (stopped.load() || paused.load() || !isTargetMinimized())
-                return;
-            std::lock_guard<std::mutex> guard(stateLock);
             if (stopped.load() || paused.load())
                 return;
-            if (!minimized.exchange(true)) {
-                failures.reset();
-                ++errorEpoch;
+            if (isTargetMinimized()) {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (stopped.load() || paused.load())
+                    return;
+                if (!minimized.exchange(true)) {
+                    failures.reset();
+                    ++errorEpoch;
+                }
+                return;
             }
+            if (!minimized.load())
+                return;
+            // Transitioned out of minimized: stop suspending scheduler deadline and
+            // start a bounded wait for the first fresh frame while keeping errorEpoch
+            // unchanged so pre-minimize cache stays invalid for new audiences.
+            std::lock_guard<std::mutex> guard(stateLock);
+            if (stopped.load() || paused.load() || !minimized.exchange(false))
+                return;
+            failures.recordFailure(steadyMs());
         }
 
         bool openPipeline(ABI::Windows::Graphics::SizeInt32 requestedSize = {0, 0},
@@ -632,6 +644,7 @@ struct WindowCaptureWin::Impl {
                 return;
 
             ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
+            std::uint64_t startEpoch = 0;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.load() || paused.load() || !framePool ||
@@ -639,6 +652,7 @@ struct WindowCaptureWin::Impl {
                     return;
                 }
                 pool = framePool;
+                startEpoch = errorEpoch.load();
             }
             if (!pool)
                 return;
@@ -755,6 +769,11 @@ struct WindowCaptureWin::Impl {
             if (readError && !deviceFailed && d3dDevice->GetDeviceRemovedReason() != S_OK)
                 deviceFailed = true;
 
+            if (!emptyContent && !readError && !deviceFailed && !image.isNull() && isTargetMinimized()) {
+                syncWindowState();
+                return;
+            }
+
             bool failureExpired = false;
             std::uint64_t frameEpoch = 0;
             {
@@ -779,6 +798,8 @@ struct WindowCaptureWin::Impl {
                         ++errorEpoch;
                         failureExpired = failures.recordFailure(steadyMs());
                     } else if (!image.isNull()) {
+                        if (errorEpoch.load() != startEpoch)
+                            return;
                         minimized.store(false);
                         failures.reset();
                     }
