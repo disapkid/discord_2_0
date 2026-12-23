@@ -117,6 +117,7 @@ struct Broadcast {
     std::mutex frameLock;
     QImage latest;
     quint64 latestAudience = 0;
+    std::uint64_t latestErrorEpoch = 0;
     std::atomic<quint64> currentAudience{0};
 #endif
     QVideoFrame lastWindowFrame;

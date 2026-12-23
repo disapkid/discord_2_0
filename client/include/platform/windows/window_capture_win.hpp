@@ -4,6 +4,7 @@
 #include <QList>
 #include <QString>
 #include <QtGlobal>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -25,10 +26,11 @@ class WindowCaptureWin final {
   public:
     WindowCaptureWin();
     ~WindowCaptureWin();
-    void start(WindowHandle handle, std::function<void(QImage)> frame, std::function<void(QString)> error);
+    void start(WindowHandle handle, std::function<void(QImage, std::uint64_t)> frame,
+               std::function<void(QString)> error);
     void setPaused(bool paused);
     void stop();
-    bool hasReadError() const;
+    std::uint64_t readErrorEpoch() const;
 
   private:
     struct Impl;

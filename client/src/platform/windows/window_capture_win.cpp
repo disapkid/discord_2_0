@@ -329,7 +329,7 @@ struct WindowCaptureWin::Impl {
         std::thread::id callbackThread{};
         std::atomic_bool stopped{false};
         std::atomic_bool paused{false};
-        std::atomic_bool readErrorActive{false};
+        std::atomic<std::uint64_t> errorEpoch{0};
         std::atomic<std::uint64_t> generationSeed{0};
         std::uint64_t activeGeneration = 0;
         ComPtr<WGC::IDirect3D11CaptureFramePool> framePool;
@@ -338,7 +338,7 @@ struct WindowCaptureWin::Impl {
         std::vector<PipelineHandles> retiredPipelines;
         ABI::Windows::Graphics::SizeInt32 poolSize{0, 0};
         picker::FailureBudget failures;
-        std::function<void(QImage)> deliver;
+        std::function<void(QImage, std::uint64_t)> deliver;
         std::function<void(QString)> error;
 
         ~Session() {
@@ -509,7 +509,6 @@ struct WindowCaptureWin::Impl {
                     poolSize = size;
                     activeGeneration = nextGeneration;
                     failures.reset();
-                    readErrorActive.store(false);
                     attached = true;
                 }
             }
@@ -553,7 +552,6 @@ struct WindowCaptureWin::Impl {
                     return;
                 paused.store(true);
                 failures.reset();
-                readErrorActive.store(false);
                 deliver = {};
                 cb = std::move(error);
                 if (closeNow)
@@ -733,15 +731,13 @@ struct WindowCaptureWin::Impl {
                 }
                 if (emptyContent) {
                     failures.reset();
-                    readErrorActive.store(false);
                     return;
                 }
                 if (!deviceFailed) {
                     if (!image.isNull()) {
                         failures.reset();
-                        readErrorActive.store(false);
                     } else if (readError) {
-                        readErrorActive.store(true);
+                        ++errorEpoch;
                         failureExpired = failures.recordFailure(steadyMs());
                     }
                     if (!needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
@@ -781,7 +777,7 @@ struct WindowCaptureWin::Impl {
             std::lock_guard<std::mutex> guard(stateLock);
             if (!stopped.load() && !paused.load() && !token->closed.load() &&
                 activeGeneration == generation && framePool.Get() == pool.Get() && deliver) {
-                deliver(std::move(image));
+                deliver(std::move(image), errorEpoch.load());
             }
         }
     };
@@ -816,7 +812,7 @@ struct WindowCaptureWin::Impl {
 WindowCaptureWin::WindowCaptureWin() : d(std::make_unique<Impl>()) {}
 WindowCaptureWin::~WindowCaptureWin() { stop(); }
 
-void WindowCaptureWin::start(WindowHandle handle, std::function<void(QImage)> frame,
+void WindowCaptureWin::start(WindowHandle handle, std::function<void(QImage, std::uint64_t)> frame,
                              std::function<void(QString)> error) {
     stop();
     if (!handle || !handle->item) {
@@ -891,7 +887,6 @@ void WindowCaptureWin::setPaused(bool paused) {
                 return;
             s->paused.store(true);
             s->failures.reset();
-            s->readErrorActive.store(false);
             handles = s->takePipelineLocked();
         }
         Impl::Session::schedulePipelineClose(s, std::move(handles));
@@ -933,7 +928,6 @@ void WindowCaptureWin::stop() {
         s->stopped.store(true);
         s->paused.store(true);
         s->failures.reset();
-        s->readErrorActive.store(false);
         s->deliver = {};
         s->error = {};
         handles = s->takePipelineLocked();
@@ -946,8 +940,8 @@ void WindowCaptureWin::stop() {
     Impl::Session::schedulePipelineClose(std::move(s), std::move(handles));
 }
 
-bool WindowCaptureWin::hasReadError() const {
+std::uint64_t WindowCaptureWin::readErrorEpoch() const {
     auto s = d->session;
-    return s && s->readErrorActive.load();
+    return s ? s->errorEpoch.load() : 0;
 }
 } // namespace screen

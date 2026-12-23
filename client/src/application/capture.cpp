@@ -4,8 +4,9 @@ Broadcast::Frame Broadcast::currentFrame(qint64 now) {
 #ifdef Q_OS_WIN
     if (nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
-        if (!screen::picker::canReuseFrameCache(!latest.isNull(), nativeWindow->hasReadError(),
-                                               latestAudience, audienceVersion)) {
+        const bool hasReadError = nativeWindow->readErrorEpoch() != latestErrorEpoch;
+        if (!screen::picker::canReuseFrameCache(!latest.isNull(), hasReadError, latestAudience,
+                                               audienceVersion)) {
             latest = {};
         }
         return {{}, latest};
@@ -36,9 +37,13 @@ void Broadcast::bumpAudience() {
     ++audienceVersion;
 #ifdef Q_OS_WIN
     currentAudience.store(audienceVersion);
-    if (nativeWindow && nativeWindow->hasReadError()) {
+    if (nativeWindow) {
         std::lock_guard<std::mutex> lock(frameLock);
-        latest = {};
+        const bool hasReadError = nativeWindow->readErrorEpoch() != latestErrorEpoch;
+        if (!screen::picker::canReuseFrameCache(!latest.isNull(), hasReadError, latestAudience,
+                                               audienceVersion)) {
+            latest = {};
+        }
     }
 #endif
 }
@@ -143,7 +148,6 @@ void Media::Impl::openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* d
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
                 cast->latest = std::move(frame);
-                cast->latestAudience = cast->currentAudience.load();
             }
             ++cast->captured;
             if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
@@ -237,11 +241,12 @@ void Media::Impl::openWindow(const std::shared_ptr<Broadcast>& cast, screen::Win
     cast->nativeWindow = std::make_unique<screen::WindowCaptureWin>();
     cast->nativeWindow->start(
         std::move(handle),
-        [this, cast](QImage frame) {
+        [this, cast](QImage frame, std::uint64_t errorEpoch) {
             {
                 std::lock_guard<std::mutex> lock(cast->frameLock);
                 cast->latest = std::move(frame);
                 cast->latestAudience = cast->currentAudience.load();
+                cast->latestErrorEpoch = errorEpoch;
             }
             ++cast->captured;
             if (cast->fresh.exchange(true) || cast->wakePosted.exchange(true))
