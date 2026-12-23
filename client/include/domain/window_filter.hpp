@@ -179,18 +179,20 @@ struct WindowCaptureState {
         return true;
     }
 
-    bool recordEmptyFrame(bool targetMinimized, std::int64_t nowMs) {
+    bool recordEmptyFrame(bool targetMinimized, std::uint64_t startEpoch, std::int64_t nowMs) {
+        if (minimized || errorEpoch != startEpoch)
+            return false;
         if (targetMinimized) {
             syncTarget(true, nowMs);
             return false;
         }
-        minimized = false;
         ++errorEpoch;
         return failures.recordFailure(nowMs);
     }
 
-    bool recordFrameFailure(std::int64_t nowMs) {
-        minimized = false;
+    bool recordFrameFailure(std::uint64_t startEpoch, std::int64_t nowMs) {
+        if (minimized || errorEpoch != startEpoch)
+            return false;
         ++errorEpoch;
         return failures.recordFailure(nowMs);
     }

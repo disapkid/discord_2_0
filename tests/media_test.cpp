@@ -1879,31 +1879,37 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_FALSE(state.minimized);
     EXPECT_FALSE(state.expired(1000));
 
-    EXPECT_FALSE(state.recordEmptyFrame(false, 1000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 1000));
     EXPECT_FALSE(state.minimized);
     EXPECT_GT(state.errorEpoch, initialEpoch);
     EXPECT_FALSE(canReuseFrameCache(true, state.errorEpoch != initialEpoch, 1, 2));
     state.syncTarget(false, 2000);
-    EXPECT_FALSE(state.recordEmptyFrame(false, 3500));
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 3500));
     state.syncTarget(false, 4500);
     EXPECT_FALSE(state.expired(5999));
-    EXPECT_TRUE(state.recordEmptyFrame(false, 6000));
+    EXPECT_TRUE(state.recordEmptyFrame(false, state.errorEpoch, 6000));
     EXPECT_TRUE(state.expired(6000));
 
     // Brief valid-frame recovery resets the empty-frame failure budget.
     EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
     EXPECT_FALSE(state.expired(20000));
-    EXPECT_FALSE(state.recordEmptyFrame(false, 21000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 21000));
     EXPECT_FALSE(state.expired(25999));
 
     // Confirmed minimize resets the failure budget, suspends expiry indefinitely,
-    // and blocks frames started before or during minimize even after restore.
+    // ignores delayed readError/emptyFrame results from pre-minimize epochs without
+    // clearing minimized, and blocks pre-minimize/minimized frames even after restore.
     const std::uint64_t preMinEpoch = state.errorEpoch;
-    EXPECT_FALSE(state.recordEmptyFrame(true, 23000));
+    EXPECT_FALSE(state.recordEmptyFrame(true, preMinEpoch, 23000));
     EXPECT_TRUE(state.minimized);
     EXPECT_GT(state.errorEpoch, preMinEpoch);
     EXPECT_FALSE(state.expired(100000));
     const std::uint64_t minEpoch = state.errorEpoch;
+    EXPECT_FALSE(state.recordFrameFailure(preMinEpoch, 24000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, preMinEpoch, 25000));
+    EXPECT_FALSE(state.recordFrameFailure(minEpoch, 26000));
+    EXPECT_TRUE(state.minimized);
+    EXPECT_EQ(state.errorEpoch, minEpoch);
     EXPECT_FALSE(state.acceptValidFrame(minEpoch));
     EXPECT_TRUE(state.syncTarget(false, 100000));
     EXPECT_FALSE(state.minimized);

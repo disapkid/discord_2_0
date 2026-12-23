@@ -819,26 +819,30 @@ struct WindowCaptureWin::Impl {
                     activeGeneration != generation || framePool.Get() != pool.Get()) {
                     return;
                 }
-                if (emptyContent) {
-                    failureExpired = captureState.recordEmptyFrame(targetMinimized, steadyMs());
-                    publishStateLocked();
-                    if (!failureExpired)
+                if (!deviceFailed) {
+                    // Discard results from frames started before a state/minimize transition
+                    // so a delayed readError or empty frame can never clear minimized state.
+                    if (captureState.minimized || captureState.errorEpoch != startEpoch)
                         return;
-                } else if (!deviceFailed) {
-                    if (readError || needReopen) {
-                        failureExpired = captureState.recordFrameFailure(steadyMs());
+                    if (targetMinimized) {
+                        captureState.syncTarget(true, steadyMs());
+                        publishStateLocked();
+                        return;
+                    }
+                    if (emptyContent) {
+                        failureExpired = captureState.recordEmptyFrame(false, startEpoch, steadyMs());
+                        publishStateLocked();
+                        if (!failureExpired)
+                            return;
+                    } else if (readError || needReopen) {
+                        failureExpired = captureState.recordFrameFailure(startEpoch, steadyMs());
                         publishStateLocked();
                     } else if (!image.isNull()) {
-                        if (targetMinimized) {
-                            captureState.syncTarget(true, steadyMs());
-                            publishStateLocked();
-                            return;
-                        }
                         if (!captureState.acceptValidFrame(startEpoch))
                             return;
                         publishStateLocked();
                     }
-                    if (!needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
+                    if (!emptyContent && !needReopen && contentSize.Width > 0 && contentSize.Height > 0 &&
                         contentSize.Width <= 16384 && contentSize.Height <= 16384 &&
                         (contentSize.Width != poolSize.Width || contentSize.Height != poolSize.Height)) {
                         poolSize = contentSize;
