@@ -4,12 +4,24 @@
 #include <QObject>
 #include <QString>
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <random>
 #include "application/media.hpp"
 #include "application/detail/media_state.hpp"
+#include "domain/window_filter.hpp"
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <qt_windows.h>
+#ifdef small
+#undef small
+#endif
+#endif
 
 struct MediaTest {
     static void downsampledStream() {
@@ -569,6 +581,668 @@ struct MediaTest {
         ASSERT_TRUE(sent == 3 && announced == 1 && !cast->busy && !m.d->screenWake.isActive());
         m.stop();
     }
+
+    static void qtWindowRetainsLastValidFrame() {
+        Media m;
+        m.d->running = true;
+        auto cast = m.d->prepare(screenKind);
+        m.d->createSession(cast);
+        cast->qtWindowCapture = true;
+
+        QImage source(320, 180, QImage::Format_RGB32);
+        source.fill(QColor(40, 180, 90));
+        cast->sink->setVideoFrame(QVideoFrame(source));
+        auto first = cast->currentFrame(0);
+        ASSERT_TRUE(first.isValid());
+        EXPECT_GT(qGreen(first.toImage().pixel(16, 16)), 150);
+
+        // Brief invalid frames hold the last valid frame instead of turning black.
+        cast->sink->setVideoFrame(QVideoFrame{});
+        auto held1 = cast->currentFrame(1000);
+        ASSERT_TRUE(held1.isValid());
+        EXPECT_GT(qGreen(held1.toImage().pixel(16, 16)), 150);
+        auto held2 = cast->currentFrame(5999);
+        ASSERT_TRUE(held2.isValid());
+
+        // Recovery before the timeout expires resets the failure streak.
+        QImage recovered(320, 180, QImage::Format_RGB32);
+        recovered.fill(QColor(30, 80, 210));
+        cast->sink->setVideoFrame(QVideoFrame(recovered));
+        auto live = cast->currentFrame(6000);
+        ASSERT_TRUE(live.isValid());
+        EXPECT_GT(qBlue(live.toImage().pixel(16, 16)), 180);
+
+        // Continuous invalid frames past the 5s limit must stop substituting the cache
+        // so stream.cpp can detect the dead source and raise a timeout error.
+        cast->sink->setVideoFrame(QVideoFrame{});
+        ASSERT_TRUE(cast->currentFrame(7000).isValid());
+        ASSERT_TRUE(cast->currentFrame(11999).isValid());
+        EXPECT_FALSE(cast->currentFrame(12000).isValid());
+
+        // Pausing the source clears cached Qt window frames so a future viewer
+        // never receives stale pre-pause imagery if the source later fails.
+        cast->sink->setVideoFrame(QVideoFrame(recovered));
+        ASSERT_TRUE(cast->currentFrame(13000).isValid());
+        cast->pauseSource(true);
+        cast->sink->setVideoFrame(QVideoFrame{});
+        EXPECT_FALSE(cast->currentFrame(14000).isValid());
+        m.stop();
+
+        // Audience changes (with preview active OR with an existing viewer) must
+        // never re-encode cached Qt frames while the sink is invalid, on either transport.
+        auto verifyAudienceInvalidatesCache = [](bool useRtc, bool withPreview) {
+            Media media;
+            media.d->running = true;
+            media.setRtc(useRtc);
+            media.d->profile = screen::FullHD60;
+            auto bcast = media.d->prepare(screenKind);
+            media.d->createSession(bcast);
+            bcast->qtWindowCapture = true;
+            if (withPreview)
+                media.setScreenPreview(true);
+
+            int rtcOut = 0, wsOut = 0;
+            QImage lastRtc;
+            QObject::connect(&media, &Media::rtcVideoOut, [&](int kind, const QImage& img) {
+                if (kind == screenKind && !img.isNull()) {
+                    ++rtcOut;
+                    lastRtc = img;
+                }
+            });
+            QObject::connect(&media, &Media::videoOut, [&](const QByteArray& packet) {
+                if (!packet.isEmpty())
+                    ++wsOut;
+            });
+
+            auto pump = [&] {
+                if (media.d->liveMode())
+                    media.d->pumpScreen();
+                else
+                    media.d->capture(screenKind, bcast, media.d->clock.elapsed());
+                media.d->pool.waitForDone();
+                QCoreApplication::processEvents();
+            };
+
+            QImage oldImg(320, 180, QImage::Format_RGB32);
+            oldImg.fill(QColor(210, 40, 40));
+            bcast->sink->setVideoFrame(QVideoFrame(oldImg));
+            pump();
+            ASSERT_TRUE(bcast->announced);
+
+            if (withPreview) {
+                // Local preview keeps sourceNeeded() == true while nobody is subscribed.
+                media.setScreenPeers(true, true, false, !useRtc, false);
+                media.d->previewScreen(bcast, media.d->clock.elapsed() + 200);
+                media.d->pool.waitForDone();
+                QCoreApplication::processEvents();
+                ASSERT_EQ(rtcOut, 0);
+                ASSERT_EQ(wsOut, 0);
+            } else {
+                // Existing viewer receives the initial red frame.
+                media.setScreenPeers(true, true, true, !useRtc, true);
+                pump();
+                ASSERT_EQ(useRtc ? rtcOut : wsOut, 1);
+            }
+
+            // Sink starts emitting invalid frames; then a new viewer subscribes.
+            bcast->sink->setVideoFrame(QVideoFrame{});
+            const int beforeNewViewer = useRtc ? rtcOut : wsOut;
+            media.setScreenPeers(true, true, true, !useRtc, true);
+            pump();
+            EXPECT_EQ(useRtc ? rtcOut : wsOut, beforeNewViewer);
+            EXPECT_EQ(useRtc ? wsOut : rtcOut, 0);
+
+            // Once the sink recovers with a fresh green frame, delivery resumes.
+            QImage freshImg(320, 180, QImage::Format_RGB32);
+            freshImg.fill(QColor(30, 200, 70));
+            bcast->sink->setVideoFrame(QVideoFrame(freshImg));
+            bcast->next = 0;
+            bcast->dueNs = 0;
+            bcast->refresh = true;
+            pump();
+            EXPECT_EQ(useRtc ? rtcOut : wsOut, beforeNewViewer + 1);
+            if (useRtc)
+                EXPECT_GT(qGreen(lastRtc.pixel(16, 16)), 150);
+            media.stop();
+        };
+
+        verifyAudienceInvalidatesCache(true, true);
+        verifyAudienceInvalidatesCache(false, true);
+        verifyAudienceInvalidatesCache(true, false);
+        verifyAudienceInvalidatesCache(false, false);
+    }
+
+#ifdef Q_OS_WIN
+    static LRESULT CALLBACK krugTestWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            const auto color = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            HBRUSH brush = CreateSolidBrush(color);
+            FillRect(dc, &client, brush);
+            DeleteObject(brush);
+            if (color == RGB(40, 120, 220)) {
+                HBRUSH marker = CreateSolidBrush(RGB(240, 220, 20));
+                RECT rightEdge{std::max<LONG>(client.left, client.right - 24), client.top, client.right,
+                               client.bottom};
+                RECT bottomEdge{client.left, std::max<LONG>(client.top, client.bottom - 24), client.right,
+                                client.bottom};
+                FillRect(dc, &rightEdge, marker);
+                FillRect(dc, &bottomEdge, marker);
+                DeleteObject(marker);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    static void nativeWindowsFullCycle() {
+        const wchar_t* clsName = L"KrugNativeCaptureTestWnd";
+        WNDCLASSW wc{};
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = krugTestWindowProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = clsName;
+        RegisterClassW(&wc);
+
+        auto createColoredWindow = [&](const wchar_t* title, COLORREF color) {
+            HWND w = CreateWindowExW(0, clsName, title, WS_OVERLAPPEDWINDOW, 40, 40, 240, 160, nullptr,
+                                     nullptr, wc.hInstance, nullptr);
+            if (w) {
+                SetWindowLongPtrW(w, GWLP_USERDATA, static_cast<LONG_PTR>(color));
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                UpdateWindow(w);
+            }
+            return w;
+        };
+
+        auto pumpEvents = [] {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        auto waitForNativeWindow = [&](HWND target, const QString& expectedTitle) {
+            std::shared_ptr<void> found;
+            QElapsedTimer timer;
+            timer.start();
+            while (!found && timer.elapsed() < 2000) {
+                pumpEvents();
+                for (const auto& entry : Media::nativeWindows()) {
+                    if (entry.id == reinterpret_cast<quintptr>(target)) {
+                        EXPECT_EQ(entry.title, expectedTitle);
+                        found = entry.handle;
+                        break;
+                    }
+                }
+                if (!found)
+                    Sleep(15);
+            }
+            return found;
+        };
+
+        HWND hwnd1 = createColoredWindow(L"Krug Native Capture Test", RGB(30, 200, 70));
+        ASSERT_TRUE(hwnd1 != nullptr);
+        auto handle1 = waitForNativeWindow(hwnd1, "Krug Native Capture Test");
+        ASSERT_TRUE(handle1 != nullptr);
+
+        Media m;
+        m.setRtc(true);
+        m.d->running = true;
+        bool announced = false, stopped = false;
+        QString errMsg;
+        QImage received;
+        int framesReceived = 0;
+        QObject::connect(&m, &Media::videoState, [&](int kind, bool active) {
+            if (kind == screenKind) {
+                if (active)
+                    announced = true;
+                else
+                    stopped = true;
+            }
+        });
+        QObject::connect(&m, &Media::error, [&](const QString& msg) { errMsg = msg; });
+        QObject::connect(&m, &Media::rtcVideoOut, [&](int kind, const QImage& img) {
+            if (kind == screenKind && !img.isNull()) {
+                received = img;
+                ++framesReceived;
+            }
+        });
+
+        auto cast = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast != nullptr);
+        m.selectWindow(handle1, screen::FullHD60);
+
+        QElapsedTimer wait;
+        wait.start();
+        while (!announced && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        }
+        ASSERT_TRUE(announced);
+
+        // 1. Live capture delivers the green window surface.
+        m.setScreenPeers(true, true, true, true, true, false);
+        wait.restart();
+        while (received.isNull() && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        }
+        ASSERT_FALSE(received.isNull());
+        const QRgb greenPx = received.pixel(received.width() / 2, received.height() / 2);
+        EXPECT_GT(qGreen(greenPx), 140);
+        EXPECT_LT(qRed(greenPx), 90);
+
+        // 2. Legitimate solid-black content must be delivered, not suppressed.
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(0, 0, 0)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        const int beforeBlack = framesReceived;
+        bool gotBlack = false;
+        wait.restart();
+        while (!gotBlack && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            if (framesReceived > beforeBlack && !received.isNull()) {
+                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                if (qRed(px) < 20 && qGreen(px) < 20 && qBlue(px) < 20)
+                    gotBlack = true;
+            }
+        }
+        EXPECT_TRUE(gotBlack);
+
+        // 2a. Enlarging the window without pausing must recreate the WGC pool
+        // before publishing so no cropped frame (missing right/bottom edge markers)
+        // is ever delivered.
+        auto hasYellowMarker = [](const QImage& img) {
+            if (img.width() < 40 || img.height() < 40)
+                return false;
+            auto isYellow = [](QRgb px) {
+                return qRed(px) > 180 && qGreen(px) > 160 && qBlue(px) < 90;
+            };
+            bool rightFound = false, bottomFound = false;
+            const int midY = img.height() / 2;
+            for (int x = std::max(0, img.width() - 48); x < img.width(); ++x) {
+                if (isYellow(img.pixel(x, midY))) {
+                    rightFound = true;
+                    break;
+                }
+            }
+            const int midX = img.width() / 2;
+            for (int y = std::max(0, img.height() - 48); y < img.height(); ++y) {
+                if (isYellow(img.pixel(midX, y))) {
+                    bottomFound = true;
+                    break;
+                }
+            }
+            return rightFound && bottomFound;
+        };
+
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(40, 120, 220)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        auto waitForColor = [&](auto matches) {
+            const int startCount = framesReceived;
+            bool matched = false;
+            wait.restart();
+            while (!matched && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (cast->sink && !cast->busy)
+                    m.d->capture(screenKind, cast, m.d->clock.elapsed());
+                if (framesReceived > startCount && !received.isNull()) {
+                    const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                    if (matches(px))
+                        matched = true;
+                }
+            }
+            return matched;
+        };
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qBlue(px) > 150 && qRed(px) < 100; }));
+        EXPECT_TRUE(hasYellowMarker(received));
+
+        int lastCheckedFrame = framesReceived;
+        bool sawCroppedEnlarge = false;
+        bool sawFullEnlarged = false;
+        SetWindowPos(hwnd1, nullptr, 0, 0, 420, 280, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        wait.restart();
+        while (!sawFullEnlarged && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast->sink && !cast->busy)
+                m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            if (framesReceived > lastCheckedFrame && !received.isNull()) {
+                lastCheckedFrame = framesReceived;
+                if (!hasYellowMarker(received))
+                    sawCroppedEnlarge = true;
+                if (received.width() >= 380 && received.height() >= 240 && hasYellowMarker(received))
+                    sawFullEnlarged = true;
+            }
+        }
+        EXPECT_FALSE(sawCroppedEnlarge);
+        EXPECT_TRUE(sawFullEnlarged);
+
+        // 2b. Resizing while toggling pause/resume must not fail the active capture
+        // with RO_E_CLOSED or out-of-order frames from a superseded frame pool.
+        for (int i = 0; i < 3; ++i) {
+            SetWindowPos(hwnd1, nullptr, 0, 0, 260 + i * 24, 170 + i * 16,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd1, nullptr, TRUE);
+            UpdateWindow(hwnd1);
+            m.setScreenPeers(true, true, false, true, false, false);
+            m.setScreenPeers(true, true, true, true, true, false);
+            pumpEvents();
+        }
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qBlue(px) > 150 && qRed(px) < 100; }));
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(220, 170, 30)));
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qRed(px) > 160 && qGreen(px) > 120 && qBlue(px) < 90; }));
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        // 2c. Minimizing the window keeps the broadcast alive for existing viewers,
+        // blocks stale frames for a newly subscribed viewer on both transports even
+        // if WGC emits no 0x0 frame, suspends the scheduler deadline, and restores cleanly.
+        ShowWindow(hwnd1, SW_MINIMIZE);
+        pumpEvents();
+        const int beforeMinSub = framesReceived;
+        m.setScreenPeers(true, true, true, true, true, false);
+        EXPECT_TRUE(cast->sourceSuspended());
+        {
+            std::lock_guard<std::mutex> lock(cast->frameLock);
+            EXPECT_TRUE(cast->latest.isNull());
+        }
+        cast->deadline = m.d->clock.elapsed() - 1;
+        m.d->capture(screenKind, cast, m.d->clock.elapsed());
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_EQ(framesReceived, beforeMinSub);
+        EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+
+        // Also verify WebSocket liveMode (pumpScreen) suspends deadline without sending stale frames.
+        int wsOutWhileMin = 0;
+        auto wsConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsOutWhileMin;
+        });
+        m.setRtc(false);
+        cast->deadline = m.d->clock.elapsed() - 1;
+        m.d->pumpScreen();
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_EQ(wsOutWhileMin, 0);
+        EXPECT_GT(cast->deadline, m.d->clock.elapsed());
+        QObject::disconnect(wsConn);
+        m.setRtc(true);
+
+        // Change window content while minimized, then restore: reopening the WGC
+        // pool must deliver the updated cyan content across both transports.
+        SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(30, 190, 180)));
+        ShowWindow(hwnd1, SW_RESTORE);
+        InvalidateRect(hwnd1, nullptr, TRUE);
+        UpdateWindow(hwnd1);
+        EXPECT_TRUE(waitForColor([](QRgb px) { return qGreen(px) > 140 && qBlue(px) > 130 && qRed(px) < 90; }));
+        EXPECT_FALSE(cast->sourceSuspended());
+
+        int wsOutAfterRestore = 0;
+        auto wsAfterRestoreConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsOutAfterRestore;
+        });
+        m.setRtc(false);
+        wait.restart();
+        while (wsOutAfterRestore == 0 && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_GT(wsOutAfterRestore, 0);
+        QObject::disconnect(wsAfterRestoreConn);
+        m.setRtc(true);
+
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        // 3. Pausing clears cached frames; closing hwnd1 and immediately creating a
+        // same-class/same-thread replacement window must stop the stream without
+        // emitting stale pre-pause imagery or frames from the replacement window.
+        m.setScreenPeers(true, true, false, true, false, false);
+        {
+            std::lock_guard<std::mutex> lock(cast->frameLock);
+            EXPECT_TRUE(cast->latest.isNull());
+        }
+        const int framesBeforeClose = framesReceived;
+        DestroyWindow(hwnd1);
+        HWND hwnd2 = createColoredWindow(L"Krug Replacement Window", RGB(220, 20, 20));
+        ASSERT_TRUE(hwnd2 != nullptr);
+
+        wait.restart();
+        while (!stopped && wait.elapsed() < 1500)
+            pumpEvents();
+        if (!stopped) {
+            m.setScreenPeers(true, true, true, true, true, false);
+            wait.restart();
+            while (!stopped && wait.elapsed() < 3000) {
+                pumpEvents();
+                if (cast->sink && !cast->busy)
+                    m.d->capture(screenKind, cast, m.d->clock.elapsed());
+            }
+        }
+        EXPECT_TRUE(stopped);
+        EXPECT_FALSE(errMsg.isEmpty());
+        EXPECT_EQ(framesReceived, framesBeforeClose);
+
+        // 4. Selecting a freshly enumerated handle whose window was destroyed before
+        // confirmation (while a same-class/same-thread replacement exists) must fail
+        // closed without emitting any frames.
+        HWND hwnd3 = createColoredWindow(L"Krug Closed Before Confirm", RGB(200, 180, 30));
+        ASSERT_TRUE(hwnd3 != nullptr);
+        auto handle3 = waitForNativeWindow(hwnd3, "Krug Closed Before Confirm");
+        ASSERT_TRUE(handle3 != nullptr);
+        DestroyWindow(hwnd3);
+        HWND hwnd4 = createColoredWindow(L"Krug Replacement Before Confirm", RGB(220, 20, 20));
+        ASSERT_TRUE(hwnd4 != nullptr);
+        pumpEvents();
+
+        stopped = false;
+        errMsg.clear();
+        auto cast2 = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast2 != nullptr);
+        m.selectWindow(handle3, screen::FullHD60);
+        wait.restart();
+        while (!stopped && wait.elapsed() < 3000) {
+            pumpEvents();
+            if (cast2->sink && !cast2->busy)
+                m.d->capture(screenKind, cast2, m.d->clock.elapsed());
+        }
+        EXPECT_TRUE(stopped);
+        EXPECT_FALSE(errMsg.isEmpty());
+        EXPECT_EQ(cast2->captured.load(), 0);
+        EXPECT_FALSE(cast2->announced);
+        EXPECT_EQ(framesReceived, framesBeforeClose);
+
+        // 5. Selecting an already-minimized window must suspend the startup deadline
+        // before announcement across both WebRTC and WebSocket transports, then
+        // announce and stream once the window is restored.
+        HWND hwnd5 = createColoredWindow(L"Krug Initially Minimized Window", RGB(180, 40, 200));
+        ASSERT_TRUE(hwnd5 != nullptr);
+        pumpEvents();
+        ShowWindow(hwnd5, SW_MINIMIZE);
+        pumpEvents();
+        auto handle5 = waitForNativeWindow(hwnd5, "Krug Initially Minimized Window");
+        ASSERT_TRUE(handle5 != nullptr);
+
+        announced = false;
+        stopped = false;
+        errMsg.clear();
+        received = {};
+        const int beforeInitMinFrames = framesReceived;
+        int wsPacketsAfterRestore = 0;
+        auto wsRestoreConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsPacketsAfterRestore;
+        });
+
+        m.setRtc(true);
+        auto cast3 = m.d->prepare(screenKind);
+        ASSERT_TRUE(cast3 != nullptr);
+        m.selectWindow(handle5, screen::FullHD60);
+        pumpEvents();
+        EXPECT_FALSE(announced);
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(cast3->sourceSuspended());
+
+        // Exceed the 10-second startup deadline on WebRTC while still minimized.
+        cast3->deadline = m.d->clock.elapsed() - 1;
+        m.d->capture(screenKind, cast3, m.d->clock.elapsed());
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(announced);
+        EXPECT_TRUE(errMsg.isEmpty());
+        EXPECT_GT(cast3->deadline, m.d->clock.elapsed());
+
+        // Exceed the 10-second startup deadline on WebSocket liveMode while still minimized.
+        m.setRtc(false);
+        m.d->screenHD = true;
+        m.d->screenVP8 = true;
+        cast3->deadline = m.d->clock.elapsed() - 1;
+        m.d->pumpScreen();
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(announced);
+        EXPECT_TRUE(errMsg.isEmpty());
+        EXPECT_EQ(wsPacketsAfterRestore, 0);
+        EXPECT_GT(cast3->deadline, m.d->clock.elapsed());
+
+        // Restore the window: WebSocket liveMode must announce and emit real packets.
+        ShowWindow(hwnd5, SW_RESTORE);
+        InvalidateRect(hwnd5, nullptr, TRUE);
+        UpdateWindow(hwnd5);
+        wait.restart();
+        while (!announced && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        EXPECT_TRUE(announced);
+        EXPECT_FALSE(stopped);
+        EXPECT_FALSE(cast3->sourceSuspended());
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        m.setScreenPeers(true, true, true, true, true, false);
+        wait.restart();
+        while (wsPacketsAfterRestore == 0 && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_GT(wsPacketsAfterRestore, 0);
+        QObject::disconnect(wsRestoreConn);
+
+        // Switch to WebRTC and confirm the restored purple window renders cleanly.
+        m.setRtc(true);
+        wait.restart();
+        bool sawPurple = false;
+        while (!sawPurple && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            if (cast3->sink && !cast3->busy)
+                m.d->capture(screenKind, cast3, m.d->clock.elapsed());
+            if (framesReceived > beforeInitMinFrames && !received.isNull()) {
+                const QRgb px = received.pixel(received.width() / 2, received.height() / 2);
+                if (qRed(px) > 130 && qBlue(px) > 140 && qGreen(px) < 90)
+                    sawPurple = true;
+            }
+        }
+        EXPECT_TRUE(sawPurple);
+        EXPECT_FALSE(stopped);
+        EXPECT_TRUE(errMsg.isEmpty());
+
+        m.stopVideo(screenKind);
+        DestroyWindow(hwnd5);
+
+        // 6. Regular desktop windows with genuine titles like "Window 0x1234" or
+        // "Program Manager" must be enumerated and capturable, while untitled helper
+        // windows and the real Windows shell window remain excluded.
+        HWND hwndUntitled = createColoredWindow(L"", RGB(200, 200, 200));
+        HWND hwndHexTitle = createColoredWindow(L"Window 0x1234", RGB(30, 200, 70));
+        HWND hwndProgTitle = createColoredWindow(L"Program Manager", RGB(20, 100, 220));
+        ASSERT_TRUE(hwndUntitled != nullptr);
+        ASSERT_TRUE(hwndHexTitle != nullptr);
+        ASSERT_TRUE(hwndProgTitle != nullptr);
+
+        auto handleHex = waitForNativeWindow(hwndHexTitle, "Window 0x1234");
+        auto handleProg = waitForNativeWindow(hwndProgTitle, "Program Manager");
+        ASSERT_TRUE(handleHex != nullptr);
+        ASSERT_TRUE(handleProg != nullptr);
+
+        const quintptr untitledId = reinterpret_cast<quintptr>(hwndUntitled);
+        const quintptr shellId = reinterpret_cast<quintptr>(GetShellWindow());
+        for (const auto& entry : Media::nativeWindows()) {
+            EXPECT_NE(entry.id, untitledId);
+            if (shellId != 0)
+                EXPECT_NE(entry.id, shellId);
+        }
+
+        auto verifyCaptureTitle = [&](const std::shared_ptr<void>& handle, auto matchesColor) {
+            announced = false;
+            stopped = false;
+            errMsg.clear();
+            received = {};
+            const int startFrames = framesReceived;
+            m.setRtc(true);
+            auto c = m.d->prepare(screenKind);
+            ASSERT_TRUE(c != nullptr);
+            m.selectWindow(handle, screen::FullHD60);
+            wait.restart();
+            while (!announced && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (c->sink && !c->busy)
+                    m.d->capture(screenKind, c, m.d->clock.elapsed());
+            }
+            EXPECT_TRUE(announced);
+            EXPECT_FALSE(stopped);
+            EXPECT_TRUE(errMsg.isEmpty());
+            m.setScreenPeers(true, true, true, true, true, false);
+            bool gotExpected = false;
+            wait.restart();
+            while (!gotExpected && !stopped && wait.elapsed() < 5000) {
+                pumpEvents();
+                if (c->sink && !c->busy)
+                    m.d->capture(screenKind, c, m.d->clock.elapsed());
+                if (framesReceived > startFrames && !received.isNull())
+                    gotExpected = matchesColor(received.pixel(received.width() / 2, received.height() / 2));
+            }
+            EXPECT_TRUE(gotExpected);
+            EXPECT_FALSE(stopped);
+            EXPECT_TRUE(errMsg.isEmpty());
+            m.stopVideo(screenKind);
+        };
+
+        verifyCaptureTitle(handleHex, [](QRgb px) { return qGreen(px) > 140 && qRed(px) < 90; });
+        verifyCaptureTitle(handleProg, [](QRgb px) { return qBlue(px) > 150 && qRed(px) < 90; });
+
+        DestroyWindow(hwndProgTitle);
+        DestroyWindow(hwndHexTitle);
+        DestroyWindow(hwndUntitled);
+        DestroyWindow(hwnd4);
+        DestroyWindow(hwnd2);
+        m.stop();
+        UnregisterClassW(clsName, wc.hInstance);
+    }
+#endif
 
     static void repairViewer(const QByteArray& key, const QByteArray& delta, const QByteArray& gap,
                              const QByteArray& recovery) {
@@ -1147,3 +1821,192 @@ TEST(AudioResampler, FragmentedInputPreservesPhaseAndFrameCount) {
 TEST(MediaPipeline, ScreenAudioDropsFilterHistoryOnSourceChangeOrMute) {
     MediaTest::streamFilterReset();
 }
+
+TEST(MediaPipeline, DesktopWindowFilterRejectsSystemAndHiddenWindows) {
+    using screen::picker::WindowCandidate;
+    using screen::picker::isDesktopWindow;
+
+    auto base = [] {
+        WindowCandidate w;
+        w.title = "Google Chrome";
+        w.className = "Chrome_WidgetWin_1";
+        w.visible = true;
+        w.width = 1280;
+        w.height = 720;
+        return w;
+    };
+
+    EXPECT_TRUE(isDesktopWindow(base()));
+
+    auto minimized = base();
+    minimized.title = "Zapret GUI";
+    minimized.iconic = true;
+    minimized.width = 160;
+    minimized.height = 28;
+    EXPECT_TRUE(isDesktopWindow(minimized));
+
+    auto openUwp = base();
+    openUwp.title = "Параметры";
+    openUwp.className = "ApplicationFrameWindow";
+    EXPECT_TRUE(isDesktopWindow(openUwp));
+
+    auto cloakedUwp = openUwp;
+    cloakedUwp.cloaked = true;
+    EXPECT_FALSE(isDesktopWindow(cloakedUwp));
+
+    auto coreWindow = base();
+    coreWindow.title = "Settings";
+    coreWindow.className = "Windows.UI.Core.CoreWindow";
+    EXPECT_FALSE(isDesktopWindow(coreWindow));
+
+    auto textInputFrame = openUwp;
+    textInputFrame.title = "Microsoft Text Input Application";
+    EXPECT_FALSE(isDesktopWindow(textInputFrame));
+
+    auto progman = base();
+    progman.title = "Program Manager";
+    progman.className = "Progman";
+    progman.shell = true;
+    EXPECT_FALSE(isDesktopWindow(progman));
+
+    // Regular desktop apps whose real title happens to be "Window 0x1234" or
+    // "Program Manager" must stay selectable; only system classes/shell hosts
+    // and untitled windows are excluded.
+    auto regularHexTitle = base();
+    regularHexTitle.title = "Window 0x1234";
+    EXPECT_TRUE(isDesktopWindow(regularHexTitle));
+
+    auto regularProgTitle = base();
+    regularProgTitle.title = "Program Manager";
+    EXPECT_TRUE(isDesktopWindow(regularProgTitle));
+
+    auto untitled = base();
+    untitled.title = "   ";
+    EXPECT_FALSE(isDesktopWindow(untitled));
+
+    auto tool = base();
+    tool.title = "app.skuza.vodka-siw";
+    tool.toolWindow = true;
+    tool.noActivate = true;
+    EXPECT_FALSE(isDesktopWindow(tool));
+
+    auto owned = base();
+    owned.hasOwner = true;
+    EXPECT_FALSE(isDesktopWindow(owned));
+    owned.appWindow = true;
+    EXPECT_TRUE(isDesktopWindow(owned));
+
+    auto tiny = base();
+    tiny.width = 1;
+    tiny.height = 1;
+    EXPECT_FALSE(isDesktopWindow(tiny));
+
+    auto invisible = base();
+    invisible.visible = false;
+    EXPECT_FALSE(isDesktopWindow(invisible));
+
+    auto child = base();
+    child.child = true;
+    EXPECT_FALSE(isDesktopWindow(child));
+}
+
+TEST(MediaPipeline, InactiveWindowHoldsLastValidFrame) {
+    MediaTest::qtWindowRetainsLastValidFrame();
+}
+
+TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
+    using screen::picker::canReuseFrameCache;
+    screen::picker::FailureBudget budget;
+    budget.limitMs = 5000;
+
+    EXPECT_FALSE(budget.expired(10000));
+    EXPECT_FALSE(budget.recordFailure(1000));
+    EXPECT_FALSE(budget.expired(5999));
+    EXPECT_TRUE(budget.expired(6000));
+    EXPECT_FALSE(budget.recordFailure(4500));
+    // Recovery or minimizing the window clears the failure streak.
+    budget.reset();
+    EXPECT_FALSE(budget.expired(20000));
+    EXPECT_FALSE(budget.recordFailure(5000));
+    EXPECT_FALSE(budget.recordFailure(9999));
+    EXPECT_TRUE(budget.recordFailure(10000));
+
+    // Cached frames remain reusable for stationary healthy sources across audience
+    // changes, and for the same audience during a brief read error, but must never
+    // be reused for a new audience while capture has an active read error.
+    EXPECT_FALSE(canReuseFrameCache(false, false, 1, 1));
+    EXPECT_TRUE(canReuseFrameCache(true, false, 1, 1));
+    EXPECT_TRUE(canReuseFrameCache(true, false, 1, 2));
+    EXPECT_TRUE(canReuseFrameCache(true, true, 1, 1));
+    EXPECT_FALSE(canReuseFrameCache(true, true, 1, 2));
+
+    // Restored-window empty WGC frames count as a continuous failure streak rather
+    // than toggling minimized and resetting the 5-second budget on syncTarget().
+    screen::picker::WindowCaptureState state;
+    state.reset(false);
+    const std::uint64_t initialEpoch = state.errorEpoch;
+    EXPECT_TRUE(state.acceptValidFrame(initialEpoch));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_FALSE(state.expired(1000));
+
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 1000));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_GT(state.errorEpoch, initialEpoch);
+    EXPECT_FALSE(canReuseFrameCache(true, state.errorEpoch != initialEpoch, 1, 2));
+    state.syncTarget(false, 2000);
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 3500));
+    state.syncTarget(false, 4500);
+    EXPECT_FALSE(state.expired(5999));
+    EXPECT_TRUE(state.recordEmptyFrame(false, state.errorEpoch, 6000));
+    EXPECT_TRUE(state.expired(6000));
+
+    // Brief valid-frame recovery resets the empty-frame failure budget.
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(20000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, state.errorEpoch, 21000));
+    EXPECT_FALSE(state.expired(25999));
+
+    // Confirmed minimize resets the failure budget, suspends expiry indefinitely,
+    // ignores delayed readError/emptyFrame results from pre-minimize epochs without
+    // clearing minimized, and blocks pre-minimize/minimized frames even after restore.
+    const std::uint64_t preMinEpoch = state.errorEpoch;
+    EXPECT_FALSE(state.recordEmptyFrame(true, preMinEpoch, 23000));
+    EXPECT_TRUE(state.minimized);
+    EXPECT_GT(state.errorEpoch, preMinEpoch);
+    EXPECT_FALSE(state.expired(100000));
+    const std::uint64_t minEpoch = state.errorEpoch;
+    EXPECT_FALSE(state.recordFrameFailure(preMinEpoch, 24000));
+    EXPECT_FALSE(state.recordEmptyFrame(false, preMinEpoch, 25000));
+    EXPECT_FALSE(state.recordFrameFailure(minEpoch, 26000));
+    EXPECT_TRUE(state.minimized);
+    EXPECT_EQ(state.errorEpoch, minEpoch);
+    EXPECT_FALSE(state.acceptValidFrame(minEpoch));
+    EXPECT_TRUE(state.syncTarget(false, 100000));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_GT(state.errorEpoch, minEpoch);
+    EXPECT_FALSE(state.syncTarget(false, 100500));
+    EXPECT_FALSE(state.acceptValidFrame(preMinEpoch));
+    EXPECT_FALSE(state.acceptValidFrame(minEpoch));
+    EXPECT_FALSE(state.expired(104999));
+    EXPECT_TRUE(state.expired(105000));
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(106000));
+
+    // Initially minimized window starts suspended until restored.
+    state.reset(true);
+    EXPECT_TRUE(state.minimized);
+    EXPECT_FALSE(state.expired(200000));
+    const std::uint64_t initMinEpoch = state.errorEpoch;
+    EXPECT_TRUE(state.syncTarget(false, 200000));
+    EXPECT_FALSE(state.minimized);
+    EXPECT_GT(state.errorEpoch, initMinEpoch);
+    EXPECT_FALSE(state.acceptValidFrame(initMinEpoch));
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(300000));
+}
+
+#ifdef Q_OS_WIN
+TEST(MediaPipeline, NativeWindowsWindowCaptureFullCycleAndDestroy) {
+    MediaTest::nativeWindowsFullCycle();
+}
+#endif

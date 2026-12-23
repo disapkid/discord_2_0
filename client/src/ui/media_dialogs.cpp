@@ -1,4 +1,5 @@
 #include "ui/detail/window.hpp"
+#include "ui/detail/source_picker.hpp"
 #include "video/screen_encoder.hpp"
 #include <QMediaDevices>
 #include <QCameraDevice>
@@ -14,60 +15,218 @@ QComboBox* profilePicker(int selected) {
     return combo;
 }
 
-void Window::pickSource(int profile) {
-    auto dialog = new QDialog(this);
-    connect(&media, &Media::videoState, dialog, [dialog](int kind, bool active) {
-        if (kind == 2 && !active && dialog->isVisible())
-            dialog->reject();
-    });
+QDialog* buildSourceDialog(QWidget* parent, const QList<PickerScreen>& screens,
+                           const QStringList& windowTitles, int profile,
+                           std::function<void(PickerChoice)> onFinished) {
+    auto dialog = new QDialog(parent);
+    dialog->setObjectName("sourcePickerDialog");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle("Демонстрация экрана");
-    dialog->resize(480, 360);
+    dialog->resize(500, 420);
+    dialog->setStyleSheet(R"(
+        #sourcePickerDialog QTabWidget::pane {
+            border: 1px solid #32333d;
+            border-radius: 8px;
+            background: #18191e;
+            top: -1px;
+        }
+        #sourcePickerDialog QTabBar::tab {
+            background: #262731;
+            color: #aeb0bf;
+            border: 1px solid #32333d;
+            border-bottom: none;
+            border-top-left-radius: 7px;
+            border-top-right-radius: 7px;
+            padding: 7px 18px;
+            margin-right: 4px;
+            font-weight: 600;
+        }
+        #sourcePickerDialog QTabBar::tab:selected {
+            background: #383248;
+            color: #f1f1f5;
+            border-color: #6b57ad;
+        }
+        #sourcePickerDialog QTabBar::tab:hover:!selected {
+            background: #2f303c;
+            color: #f1f1f5;
+        }
+        #sourcePickerDialog QListWidget {
+            background: transparent;
+            border: none;
+            padding: 6px;
+            outline: none;
+        }
+        #sourcePickerDialog QListWidget::item {
+            padding: 7px 10px;
+            border-radius: 6px;
+        }
+        #sourcePickerDialog QListWidget::item:hover {
+            background: #272831;
+        }
+        #sourcePickerDialog QListWidget::item:selected {
+            background: #6b57ad;
+            color: #ffffff;
+        }
+    )");
+
     auto layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(10);
     layout->addWidget(new QLabel("Что показать участникам канала?"));
-    auto list = new QListWidget;
-    layout->addWidget(list);
+
+    auto tabs = new QTabWidget;
+    tabs->setObjectName("sourceTabs");
+    auto screenList = new QListWidget;
+    screenList->setObjectName("screenList");
+    for (int i = 0; i < screens.size(); ++i) {
+        const auto& screen = screens[i];
+        auto* item = new QListWidgetItem(QString("Экран %1").arg(i + 1));
+        if (!screen.name.isEmpty() && screen.size.isValid())
+            item->setToolTip(
+                QString("%1 (%2 × %3)").arg(screen.name).arg(screen.size.width()).arg(screen.size.height()));
+        else if (screen.size.isValid())
+            item->setToolTip(QString("%1 × %2").arg(screen.size.width()).arg(screen.size.height()));
+        else if (!screen.name.isEmpty())
+            item->setToolTip(screen.name);
+        screenList->addItem(item);
+    }
+
+    auto windowList = new QListWidget;
+    windowList->setObjectName("windowList");
+    for (const auto& title : windowTitles) {
+        auto* item = new QListWidgetItem(title);
+        item->setToolTip(title);
+        windowList->addItem(item);
+    }
+
+    tabs->addTab(screenList, "Экраны");
+    tabs->addTab(windowList, "Окна");
+    layout->addWidget(tabs, 1);
+
     auto quality = profilePicker(profile);
+    quality->setObjectName("sourceQuality");
     layout->addWidget(new QLabel("Качество трансляции"));
     layout->addWidget(quality);
-    QList<QPointer<QScreen>> screens;
-    for (auto screen : QGuiApplication::screens()) {
-        screens.append(screen);
-        list->addItem(QString("Экран %1   ·   %2   (%3 × %4)")
-                          .arg(screens.size())
-                          .arg(screen->name())
-                          .arg(screen->size().width())
-                          .arg(screen->size().height()));
-    }
-    QList<QCapturableWindow> windows;
-    for (const auto& window : QWindowCapture::capturableWindows()) {
-        if (!window.isValid() || window.description().trimmed().isEmpty())
-            continue;
-        windows.append(window);
-        list->addItem("Окно   ·   " + window.description());
-    }
+
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText("Показать");
+    auto* okButton = buttons->button(QDialogButtonBox::Ok);
+    okButton->setText("Показать");
     buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     layout->addWidget(buttons);
-    if (list->count())
-        list->setCurrentRow(0);
-    else {
-        dialog->deleteLater();
+
+    if (screenList->count() > 0)
+        screenList->setCurrentRow(0);
+    if (windowList->count() > 0)
+        windowList->setCurrentRow(0);
+    tabs->setCurrentIndex(screenList->count() > 0 ? 0 : 1);
+
+    auto selectedRow = [](QListWidget* list) -> int {
+        const auto selected = list->selectedItems();
+        return selected.isEmpty() ? -1 : list->row(selected.first());
+    };
+    auto updateAccept = [tabs, screenList, windowList, okButton, selectedRow] {
+        auto* active = tabs->currentIndex() == 0 ? screenList : windowList;
+        okButton->setEnabled(selectedRow(active) >= 0);
+    };
+    updateAccept();
+    QObject::connect(tabs, &QTabWidget::currentChanged, dialog, updateAccept);
+    QObject::connect(screenList, &QListWidget::itemSelectionChanged, dialog, updateAccept);
+    QObject::connect(windowList, &QListWidget::itemSelectionChanged, dialog, updateAccept);
+    QObject::connect(screenList, &QListWidget::currentRowChanged, dialog, updateAccept);
+    QObject::connect(windowList, &QListWidget::currentRowChanged, dialog, updateAccept);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, [dialog, tabs, screenList, windowList, selectedRow] {
+        auto* active = tabs->currentIndex() == 0 ? screenList : windowList;
+        if (selectedRow(active) >= 0)
+            dialog->accept();
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    QObject::connect(screenList, &QListWidget::itemDoubleClicked, dialog, [dialog](QListWidgetItem* item) {
+        if (item && item->isSelected())
+            dialog->accept();
+    });
+    QObject::connect(windowList, &QListWidget::itemDoubleClicked, dialog, [dialog](QListWidgetItem* item) {
+        if (item && item->isSelected())
+            dialog->accept();
+    });
+    QObject::connect(
+        dialog, &QDialog::finished, dialog,
+        [tabs, screenList, windowList, quality, selectedRow, cb = std::move(onFinished)](int result) {
+            if (!cb)
+                return;
+            const bool isWindow = tabs->currentIndex() == 1;
+            auto* active = isWindow ? windowList : screenList;
+            const int row = selectedRow(active);
+            if (result != QDialog::Accepted || row < 0) {
+                cb({false, false, -1, quality->currentIndex()});
+                return;
+            }
+            cb({true, isWindow, row, quality->currentIndex()});
+        });
+    return dialog;
+}
+
+void Window::pickSource(int profile) {
+    QList<QPointer<QScreen>> screens;
+    QList<PickerScreen> screenEntries;
+    for (auto* screen : QGuiApplication::screens()) {
+        if (!screen)
+            continue;
+        screens.append(screen);
+        screenEntries.append({screen->name(), screen->size()});
+    }
+    struct PickedWindow {
+        QString title;
+        std::shared_ptr<void> nativeHandle;
+        QCapturableWindow qtWindow;
+    };
+    QList<PickedWindow> windows;
+#ifdef Q_OS_WIN
+    for (auto& entry : Media::nativeWindows())
+        windows.append({entry.title, std::move(entry.handle), {}});
+#else
+    for (const auto& window : QWindowCapture::capturableWindows()) {
+        if (!window.isValid())
+            continue;
+        const QString title = window.description().trimmed();
+        if (title.isEmpty())
+            continue;
+        windows.append({title, {}, window});
+    }
+#endif
+    QStringList windowTitles;
+    windowTitles.reserve(windows.size());
+    for (const auto& window : windows)
+        windowTitles.append(window.title);
+    if (screens.isEmpty() && windows.isEmpty()) {
         media.selectSource(nullptr, {}, profile);
         return;
     }
-    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(list, &QListWidget::itemDoubleClicked, dialog, &QDialog::accept);
-    connect(dialog, &QDialog::finished, this, [this, list, screens, windows, quality](int result) {
-        int row = list->currentRow();
-        if (result != QDialog::Accepted || row < 0)
-            return media.stopVideo(2);
-        if (row < screens.size())
-            media.selectSource(screens[row], {}, quality->currentIndex());
-        else
-            media.selectSource(nullptr, windows.value(row - screens.size()), quality->currentIndex());
+    QPointer<Window> self(this);
+    auto* dialog = buildSourceDialog(
+        this, screenEntries, windowTitles, profile,
+        [self, screens, windows](PickerChoice choice) {
+            if (!self)
+                return;
+            if (!choice.accepted || choice.index < 0)
+                return self->media.stopVideo(2);
+            if (!choice.isWindow) {
+                if (choice.index < screens.size() && screens[choice.index])
+                    self->media.selectSource(screens[choice.index], {}, choice.quality);
+                else
+                    self->media.selectSource(nullptr, {}, choice.quality);
+                return;
+            }
+            if (choice.index >= windows.size())
+                return self->media.stopVideo(2);
+            const auto& picked = windows[choice.index];
+            if (picked.nativeHandle)
+                self->media.selectWindow(picked.nativeHandle, choice.quality);
+            else
+                self->media.selectSource(nullptr, picked.qtWindow, choice.quality);
+        });
+    connect(&media, &Media::videoState, dialog, [dialog](int kind, bool active) {
+        if (kind == 2 && !active && dialog->isVisible())
+            dialog->reject();
     });
     dialog->open();
 }

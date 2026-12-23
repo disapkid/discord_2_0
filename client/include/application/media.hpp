@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QImage>
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <memory>
@@ -44,9 +45,16 @@ class Media final : public QObject {
     void clearPeerVolumes();
     void setVideoBacklog(std::function<qint64()> queuedBytes);
     void clearViewers();
+    struct NativeWindow {
+        QString title;
+        quintptr id = 0;
+        std::shared_ptr<void> handle;
+    };
+    static QList<NativeWindow> nativeWindows();
     void startCamera();
     void startScreen();
     void selectSource(QScreen* display, const QCapturableWindow& window, int quality);
+    void selectWindow(std::shared_ptr<void> handle, int quality);
     // A reduced local copy of the shared screen. Keeps capture running without viewers.
     void setScreenPreview(bool on);
     void stopVideo(int kind);

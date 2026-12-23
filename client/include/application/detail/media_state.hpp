@@ -1,6 +1,7 @@
 #pragma once
 #include "application/media.hpp"
 #include "application/voice_processing.hpp"
+#include "domain/window_filter.hpp"
 #include "audio/desktop_audio.hpp"
 #include "audio/noise_filter.hpp"
 #include "audio/resampler.hpp"
@@ -10,6 +11,7 @@
 #include "video/screen_h264.hpp"
 #ifdef Q_OS_WIN
 #include "platform/windows/hdr_capture_win.hpp"
+#include "platform/windows/window_capture_win.hpp"
 
 #include <mutex>
 #endif
@@ -111,17 +113,27 @@ struct Broadcast {
     // Ownership and control stay on the GUI thread. The capture callback replaces
     // one outstanding image instead of queueing a succession of full GPU readbacks.
     std::unique_ptr<screen::HdrCaptureWin> native;
+    std::unique_ptr<screen::WindowCaptureWin> nativeWindow;
     std::mutex frameLock;
     QImage latest;
+    quint64 latestAudience = 0;
+    std::uint64_t latestErrorEpoch = 0;
+    std::atomic<quint64> currentAudience{0};
 #endif
+    QVideoFrame lastWindowFrame;
+    quint64 lastWindowAudience = 0;
+    screen::picker::FailureBudget qtWindowInvalid;
+    bool qtWindowCapture = false;
     struct Frame {
         QVideoFrame qt;
         QImage native;
         bool isValid() const { return !native.isNull() || qt.isValid(); }
         QImage toImage() const { return native.isNull() ? qt.toImage() : native; }
     };
-    Frame currentFrame();
+    Frame currentFrame(qint64 now);
     void pauseSource(bool paused);
+    void bumpAudience();
+    bool sourceSuspended() const;
     qint64 dueNs = 0, statsSince = -1;
     quint64 audienceVersion = 0;
     int sentFrames = 0;
@@ -238,6 +250,9 @@ struct Media::Impl {
     void startQtScreen(const std::shared_ptr<Broadcast>& cast, QScreen* display);
 
     void openDisplay(const std::shared_ptr<Broadcast>& cast, QScreen* display);
+#ifdef Q_OS_WIN
+    void openWindow(const std::shared_ptr<Broadcast>& cast, screen::WindowHandle handle);
+#endif
 
     void openCamera(const std::shared_ptr<Broadcast>& cast);
 

@@ -16,8 +16,8 @@ add_library(krug_video STATIC
   src/video/ffmpeg_encoder.cpp src/video/live_encoder.cpp)
 target_include_directories(krug_video SYSTEM PRIVATE ../vendor)
 if(WIN32)
-  target_sources(krug_video PRIVATE src/platform/windows/hdr_capture_win.cpp src/platform/windows/screen_gpu_win.cpp src/platform/windows/screen_nvenc_win.cpp)
-  target_link_libraries(krug_video PRIVATE d3d11 dxgi user32)
+  target_sources(krug_video PRIVATE src/platform/windows/hdr_capture_win.cpp src/platform/windows/window_capture_win.cpp src/platform/windows/screen_gpu_win.cpp src/platform/windows/screen_nvenc_win.cpp)
+  target_link_libraries(krug_video PRIVATE d3d11 dxgi user32 dwmapi runtimeobject coremessaging)
 endif()
 # Keep the VP8 fallback available to builds without libavcodec development files.
 option(KRUG_FFMPEG "Use FFmpeg for hardware-encoded H.264 screen streams" ON)

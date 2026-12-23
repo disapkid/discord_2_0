@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "ui/messages.hpp"
+#include "ui/detail/source_picker.hpp"
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
@@ -247,4 +248,152 @@ TEST(Messages, HistoryComposerAndRowActions) {
     QTest::qWait(100);
     ASSERT_TRUE(pane.findChildren<QFrame*>("messageRow").size() == 2);
     qInfo() << "MessagePane tests passed";
+}
+
+TEST(SourcePicker, SeparatesScreensAndWindowsWithNumberedScreens) {
+    const QList<ui::PickerScreen> screens{
+        {"Mi Monitor", QSize(2560, 1440)},
+        {"PHL 243V7", QSize(1920, 1080)},
+    };
+    const QStringList windows{"Google Chrome", "Steam"};
+
+    ui::PickerChoice screenChoice;
+    auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                         [&](ui::PickerChoice picked) { screenChoice = picked; });
+    auto* tabs = dialog->findChild<QTabWidget*>("sourceTabs");
+    auto* screenList = dialog->findChild<QListWidget*>("screenList");
+    auto* windowList = dialog->findChild<QListWidget*>("windowList");
+    auto* buttons = dialog->findChild<QDialogButtonBox*>();
+    ASSERT_TRUE(tabs && screenList && windowList && buttons);
+
+    EXPECT_EQ(tabs->count(), 2);
+    EXPECT_EQ(tabs->tabText(0), "Экраны");
+    EXPECT_EQ(tabs->tabText(1), "Окна");
+    EXPECT_EQ(tabs->currentIndex(), 0);
+
+    ASSERT_EQ(screenList->count(), 2);
+    EXPECT_EQ(screenList->item(0)->text(), "Экран 1");
+    EXPECT_EQ(screenList->item(1)->text(), "Экран 2");
+    EXPECT_TRUE(screenList->item(0)->toolTip().contains("2560"));
+
+    ASSERT_EQ(windowList->count(), 2);
+    EXPECT_EQ(windowList->item(0)->text(), "Google Chrome");
+    EXPECT_EQ(windowList->item(1)->text(), "Steam");
+
+    screenList->setCurrentRow(1);
+    dialog->accept();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(screenChoice.accepted);
+    EXPECT_FALSE(screenChoice.isWindow);
+    EXPECT_EQ(screenChoice.index, 1);
+
+    ui::PickerChoice windowChoice;
+    auto* dialog2 = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                          [&](ui::PickerChoice picked) { windowChoice = picked; });
+    auto* tabs2 = dialog2->findChild<QTabWidget*>("sourceTabs");
+    auto* windowList2 = dialog2->findChild<QListWidget*>("windowList");
+    ASSERT_TRUE(tabs2 && windowList2);
+    tabs2->setCurrentIndex(1);
+    windowList2->setCurrentRow(1);
+    dialog2->accept();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(windowChoice.accepted);
+    EXPECT_TRUE(windowChoice.isWindow);
+    EXPECT_EQ(windowChoice.index, 1);
+
+    auto* emptyWindowsDialog = ui::buildSourceDialog(nullptr, screens, {}, 1, {});
+    auto* tabs3 = emptyWindowsDialog->findChild<QTabWidget*>("sourceTabs");
+    auto* buttons3 = emptyWindowsDialog->findChild<QDialogButtonBox*>();
+    ASSERT_TRUE(tabs3 && buttons3);
+    auto* ok3 = buttons3->button(QDialogButtonBox::Ok);
+    ASSERT_TRUE(ok3);
+    EXPECT_TRUE(ok3->isEnabled());
+    tabs3->setCurrentIndex(1);
+    EXPECT_FALSE(ok3->isEnabled());
+    tabs3->setCurrentIndex(0);
+    EXPECT_TRUE(ok3->isEnabled());
+    emptyWindowsDialog->reject();
+    QCoreApplication::processEvents();
+}
+
+TEST(SourcePicker, ClearingSelectionDisablesConfirmAndBlocksAccept) {
+    const QList<ui::PickerScreen> screens{
+        {"Mi Monitor", QSize(2560, 1440)},
+        {"PHL 243V7", QSize(1920, 1080)},
+    };
+    const QStringList windows{"Google Chrome", "Steam"};
+
+    auto verifyTabDeselect = [&](int tabIndex, const char* listName, bool expectWindow) {
+        ui::PickerChoice choice;
+        bool finished = false;
+        auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1, [&](ui::PickerChoice picked) {
+            choice = picked;
+            finished = true;
+        });
+        dialog->show();
+        QCoreApplication::processEvents();
+
+        auto* tabs = dialog->findChild<QTabWidget*>("sourceTabs");
+        auto* list = dialog->findChild<QListWidget*>(listName);
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        ASSERT_TRUE(tabs && list && buttons);
+        auto* ok = buttons->button(QDialogButtonBox::Ok);
+        ASSERT_TRUE(ok);
+
+        tabs->setCurrentIndex(tabIndex);
+        QCoreApplication::processEvents();
+        ASSERT_TRUE(ok->isEnabled());
+        ASSERT_EQ(list->currentRow(), 0);
+        ASSERT_EQ(list->selectedItems().size(), 1);
+
+        // Deselect via Ctrl+click: currentRow stays 0 while selectedItems becomes empty.
+        const QPoint center = list->visualItemRect(list->item(0)).center();
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::ControlModifier, center);
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(list->selectedItems().isEmpty());
+        EXPECT_FALSE(ok->isEnabled());
+
+        // Clicking OK or accepting programmatically without selection must not pick a source.
+        ok->click();
+        QCoreApplication::processEvents();
+        EXPECT_FALSE(finished);
+
+        // Re-selecting item 1 re-enables OK and confirms the chosen source.
+        const QPoint secondCenter = list->visualItemRect(list->item(1)).center();
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, secondCenter);
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(ok->isEnabled());
+        ok->click();
+        QCoreApplication::processEvents();
+        EXPECT_TRUE(finished);
+        EXPECT_TRUE(choice.accepted);
+        EXPECT_EQ(choice.isWindow, expectWindow);
+        EXPECT_EQ(choice.index, 1);
+    };
+
+    verifyTabDeselect(0, "screenList", false);
+    verifyTabDeselect(1, "windowList", true);
+
+    // Direct accept() while selection is cleared must still report unaccepted / -1.
+    ui::PickerChoice emptyChoice{true, false, 0, 0};
+    auto* dialog = ui::buildSourceDialog(nullptr, screens, windows, 1,
+                                         [&](ui::PickerChoice picked) { emptyChoice = picked; });
+    auto* screenList = dialog->findChild<QListWidget*>("screenList");
+    ASSERT_TRUE(screenList);
+    screenList->clearSelection();
+    dialog->accept();
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(emptyChoice.accepted);
+    EXPECT_EQ(emptyChoice.index, -1);
+
+    // Non-Windows platforms pass through non-empty window titles without Windows-specific exclusions.
+    const QStringList literalTitles{"Program Manager", "Window 0x1234"};
+    auto* literalDialog = ui::buildSourceDialog(nullptr, screens, literalTitles, 1, {});
+    auto* literalList = literalDialog->findChild<QListWidget*>("windowList");
+    ASSERT_TRUE(literalList);
+    ASSERT_EQ(literalList->count(), 2);
+    EXPECT_EQ(literalList->item(0)->text(), "Program Manager");
+    EXPECT_EQ(literalList->item(1)->text(), "Window 0x1234");
+    literalDialog->reject();
+    QCoreApplication::processEvents();
 }
