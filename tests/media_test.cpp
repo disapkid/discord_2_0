@@ -986,12 +986,32 @@ struct MediaTest {
         QObject::disconnect(wsConn);
         m.setRtc(true);
 
-        ShowWindow(hwnd1, SW_RESTORE);
+        // Change window content while minimized, then restore: reopening the WGC
+        // pool must deliver the updated cyan content across both transports.
         SetWindowLongPtrW(hwnd1, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(30, 190, 180)));
+        ShowWindow(hwnd1, SW_RESTORE);
         InvalidateRect(hwnd1, nullptr, TRUE);
         UpdateWindow(hwnd1);
         EXPECT_TRUE(waitForColor([](QRgb px) { return qGreen(px) > 140 && qBlue(px) > 130 && qRed(px) < 90; }));
         EXPECT_FALSE(cast->sourceSuspended());
+
+        int wsOutAfterRestore = 0;
+        auto wsAfterRestoreConn = QObject::connect(&m, &Media::videoOut, [&](const QByteArray& packet) {
+            if (!packet.isEmpty())
+                ++wsOutAfterRestore;
+        });
+        m.setRtc(false);
+        wait.restart();
+        while (wsOutAfterRestore == 0 && !stopped && wait.elapsed() < 5000) {
+            pumpEvents();
+            m.d->pumpScreen();
+        }
+        m.d->pool.waitForDone();
+        pumpEvents();
+        EXPECT_GT(wsOutAfterRestore, 0);
+        QObject::disconnect(wsAfterRestoreConn);
+        m.setRtc(true);
+
         EXPECT_FALSE(stopped);
         EXPECT_TRUE(errMsg.isEmpty());
 
@@ -1877,26 +1897,34 @@ TEST(MediaPipeline, FailureBudgetExpiresOnContinuousErrorsAndResetsOnRecovery) {
     EXPECT_FALSE(state.expired(25999));
 
     // Confirmed minimize resets the failure budget, suspends expiry indefinitely,
-    // and blocks in-flight pre-minimize frames even after a subsequent restore.
+    // and blocks frames started before or during minimize even after restore.
     const std::uint64_t preMinEpoch = state.errorEpoch;
     EXPECT_FALSE(state.recordEmptyFrame(true, 23000));
     EXPECT_TRUE(state.minimized);
     EXPECT_GT(state.errorEpoch, preMinEpoch);
     EXPECT_FALSE(state.expired(100000));
     const std::uint64_t minEpoch = state.errorEpoch;
-    state.syncTarget(false, 100000);
+    EXPECT_FALSE(state.acceptValidFrame(minEpoch));
+    EXPECT_TRUE(state.syncTarget(false, 100000));
     EXPECT_FALSE(state.minimized);
-    EXPECT_EQ(state.errorEpoch, minEpoch);
+    EXPECT_GT(state.errorEpoch, minEpoch);
+    EXPECT_FALSE(state.syncTarget(false, 100500));
     EXPECT_FALSE(state.acceptValidFrame(preMinEpoch));
+    EXPECT_FALSE(state.acceptValidFrame(minEpoch));
     EXPECT_FALSE(state.expired(104999));
     EXPECT_TRUE(state.expired(105000));
+    EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
+    EXPECT_FALSE(state.expired(106000));
 
     // Initially minimized window starts suspended until restored.
     state.reset(true);
     EXPECT_TRUE(state.minimized);
     EXPECT_FALSE(state.expired(200000));
-    state.syncTarget(false, 200000);
+    const std::uint64_t initMinEpoch = state.errorEpoch;
+    EXPECT_TRUE(state.syncTarget(false, 200000));
     EXPECT_FALSE(state.minimized);
+    EXPECT_GT(state.errorEpoch, initMinEpoch);
+    EXPECT_FALSE(state.acceptValidFrame(initMinEpoch));
     EXPECT_TRUE(state.acceptValidFrame(state.errorEpoch));
     EXPECT_FALSE(state.expired(300000));
 }

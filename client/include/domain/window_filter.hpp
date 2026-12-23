@@ -160,19 +160,23 @@ struct WindowCaptureState {
         ++errorEpoch;
     }
 
-    void syncTarget(bool targetMinimized, std::int64_t nowMs) {
+    // Returns true when transitioning from minimized back to active so the caller
+    // reopens the capture pool and discards any frames buffered before restore.
+    bool syncTarget(bool targetMinimized, std::int64_t nowMs) {
         if (targetMinimized) {
             if (!minimized) {
                 minimized = true;
                 ++errorEpoch;
             }
             failures.reset();
-            return;
+            return false;
         }
         if (!minimized)
-            return;
+            return false;
         minimized = false;
+        ++errorEpoch;
         failures.recordFailure(nowMs);
+        return true;
     }
 
     bool recordEmptyFrame(bool targetMinimized, std::int64_t nowMs) {
@@ -192,9 +196,8 @@ struct WindowCaptureState {
     }
 
     bool acceptValidFrame(std::uint64_t startEpoch) {
-        if (errorEpoch != startEpoch)
+        if (minimized || errorEpoch != startEpoch)
             return false;
-        minimized = false;
         failures.reset();
         return true;
     }

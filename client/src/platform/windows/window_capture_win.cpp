@@ -465,11 +465,29 @@ struct WindowCaptureWin::Impl {
             const bool targetMinimized = isTargetMinimized();
             if (!targetMinimized && !minimized.load())
                 return;
-            std::lock_guard<std::mutex> guard(stateLock);
-            if (stopped.load() || paused.load())
-                return;
-            captureState.syncTarget(targetMinimized, steadyMs());
-            publishStateLocked();
+            PipelineHandles oldHandles;
+            std::uint64_t reopenGeneration = 0;
+            {
+                std::lock_guard<std::mutex> guard(stateLock);
+                if (stopped.load() || paused.load())
+                    return;
+                const bool restored = captureState.syncTarget(targetMinimized, steadyMs());
+                publishStateLocked();
+                if (restored && activeGeneration != 0) {
+                    // Immediately detach the pre-minimize pool so no in-flight or
+                    // queued pre-minimize frame can be read while reopening.
+                    oldHandles = takePipelineLocked();
+                    reopenGeneration = ++generationSeed;
+                    activeGeneration = reopenGeneration;
+                }
+            }
+            if (!oldHandles.empty())
+                schedulePipelineClose(shared_from_this(), std::move(oldHandles));
+            if (reopenGeneration != 0 && !openPipeline({0, 0}, reopenGeneration)) {
+                publishError(token->closed.load() ? "Выбранное окно закрыто."
+                                                  : "Не удалось продолжить захват выбранного окна.",
+                             true, token->closed.load() ? 0 : reopenGeneration);
+            }
         }
 
         bool openPipeline(ABI::Windows::Graphics::SizeInt32 requestedSize = {0, 0},
@@ -542,10 +560,8 @@ struct WindowCaptureWin::Impl {
                     activeGeneration = nextGeneration;
                     if (expectedGeneration == 0) {
                         captureState.reset(initiallyMinimized);
-                    } else {
-                        captureState.minimized = false;
+                        publishStateLocked();
                     }
-                    publishStateLocked();
                     attached = true;
                 }
             }
@@ -639,17 +655,48 @@ struct WindowCaptureWin::Impl {
 
             ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
             std::uint64_t startEpoch = 0;
+            bool wasMinimized = false;
             {
                 std::lock_guard<std::mutex> guard(stateLock);
                 if (stopped.load() || paused.load() || !framePool ||
                     activeGeneration != generation || framePool.Get() != sender) {
                     return;
                 }
+                wasMinimized = captureState.minimized;
                 pool = framePool;
                 startEpoch = captureState.errorEpoch;
             }
             if (!pool)
                 return;
+            if (wasMinimized) {
+                // Never read buffered frames from a pre-minimize pool. Wait while
+                // minimized, or detach and reopen the pool once the window is restored.
+                if (isTargetMinimized())
+                    return;
+                PipelineHandles oldHandles;
+                std::uint64_t reopenGeneration = 0;
+                {
+                    std::lock_guard<std::mutex> guard(stateLock);
+                    if (stopped.load() || paused.load() || token->closed.load() ||
+                        activeGeneration != generation || framePool.Get() != pool.Get()) {
+                        return;
+                    }
+                    if (captureState.syncTarget(false, steadyMs())) {
+                        oldHandles = takePipelineLocked();
+                        reopenGeneration = ++generationSeed;
+                        activeGeneration = reopenGeneration;
+                    }
+                    publishStateLocked();
+                }
+                if (!oldHandles.empty())
+                    schedulePipelineClose(shared_from_this(), std::move(oldHandles), false);
+                if (reopenGeneration != 0 && !openPipeline({0, 0}, reopenGeneration)) {
+                    publishError(token->closed.load() ? "Выбранное окно закрыто."
+                                                      : "Не удалось продолжить захват выбранного окна.",
+                                 false, token->closed.load() ? 0 : reopenGeneration);
+                }
+                return;
+            }
 
             // Drain queued frames and keep only the newest one so slow CPUs never lag behind.
             ComPtr<WGC::IDirect3D11CaptureFrame> latest;
