@@ -24,9 +24,7 @@ git archive --format=zip --prefix=krug/ -o "$out/Krug-source.zip" HEAD
 git archive --format=tar.gz --prefix=krug/ -o "$out/Krug-Server.tar.gz" HEAD -- \
     CMakeLists.txt Dockerfile .dockerignore .env.example compose.yaml compose.tls.yaml \
     Caddyfile Caddyfile.cert Krug.routes start.sh download-clients.sh README.md \
-    server vendor/httplib.h vendor/httplib.LICENSE vendor/nlohmann \
-    licenses/Drogon.txt licenses/Trantor.txt licenses/JsonCpp.txt \
-    licenses/cpp-httplib.txt licenses/nlohmann-json.txt licenses/OpenSSL.txt \
-    tests/{domain,outbox,store,hub,start,drogon,integration}_test.cpp tests/support/process.hpp
+    server licenses/gorilla-websocket.txt licenses/modernc-sqlite.txt licenses/README.txt \
+    tests/start_test.cpp tests/support/process.hpp
 unzip -tq "$out/Krug-source.zip"
 gzip -t "$out/Krug-Server.tar.gz"

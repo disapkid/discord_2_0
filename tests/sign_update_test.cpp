@@ -1,13 +1,27 @@
 #include "support/process.hpp"
-#include "application/ports.hpp"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <set>
 
 namespace {
 using namespace test;
 using Json = nlohmann::json;
+
+std::string sha256Hex(const std::string& value) {
+    unsigned char bytes[SHA256_DIGEST_LENGTH];
+    if (!SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), bytes))
+        throw std::runtime_error("SHA256 failed");
+    constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(sizeof(bytes) * 2);
+    for (unsigned char b : bytes) {
+        out += digits[b >> 4];
+        out += digits[b & 15];
+    }
+    return out;
+}
 std::string decode(const std::string& encoded) {
     std::string bytes(encoded.size(), '\0');
     int count = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(bytes.data()),
@@ -67,7 +81,7 @@ TEST_F(Signing, SignatureCoversExactVersionAndFileDigests) {
     Json files = Json::object();
     for (const auto& name : names) {
         const auto bytes = read(release / name);
-        files[name] = {{"size", bytes.size()}, {"sha256", identity::digest(bytes)}};
+        files[name] = {{"size", bytes.size()}, {"sha256", sha256Hex(bytes)}};
     }
     const Json expected = {{"app", "chat.krug.desktop"}, {"version", version}, {"files", files}};
     EXPECT_EQ(Json::parse(payload), expected);
