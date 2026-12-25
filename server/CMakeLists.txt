@@ -8,7 +8,7 @@ file(GLOB_RECURSE KRUG_GO_SOURCES CONFIGURE_DEPENDS
 
 add_custom_command(
     OUTPUT "${KRUG_SERVER_BINARY}"
-    COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0 "${GO_EXECUTABLE}" build -trimpath "-ldflags=-s -w" -o "${KRUG_SERVER_BINARY}" ./cmd/krug
+    COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=0 "${GO_EXECUTABLE}" build -buildvcs=false -trimpath "-ldflags=-s -w" -o "${KRUG_SERVER_BINARY}" ./cmd/krug
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${KRUG_GO_SOURCES}
     COMMENT "Building Go server binary krug"

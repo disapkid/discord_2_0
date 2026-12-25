@@ -4,7 +4,7 @@ COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
 RUN CGO_ENABLED=0 go test -count=1 ./... \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /krug ./cmd/krug
+ && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /krug ./cmd/krug
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates \

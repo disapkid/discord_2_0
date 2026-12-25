@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -21,7 +22,7 @@ func TestBinaryStartsAndServesHealth(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	build := exec.Command("go", "build", "-o", bin, ".")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
 	}
@@ -37,7 +38,13 @@ func TestBinaryStartsAndServesHealth(t *testing.T) {
 	invite := "smokeInvite0123456789"
 	cmd := exec.Command(bin)
 	cmd.Dir = tmp
-	cmd.Env = append(os.Environ(),
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "KRUG_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env,
 		"KRUG_BIND=127.0.0.1",
 		"KRUG_PORT="+strconv.Itoa(port),
 		"KRUG_DB="+dbPath,
