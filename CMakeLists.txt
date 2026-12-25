@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(KRUG_SERVER "Build the POSIX server (Linux/macOS)" ${UNIX})
+option(KRUG_SERVER "Build the Go server" ${UNIX})
 option(KRUG_CLIENT "Build the native Qt client" ${WIN32})
 include(CTest)
 if(BUILD_TESTING)

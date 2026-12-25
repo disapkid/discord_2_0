@@ -2,7 +2,7 @@
 
 «Дос» по-казахски означает «друг». Для совместимости с прежними установками сохранены имена файлов `Krug`, пакет `krug-desktop`, ключи настроек и идентификаторы приложения.
 
-Закрытый чат для одной компании на одном сервере. Сервер и клиенты написаны на C++17. Окна рисует Qt Widgets. В проекте нет Electron, JavaScript и встроенного браузера. Все участники подключаются к вашему серверу. Аккаунт Discord не нужен.
+Закрытый чат для одной компании на одном сервере. Клиенты написаны на C++17 и Qt Widgets, сервер — на Go (статический бинарник без CGO). В проекте нет Electron, JavaScript и встроенного браузера. Все участники подключаются к вашему серверу. Аккаунт Discord не нужен.
 
 Текстовые и голосовые каналы, личные сообщения и звонки, камера и показ экрана, реакции, поиск, файлы до 25 МиБ и роли. Для звонков пригодятся наушники. К демонстрации экрана можно подключиться по кнопке «Смотреть». Ведущий может передавать звук приложений.
 
@@ -299,23 +299,27 @@ docker compose start krug
 
 ## Сборка из исходников
 
-Сервер на Linux и macOS использует Drogon для HTTP и WebSocket. Нужны CMake 3.19+, Ninja, patch, C++17, OpenSSL, SQLite, zlib и UUID. Перед первой сборкой запустите `cmake -P server/install-drogon.cmake`. Скрипт скачает Drogon 1.9.14, Trantor и JsonCpp 1.9.6, проверит SHA-256 и установит библиотеки в локальный каталог `build-drogon`. Повторите этот шаг при изменении скрипта или [патча Drogon](server/drogon-1.9.14.patch). Патч сохраняет ограничения на заголовки HTTP и обработку фрагментов WebSocket при получении Ping или Pong. Для сборки в Docker этот шаг выполняется автоматически.
-
-Входящие запросы с телом больше 512 КиБ могут временно храниться рядом с базой в `<путь к базе>.uploads/tmp`. Не публикуйте этот каталог и не включайте его в резервные копии. Готовые вложения хранятся в прежнем каталоге `.files`.
-
-Заголовки для исходящих запросов к LiveKit (cpp-httplib) и протокола чата (nlohmann/json) лежат в `vendor`. Для тестов нужны GoogleTest с конфигурацией CMake и Python 3.9+. Для сборки без тестов добавьте `-DBUILD_TESTING=OFF`. Сам сервер работает без Python и GoogleTest.
+Сервер написан на Go (`CGO_ENABLED=0`) с `gorilla/websocket` и `modernc.org/sqlite` и не требует C-компилятора, OpenSSL или системной `libsqlite3`. Готовые вложения хранятся в прежнем каталоге `.files`, а база данных SQLite и хэши паролей полностью совместимы с предыдущими версиями. Для сборки в Docker используется многоступенчатый образ `golang:1.26-alpine` → `alpine:3.21`.
 
 ```sh
-# Debian / Ubuntu
-sudo apt install build-essential cmake ninja-build patch pkg-config ca-certificates libssl-dev libsqlite3-dev zlib1g-dev uuid-dev libgtest-dev python3
-cmake -P server/install-drogon.cmake
+# Быстрая сборка и тесты только Go-сервера (Linux / macOS / Windows)
+cd server
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../build-server/krug ./cmd/krug
+cd ..
+./build-server/krug
+```
+
+Для запуска серверных проверок и тестов скриптов через CMake установите Go, CMake 3.19+, Ninja, OpenSSL, GoogleTest и Python 3.9+:
+
+```sh
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build-server --parallel 2
 ctest --test-dir build-server --output-on-failure
 ./build-server/krug
 ```
 
-Без переменных окружения приложение слушает только `127.0.0.1:8787` и создаёт `krug.sqlite`, `krug.sqlite.invite`, `krug.sqlite.files` и `krug.sqlite.uploads` в рабочей папке. Переменные — `KRUG_DB`, `KRUG_BIND`, `KRUG_PORT`, `KRUG_ORIGIN`, `KRUG_NAME`, `KRUG_REGISTRATION` (`open` или `closed`) и необязательный `KRUG_INVITE` (12–128 латинских букв, цифр, `_` или `-`).
+Без переменных окружения приложение слушает только `127.0.0.1:8787` и создаёт `krug.sqlite`, `krug.sqlite.invite` и `krug.sqlite.files` в рабочей папке. Переменные — `KRUG_DB`, `KRUG_BIND`, `KRUG_PORT`, `KRUG_ORIGIN`, `KRUG_NAME`, `KRUG_REGISTRATION` (`open` или `closed`) и необязательный `KRUG_INVITE` (12–128 латинских букв, цифр, `_` или `-`).
 
 Для запуска собственного LiveKit без Compose передайте процессу `krug` переменные `KRUG_LIVEKIT_URL` (wss на том же домене, что чат), `KRUG_LIVEKIT_API` (внутри Compose `http://livekit:7880`, на локальной машине `http://127.0.0.1:7880`), `KRUG_LIVEKIT_KEY` и `KRUG_LIVEKIT_SECRET` (случайный секрет длиной от 32 символов). Для теста на loopback допустим ws. Маршруты сигнализации `/rtc` и `/rtc/*` проксируются на LiveKit. Служебный API держите в закрытой сети.
 

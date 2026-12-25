@@ -1,23 +1,15 @@
-FROM debian:bookworm-slim AS build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ cmake ninja-build patch pkg-config ca-certificates zlib1g-dev uuid-dev libsqlite3-dev libssl-dev libgtest-dev && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-COPY server/install-drogon.cmake server/drogon-1.9.14.patch server/
-RUN CMAKE_BUILD_PARALLEL_LEVEL=1 cmake -P server/install-drogon.cmake
-COPY CMakeLists.txt start.sh ./
-COPY server/ server/
-COPY vendor/ vendor/
-COPY tests/ tests/
-RUN cmake -B build -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
- && cmake --build build --parallel 1 \
- && ctest --test-dir build --no-tests=error --output-on-failure \
- && strip build/krug
+FROM golang:1.26-alpine AS build
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+COPY server/ ./
+RUN CGO_ENABLED=0 go test -count=1 ./... \
+ && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o /krug ./cmd/krug
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsqlite3-0 libssl3 libstdc++6 zlib1g libuuid1 && rm -rf /var/lib/apt/lists/* \
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates \
  && mkdir -p /data && chown 10001:10001 /data
-COPY --from=build /src/build/krug /usr/local/bin/krug
+COPY --from=build /krug /usr/local/bin/krug
 COPY licenses/ /usr/share/doc/krug/
 WORKDIR /data
 USER 10001:10001

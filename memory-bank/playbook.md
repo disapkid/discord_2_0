@@ -4,22 +4,20 @@
 
 ## Быстрые проверки
 
-[Назначение каждого набора GoogleTest](../tests/README.md). Python в каталоге тестов только запускает сборку или временный сервер для Qt.
+[Назначение каждого набора проверок](../tests/README.md). Серверные модульные и интеграционные тесты написаны на Go (`go test`), клиентские и сценарные проверки — на GoogleTest и Qt Test. Python в каталоге тестов только запускает сборку или временный сервер для Qt.
 
-При `BUILD_TESTING=ON` установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. Для клиента CMake 3.25+ получает SDK LiveKit по закреплённой контрольной сумме либо использует каталог `KRUG_LIVEKIT_ROOT`. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
-
-До первой сборки с `KRUG_SERVER=ON` и после изменения [скрипта установки](../server/install-drogon.cmake) или [патча](../server/drogon-1.9.14.patch) подготовь Drogon. Нужны Ninja и [зависимости сервера](../README.md#сборка-из-исходников). Скачанные архивы с проверкой SHA-256 и статические библиотеки остаются в `build-drogon/`. Настройка сервера через `cmake -S` использует готовые библиотеки. На macOS при нескольких версиях OpenSSL укажи `export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"` перед установкой и сборкой.
+Для сборки и тестов сервера достаточно Go (`CGO_ENABLED=0`, внешние C-библиотеки не требуются). При `BUILD_TESTING=ON` для CMake-проверок установи GoogleTest с CMake-конфигурацией (`libgtest-dev` в Debian/Ubuntu, `gtest` в Arch, `googletest` в Homebrew) и Python 3.9+. Для клиента CMake 3.25+ получает SDK LiveKit по закреплённой контрольной сумме либо использует каталог `KRUG_LIVEKIT_ROOT`. Для отдельного запуска укажи CTest параметр `-L unit` или `-L integration` и `--no-tests=error`.
 
 ```sh
+(cd server && CGO_ENABLED=0 go test -count=1 ./...)
 python3 tests/architecture_test.py
 git diff --check
-cmake -P server/install-drogon.cmake
 cmake -S . -B build-server -G Ninja -DKRUG_SERVER=ON -DKRUG_CLIENT=OFF -DBUILD_TESTING=ON
 cmake --build build-server --parallel 4
 ctest --test-dir build-server --output-on-failure
 ```
 
-Сервер собирается на Linux и macOS. Команда `python3 tests/architecture_test.py` собирает и запускает GoogleTest в `build-architecture` без Qt или сервера. Проверяются расположение исходников и прямые include в полном репозитории. Интеграционный тест запускает временный сервер с отдельной базой на loopback. Нужен доступ к локальным портам.
+Сервер собирается как статический бинарник на Linux, macOS и Windows без CGO. Команда `python3 tests/architecture_test.py` собирает и запускает GoogleTest в `build-architecture` без Qt или сервера; границы слоёв Go-сервера проверяются также в `server/architecture_test.go`. Интеграционные тесты Go запускают временный сервер с отдельной базой на loopback. Нужен доступ к локальным портам.
 
 ## Правила и навыки агентов
 
@@ -29,7 +27,7 @@ ctest --test-dir build-server --output-on-failure
 
 ## Клиент и совместная проверка
 
-В совместной сборке используется та же установка Drogon, что в [быстрых проверках](#быстрые-проверки). Если собирается только клиент, этот шаг не нужен.
+В совместной сборке CMake собирает Go-сервер `krug` и нативный клиент в одном каталоге.
 
 ```sh
 cmake -S . -B build -G Ninja -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
@@ -39,7 +37,7 @@ ctest --test-dir build --output-on-failure
 
 Запусти `ctest --test-dir build -L e2e --no-tests=error --output-on-failure`, чтобы проверить клиент с настоящим локальным сервером. Для `chat_e2e` и `watch` нужен Qt Test. Первый сценарий через два окна проходит по приглашению, регистрирует участников, отправляет сообщение и проверяет историю при возврате в канал. Используются временные настройки и база, устройства и рабочий сервер не нужны.
 
-Для всех клиентских конфигураций установи заголовки и библиотеки libswresample и libavutil, включая конфигурацию без H.264. В CI для macOS используются библиотеки из Qt и заголовки FFmpeg 7.1. На Windows укажи `-DKRUG_SERVER=OFF`. Для проверки без H.264 собери клиент в другом каталоге с `-DKRUG_FFMPEG=OFF`. При сборке обоих компонентов на macOS или Linux доступны сетевые проверки `transport` и, при наличии Qt Test, `watch`. Последняя проверяет переключение трансляций, смешанные возможности клиентов, восстановление после потери кадра и модерацию. Для автономной сборки сервера в архиве должны присутствовать `server/`, серверные тесты (включая `hub_test.cpp`), `vendor/httplib.h` и `vendor/nlohmann/`.
+Для всех клиентских конфигураций установи заголовки и библиотеки libswresample и libavutil, включая конфигурацию без H.264. В CI для macOS используются библиотеки из Qt и заголовки FFmpeg 7.1. На Windows для клиентской сборки укажи `-DKRUG_SERVER=OFF`. Для проверки без H.264 собери клиент в другом каталоге с `-DKRUG_FFMPEG=OFF`. При сборке обоих компонентов на macOS или Linux доступны сетевые проверки `transport` и, при наличии Qt Test, `watch`. Последняя проверяет переключение трансляций, смешанные возможности клиентов, восстановление после потери кадра и модерацию. Для автономной сборки сервера в архиве должны присутствовать `server/` (Go-модуль и тесты), `Dockerfile`, `.dockerignore` и `licenses/`.
 
 Для проверки звуков на устройстве выбери наушники в разделе «Звук и видео». Войди в голосовой канал, попроси второго участника подключиться и выйти. Проверь восходящий и нисходящий сигналы. Отправь сообщение в общий канал и проверь одиночный щелчок. Выключи «Звуки входа, выхода и отправки сообщений» и повтори проверку. Голос собеседника должен остаться слышен. В E2E воспроизведение выключено, тесты отслеживают сигналы Qt.
 
@@ -51,8 +49,8 @@ ctest --test-dir build --output-on-failure
 
 ```sh
 cmake -S . -B build -DKRUG_CLIENT=ON -DKRUG_SERVER=ON -DBUILD_TESTING=ON -DKRUG_LIVEKIT_SERVER="$(command -v livekit-server)"
-cmake --build build --target krug rtc_test media_test integration_test
-ctest --test-dir build -R '^(rtc|media|LiveKit.*)$' --no-tests=error -V
+cmake --build build --target krug rtc_test media_test
+ctest --test-dir build -R '^(rtc|media|server_integration)$' --no-tests=error -V
 ```
 
 Для проверки на двух устройствах откройте UDP 7882 и TCP 7881. Включите камеру и микрофон, начните показ со звуком и подключите зрителя. Убедитесь, что после отписки остаются только голос и камера. Проверьте бан, отключение UDP и вход старого клиента. Сверьте журнал SFU и состояние окон. Локальный тест не проверяет NAT, реальный микрофон, акустику и графический драйвер.
